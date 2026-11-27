@@ -664,8 +664,8 @@ def cmd_release_build(args: argparse.Namespace) -> int:
         raise ConfigError(str(exc)) from exc
     _out(json.dumps(info) if args.json else
          f"release {info['id']}: {info['files']} files, {info['bytes'] / 1e9:.2f} GB, {info['artifacts']} artifacts, "
-         f"media {info['media_mode'] or 'none'}" + (f"; {len(info['missing_artifacts'])} referenced artifacts missing"
-                                                     if info["missing_artifacts"] else ""))
+         f"media {info['media_mode'] or 'none'}" + (f" ({info['media_cut']} cut)" if info.get("media_cut") else "")
+         + (f"; {len(info['missing_artifacts'])} referenced artifacts missing" if info["missing_artifacts"] else ""))
     return 0
 
 
@@ -677,12 +677,15 @@ def cmd_media_sync(args: argparse.Namespace) -> int:
     from eddie.media_sync import SyncError, sync_local, sync_youtube
 
     target = Path(args.media_dir) if args.media_dir else media.media_dir()
+    if args.youtube and (args.cut or args.expect_sha256):
+        raise ConfigError("--cut and --expect-sha256 apply to a local sync; a YouTube upload is always the final cut")
     try:
         if args.youtube:
             sync_youtube(args.youtube, media_dir=target, log=_out, poster_at=args.poster_at)
         else:
-            sync_local(media_dir=target, demo_dir=Path(args.demo_dir).expanduser(), src=Path(args.src) if args.src else None,
-                       poster_at=args.poster_at, log=_out)
+            sync_local(media_dir=target, demo_dir=Path(args.demo_dir).expanduser(),
+                       src=Path(args.src).expanduser() if args.src else None, poster_at=args.poster_at, log=_out,
+                       cut=args.cut, expect_sha256=args.expect_sha256)
     except (SyncError, media.MediaError) as exc:
         raise ConfigError(str(exc)) from exc
     return 0
@@ -848,8 +851,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     med = sub.add_parser("media", help="the demo film shown in the explorer").add_subparsers(dest="action", required=True)
     p = med.add_parser("sync", help="copy the latest cut into data/media/, or switch to the YouTube upload")
-    p.add_argument("--src", help="a specific .mp4 (default: the film project's final cut, else its 720p draft)")
+    p.add_argument("--src", help="a specific .mp4 (default: the film project's 720p web copy, else its final master)")
     p.add_argument("--demo-dir", default="~/eddie-demo", help="the film project (only ever read)")
+    p.add_argument("--cut", choices=["final", "draft"],
+                   help="the cut the film card shows (default: inferred; a 720p is final only when it was written "
+                        "after eddie_demo.mp4, the newest master beside it)")
+    p.add_argument("--expect-sha256", metavar="HEX", help="refuse the source unless its sha256 is exactly this")
     p.add_argument("--youtube", help="a YouTube URL or video ID: embed the public upload instead of serving the MP4")
     p.add_argument("--poster-at", type=float, default=4.0, help="seconds into the film for the poster frame")
     p.add_argument("--media-dir", help="default: EDDIE_MEDIA_DIR or data/media")

@@ -361,8 +361,9 @@ def get(path):
         return json.load(r)
 chapters = get("/api/chapters")["chapters"]
 film = get("/api/demo-video/meta")
+cut = f" ({film.get('cut')} cut, v{film.get('version')})" if film.get("available") else ""
 print(f"in the pod: healthz ok={get('/healthz')['ok']}, {len(chapters)} chapters "
-      f"({sum(c['source'] == 'ember' for c in chapters)} written by Ember), film {film.get('mode') or 'absent'}")
+      f"({sum(c['source'] == 'ember' for c in chapters)} written by Ember), film {film.get('mode') or 'absent'}{cut}")
 EOF
   local code want
   code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 "https://$HOST/healthz" || true)"
