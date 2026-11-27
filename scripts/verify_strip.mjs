@@ -181,9 +181,17 @@ async function main() {
   await open(`freeze=12.5&chapter=${last}`);
   await ready();
   await until(`document.querySelector('[data-testid=chapter-guide]')?.dataset.slug === ${JSON.stringify(last)}`, "the Main chapter guide");
-  const lastSource = await evaluate(`fetch('/api/chapters/${chapters[chapters.length - 1][0]}').then((r) => r.json()).then((c) => c.source)`);
+  const lastDetail = await evaluate(`fetch('/api/chapters/${chapters[chapters.length - 1][0]}').then((r) => r.json()).then((c) => ({ source: c.source, proof: c.proof ? { provider: c.proof.provider, refs: Object.keys(c.proof.refs).length } : null, bottlenecks: c.bottlenecks.length }))`);
+  const lastSource = lastDetail.source;
   if (lastSource === "seed") {
     check((await evaluate("document.querySelector('[data-testid=stub-badge]')?.textContent")) === chapters[chapters.length - 1][1], "the stub badge is shown verbatim");
+  } else if (lastDetail.proof) {
+    check(await evaluate("!document.querySelector('[data-testid=stub-badge]') && !!document.querySelector('[data-testid=proof-badge]')"),
+      `a decompiled chapter (${lastDetail.proof.provider}) opens on its proof, with its own provenance badge`);
+    if (lastDetail.proof.provider !== "ember") {
+      check(!/R4 consolidator/.test(await evaluate("document.querySelector('[data-testid=proof-badge]')?.textContent ?? ''")),
+        "a local or mock proof is never labelled as Ember's");
+    }
   } else {
     check(await evaluate("!document.querySelector('[data-testid=stub-badge]') && !!document.querySelector('[data-testid=source-badge]')"),
       `a chapter written by ${lastSource} carries its source badge, not the stub badge`);
@@ -191,6 +199,37 @@ async function main() {
   check((await evaluate("document.querySelectorAll('.guide .figure').length")) >= 1, "the Main chapter shows its witnesses");
   check((await evaluate("!!document.querySelector('.guide .segmented')")), "the rejected-vs-verified toggle is present");
   await shot("10-chapter-main");
+
+  // 3b) a decompiled proof chapter: KaTeX math, Lean tags that open declarations, the audit view, the deep link
+  if (lastDetail.proof) {
+    const math = await evaluate("({ katex: document.querySelectorAll('.guide .math-prose .katex').length, errors: document.querySelectorAll('.guide .katex-error').length, display: document.querySelectorAll('.guide .math-prose .katex-display').length })");
+    check(math.katex >= 1 && math.errors === 0, `the proof renders ${math.katex} formulas (${math.display} displayed) and no KaTeX error`);
+    const stray = await evaluate("(() => { let n = 0; for (const el of document.querySelectorAll('.guide .math-prose')) { const c = el.cloneNode(true); c.querySelectorAll('.katex').forEach((k) => k.remove()); n += (c.textContent.match(/\\$/g) ?? []).length; } return n; })()");
+    check(stray === 0, `no stray dollar signs outside the formulas${stray ? ` (found ${stray})` : ""}`);
+    const chips = await evaluate("document.querySelectorAll('.guide [data-testid=lean-ref]').length");
+    check(chips >= 1, `the proof carries ${chips} Lean tags`);
+    await shot("10b-chapter-proof");
+    if (await evaluate("!!document.querySelector('.guide button[data-testid=lean-ref]')")) {
+      check(await click(".guide button[data-testid=lean-ref]"), "clicked a Lean tag in the proof");
+      await until("/Declaration/.test(document.querySelector('.side-tabs [role=tab][aria-selected=true]')?.textContent ?? '')", "the tag to open its declaration");
+      check(await click(".side-tabs [role=tab]:first-child"), "back to the chapter guide");
+      await until("!!document.querySelector('[data-testid=chapter-guide]')", "the guide to come back");
+    }
+    check(await click("[data-testid=guide-view-audit]"), "switched to the Lean audit view");
+    await until("!!document.querySelector('[data-testid=lean-source]')", "the audit view's Lean source list");
+    const audit = await evaluate("({ badge: !!document.querySelector('[data-testid=source-badge]'), gates: document.querySelectorAll('.guide .theorem-gate').length, proof: !!document.querySelector('[data-testid=proof-view]'), hash: location.hash })");
+    check(audit.badge && !audit.proof && (lastDetail.bottlenecks === 0 || audit.gates > 0) && /guide=audit/.test(audit.hash),
+      "the audit view keeps the source badge, the chokepoints and the graph facts, and is in the URL");
+    await shot("10c-chapter-audit");
+    check(await click("[data-testid=guide-view-proof]"), "back to the proof view");
+    await until("!!document.querySelector('[data-testid=proof-view]') && !/guide=audit/.test(location.hash)", "the proof view to come back");
+    await open(`freeze=12.5&chapter=${last}&guide=audit`);
+    await ready();
+    await until("!!document.querySelector('[data-testid=lean-source]') && !document.querySelector('[data-testid=proof-view]')", "the guide=audit deep link");
+    check(true, "the guide=audit deep link opens the audit view");
+    await open(`freeze=12.5&chapter=${last}`);
+    await ready();
+  }
 
   // 4) live interaction: click a beacon, the drawer opens and the camera flies; Next moves on
   await open("");

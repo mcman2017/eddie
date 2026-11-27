@@ -1403,3 +1403,163 @@ pre {
 .triage-tags {
   margin: 6px 0 0;
 }
+
+/* Decompiled proof chapters: prose with KaTeX math, Lean tags as chips. Neutral chrome only: the
+   provenance is a shape (dashed = preview, solid = Ember) with words, never a hue. */
+.guide-views {
+  display: flex;
+  width: max-content;
+  margin: 12px 0 0;
+  border: 1px solid var(--hair-strong);
+  border-radius: 8px;
+  overflow: hidden;
+}
+
+.guide-views button {
+  padding: 6px 14px;
+  border: 0;
+  background: none;
+  font-size: 14px;
+  color: var(--ink-2);
+  cursor: pointer;
+}
+
+.guide-views button + button {
+  border-left: 1px solid var(--hair-strong);
+}
+
+.guide-views button[aria-selected="true"] {
+  background: var(--ink);
+  color: var(--ground);
+  font-weight: 600;
+}
+
+.proof-badge {
+  display: inline-block;
+  margin: 12px 0 0;
+  padding: 4px 11px;
+  border-radius: 6px;
+  border: 1px dashed var(--ink-3);
+  font-size: 13.5px;
+  color: var(--ink-2);
+}
+
+.proof-badge.proof-ember {
+  border-style: solid;
+  border-color: var(--ink);
+  color: var(--ink);
+}
+
+.proof {
+  padding-top: 6px;
+}
+
+.proof-section {
+  padding: 14px 0 2px;
+}
+
+.proof-section h2 {
+  margin: 0 0 10px;
+  font-size: 17px;
+  font-weight: 650;
+  color: var(--ink);
+}
+
+.math-prose {
+  font-size: 16.5px;
+  line-height: 1.62;
+}
+
+.math-prose p,
+.math-prose .mp-block {
+  margin: 0 0 10px;
+  max-width: 68ch;
+}
+
+.math-prose ol,
+.math-prose ul {
+  margin: 0 0 10px;
+  padding-left: 22px;
+  max-width: 66ch;
+}
+
+.math-prose li + li {
+  margin-top: 4px;
+}
+
+.math-prose h3 {
+  margin: 12px 0 6px;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--ink-2);
+}
+
+.math-prose code {
+  font-family: var(--code);
+  font-size: 0.9em;
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: var(--well);
+  color: var(--ink);
+}
+
+.math-prose .math-display {
+  display: block;
+  margin: 8px 0 10px;
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+
+.math-prose .katex {
+  font-size: 1.06em;
+}
+
+.math-prose .katex-display {
+  margin: 0;
+}
+
+.lean-ref {
+  display: inline-block;
+  margin: 0 2px;
+  padding: 0 6px;
+  border: 1px solid var(--hair-strong);
+  border-radius: 5px;
+  background: var(--well);
+  font-family: var(--code);
+  font-size: 0.78em;
+  line-height: 1.5;
+  color: var(--ink-2);
+  vertical-align: 0.08em;
+  cursor: pointer;
+}
+
+.lean-ref:hover {
+  border-color: var(--ink-3);
+  color: var(--ink);
+}
+
+span.lean-ref {
+  cursor: default;
+}
+
+.lean-ref-mathlib {
+  border-style: dashed;
+}
+
+.lean-ref-unknown {
+  border-style: dotted;
+  color: var(--dead);
+}
+
+.lean-label {
+  flex: none;
+  min-width: 2.6em;
+  font-family: var(--code);
+  font-size: 12.5px;
+  color: var(--ink-3);
+}
+
+.lean-source .lean {
+  max-height: 220px;
+  overflow: auto;
+}

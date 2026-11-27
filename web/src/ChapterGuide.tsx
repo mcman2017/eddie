@@ -1,7 +1,9 @@
 import { useEffect, useState } from "react";
-import { api, type ChapterDetail, type ChapterSummary, type ChapterTheorem, type Tier } from "./api";
+import { api, type ChapterDetail, type ChapterSummary, type ChapterTheorem, type ProofChapter, type Tier } from "./api";
 import { AudioWitness } from "./AudioWitness";
+import { MathProse } from "./MathProse";
 import { Prose } from "./Prose";
+import { routeText, writeRoute } from "./route";
 import { StatusMark } from "./StatusMark";
 import { actName } from "./theme";
 import { ReceiptLine, WitnessViewer } from "./WitnessViewer";
@@ -9,6 +11,15 @@ import { ReceiptLine, WitnessViewer } from "./WitnessViewer";
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 const TIERS: Tier[] = ["foundations", "machinery", "bottleneck", "main"];
 const short = (title: string) => title.split(" · ").pop() ?? title;
+
+type GuideView = "proof" | "audit";
+
+/** Who wrote a proof chapter, said plainly: a local or mock text is never presented as Ember output. */
+function proofBadge(p: ProofChapter): string {
+  if (p.provider === "ember") return "Decompiled from the Lean source by the R4 consolidator";
+  if (p.provider === "mock") return "Mock rehearsal text, not written by a model";
+  return `Decompiled from the Lean source by ${p.model ?? "the local model"} · local preview, not Ember`;
+}
 
 function day(iso: string | null): string {
   if (!iso) return "a later day";
@@ -38,6 +49,11 @@ interface Props {
 export function ChapterGuide({ slug, chapters, onChapter, onSelectDecl }: Props) {
   const [detail, setDetail] = useState<ChapterDetail | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [view, setView] = useState<GuideView>(() => (routeText("guide") === "audit" ? "audit" : "proof"));
+  const changeView = (next: GuideView) => {
+    setView(next);
+    writeRoute({ guide: next === "audit" ? "audit" : null });
+  };
 
   useEffect(() => {
     if (!slug) return;
@@ -62,6 +78,8 @@ export function ChapterGuide({ slug, chapters, onChapter, onSelectDecl }: Props)
   const audio = d.witnesses.filter((w) => w.kind === "audio");
   const spectrograms = d.witnesses.filter((w) => w.kind === "spectrogram");
   const text = d.synthesis_md ? (d.source === "seed" ? synopsis(d.synthesis_md, d.badge) : d.synthesis_md) : "";
+  const proof = d.proof ?? null;
+  const showProof = proof !== null && view === "proof";
 
   return (
     <article className="guide" data-testid="chapter-guide" data-slug={d.slug} aria-busy={stale}>
@@ -89,6 +107,13 @@ export function ChapterGuide({ slug, chapters, onChapter, onSelectDecl }: Props)
           <p className="stub-badge" data-testid="stub-badge">
             {d.badge}
           </p>
+        ) : proof && showProof ? (
+          <>
+            {proof.headline && <p className="guide-headline" data-testid="proof-headline">{proof.headline}</p>}
+            <p className={`proof-badge proof-${proof.provider}`} data-testid="proof-badge">
+              {proofBadge(proof)}
+            </p>
+          </>
         ) : d.source ? (
           <>
             {d.headline && <p className="guide-headline">{d.headline}</p>}
@@ -104,15 +129,36 @@ export function ChapterGuide({ slug, chapters, onChapter, onSelectDecl }: Props)
         ) : (
           <p className="stub-badge">No text yet: run make seed for the $0 structural stub</p>
         )}
+        {proof && (
+          <div className="guide-views" role="tablist" aria-label="How to read this chapter" data-testid="guide-view-switch">
+            <button type="button" role="tab" aria-selected={view === "proof"} data-testid="guide-view-proof" onClick={() => changeView("proof")}>
+              Proof
+            </button>
+            <button type="button" role="tab" aria-selected={view === "audit"} data-testid="guide-view-audit" onClick={() => changeView("audit")}>
+              Lean audit
+            </button>
+          </div>
+        )}
       </header>
 
-      {text && (
+      {proof && showProof && (
+        <div className="proof" data-testid="proof-view">
+          {proof.sections.map((sec) => (
+            <section key={sec.title} className="proof-section">
+              <h2>{sec.title}</h2>
+              <MathProse text={sec.md} refs={proof.refs} onSelectDecl={onSelectDecl} />
+            </section>
+          ))}
+        </div>
+      )}
+
+      {!showProof && text && (
         <div className="prose">
           <Prose text={text} />
         </div>
       )}
 
-      {(d.builds_on.length > 0 || d.feeds.length > 0) && (
+      {!showProof && (d.builds_on.length > 0 || d.feeds.length > 0) && (
         <section className="insp-section">
           <h2>Where it sits in the proof</h2>
           <div className="guide-flow">
@@ -130,20 +176,22 @@ export function ChapterGuide({ slug, chapters, onChapter, onSelectDecl }: Props)
         </section>
       )}
 
-      {d.final_theorems.length > 0 && (
+      {!showProof && d.final_theorems.length > 0 && (
         <section className="insp-section">
           <h2>Final theorems</h2>
           <TheoremList items={d.final_theorems} onSelectDecl={onSelectDecl} total={d.live_total} gates={false} />
         </section>
       )}
 
-      {d.bottlenecks.length > 0 && (
+      {!showProof && d.bottlenecks.length > 0 && (
         <section className="insp-section">
           <h2>Chokepoints</h2>
           <p className="guide-note">Every route from the final theorem to the stated share of the live proof runs through each of these.</p>
           <TheoremList items={d.bottlenecks} onSelectDecl={onSelectDecl} total={d.live_total} gates />
         </section>
       )}
+
+      {proof && !showProof && <LeanSource proof={proof} onSelectDecl={onSelectDecl} />}
 
       <section className="insp-section">
         <h2>See it and hear it</h2>
@@ -166,12 +214,56 @@ export function ChapterGuide({ slug, chapters, onChapter, onSelectDecl }: Props)
         )}
       </section>
 
-      {d.remark_steps.length > 0 && (
+      {!showProof && d.remark_steps.length > 0 && (
         <p className="guide-note">
           Matches the authors' summary PDF by keyword: {d.remark_steps.map((s) => `step ${s.number}, ${s.phrase}`).join("; ")}.
         </p>
       )}
     </article>
+  );
+}
+
+/** The audit view's record of exactly what the proof chapter was written from. */
+function LeanSource({ proof, onSelectDecl }: { proof: ProofChapter; onSelectDecl: (id: number) => void }) {
+  return (
+    <section className="insp-section" data-testid="lean-source">
+      <h2>Lean source of the proof chapter</h2>
+      <p className="guide-note">
+        The proof view was written from exactly these declarations; the labels match its tags. Results from other chapters
+        appear as statements only.
+      </p>
+      <ul className="theorems lean-source">
+        {proof.source.map((src) => (
+          <li key={src.label}>
+            <button type="button" className="theorem-name" onClick={() => onSelectDecl(src.id)}>
+              <span className="lean-label">{src.label}</span>
+              <span className="code">{src.name}</span>
+            </button>
+            <span className="theorem-gate">
+              {src.kind} · {src.role} · Chapter {src.chapter} · {src.path}:{src.lines[0]}
+              {src.truncated ? (src.imported ? " · statement only" : " · proof shortened") : ""}
+            </span>
+            <pre className="lean">
+              <code>{src.text}</code>
+            </pre>
+          </li>
+        ))}
+        {proof.mathlib.map((m) => (
+          <li key={m.label}>
+            <span className="theorem-name">
+              <span className="lean-label">{m.label}</span>
+              <span className="code">{m.name}</span>
+            </span>
+            <span className="theorem-gate">
+              {m.kind} · Mathlib · {m.path}:{m.line}
+            </span>
+            <pre className="lean">
+              <code>{m.text}</code>
+            </pre>
+          </li>
+        ))}
+      </ul>
+    </section>
   );
 }
 
