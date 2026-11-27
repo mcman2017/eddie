@@ -17,7 +17,7 @@ from eddie.decompile.bundle import Bundle, build_bundle, key_consumers
 from eddie.decompile.checks import CheckReport, KatexChecker, KatexUnavailable, check_doc
 from eddie.decompile.mathlib import MathlibIndex
 from eddie.decompile.parse import ProofDoc, parse_reply
-from eddie.decompile.store import ProofStore, Version
+from eddie.decompile.store import ProofStore, Version, recheck
 from eddie.decompile.tags import normalize, resolver
 from eddie.pipeline.calls import TEXT, text_part
 from eddie.planner.chapters import chapter_facts
@@ -123,7 +123,8 @@ async def decompile_chapter(ctx: Any, store: ProofStore, bundle: Bundle, *, prov
             done = store.by_step(key)
             if done is not None:
                 prev = done if done.proof_md.strip() else prev
-                best = done if done.status == "passing" else best
+                if done.status == "passing" and not recheck(done.headline, done.proof_md, bundle):
+                    best = done  # resumed: it still passes today's checks
                 continue
         refine = prev is not None
         version: Version | None = None
@@ -131,7 +132,9 @@ async def decompile_chapter(ctx: Any, store: ProofStore, bundle: Bundle, *, prov
             instructions = prompts.refine_instructions() if refine else prompts.draft_instructions()
             if refine:
                 assert prev is not None
-                text = prompts.refine_input(bundle, headline=prev.headline, markdown=prev.proof_md, problems=prev.problems,
+                # today's problems too: a resumed version was checked by the rules of its own day
+                problems = list(dict.fromkeys(prev.problems + recheck(prev.headline, prev.proof_md, bundle)))
+                text = prompts.refine_input(bundle, headline=prev.headline, markdown=prev.proof_md, problems=problems,
                                             warnings=prev.warnings, version=prev.version)
             else:
                 text = prompts.draft_input(bundle)

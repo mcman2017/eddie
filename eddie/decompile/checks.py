@@ -25,10 +25,10 @@ from typing import Any
 from eddie import paths
 from eddie.decompile.bundle import Bundle
 from eddie.decompile.latex import blocks, excerpt, math_segments, prose_text, split_math
-from eddie.decompile.parse import ProofDoc
+from eddie.decompile.parse import SECTIONS, ProofDoc
+from eddie.decompile.tags import TAG, resolver
 
 MIN_WORDS, SOFT_MIN, SOFT_MAX, MAX_WORDS = 450, 700, 2_000, 2_600
-TAG = re.compile(r"\[\[lean:([^\]\s]+)\]\]")
 LABEL = re.compile(r"^\s*\*\*\s*(Theorem|Lemma|Proposition|Corollary|Definition|Claim)\b[^*]*\*\*", re.I)
 BANNED = re.compile(r"\b(meta|anthropic|claude)\b", re.I)
 TELEMETRY = (
@@ -77,6 +77,132 @@ def _statement(kind: str, text: str) -> str:
 
 
 ITEM_LINE = re.compile(r"^\s*(?:[-*]|\d+\.)\s+")
+NEW_UNIT = re.compile(r"^\s*(?:\*\*\s*Proof|#|[-*]\s|\d+\.\s)")
+
+
+def _statement_units(doc: ProofDoc) -> list[tuple[str, str]]:
+    """(label, text) for what states a result: each labelled block with the display formulas and lower-case
+    continuation paragraphs right after it, and ("item", text) for each list item of the definitions and lemmas."""
+    units: list[tuple[str, str]] = []
+    for title, body in doc.sections:
+        bs = blocks(body)
+        i = 0
+        while i < len(bs):
+            m = LABEL.match(bs[i])
+            if m:
+                j = i + 1
+                while j < len(bs) and not LABEL.match(bs[j]) and not NEW_UNIT.match(bs[j]) and \
+                        (bs[j].lstrip().startswith(("$$", "\\[")) or bs[j].lstrip()[:1].islower()):
+                    j += 1
+                units.append((m.group(1), "\n\n".join(bs[i:j])))
+                i = j
+                continue
+            if title in (SECTIONS[1], SECTIONS[2]):
+                units += [("item", u) for u in _units(bs[i]) if ITEM_LINE.match(u)]
+            i += 1
+    return units
+
+
+def _states_a_proposition(kind: str | None, text: str) -> bool:
+    """A theorem or lemma, or a definition of a Prop: what the text must state in full."""
+    if kind in ("theorem", "lemma"):
+        return True
+    return kind in ("def", "abbrev") and bool(re.search(r":\s*Prop\s*:=", text))
+
+
+# conditions on a real part, as (relation, value) with the real part on the left: 0 < s.re is (">", "0")
+_FLIP = {"<": ">", "≤": "≥", ">": "<", "≥": "≤", "=": "=", "≠": "≠"}
+_LEAN_VAL = r"\(?\s*(1\s*/\s*2|\d+)(?:\s*:\s*ℝ\s*\))?"
+_LEAN_RE = r"(?:[\w)]+\.re\b|\bre\s+\w+)"
+LEAN_VAL_RE = re.compile(_LEAN_VAL + r"\s*(<|≤|=|≠)\s*" + _LEAN_RE)
+LEAN_RE_VAL = re.compile(_LEAN_RE + r"\s*(<|≤|=|≠|>|≥)\s*" + _LEAN_VAL)
+TEX_RE_TERM = re.compile(r"(?:\\operatorname\s*\{\s*Re\s*\}|\\mathrm\s*\{\s*Re\s*\}|\\text\s*\{\s*Re\s*\}|\\Re(?![A-Za-z])|"
+                         r"(?<![A-Za-z\\])Re(?![A-Za-z]))\s*(?:(?:\\left)?\((?:[^()]|\([^()]*\))*(?:\\right)?\)|\{[^{}]*\}|"
+                         r"\\[A-Za-z]+|[A-Za-z]'?)")
+TEX_HALF = re.compile(r"\\[td]?frac\s*(?:\{\s*1\s*\}\s*\{\s*2\s*\}|12(?!\d))|\b1\s*/\s*2\b|\b0\.5\b|½")
+TEX_REL = ((re.compile(r"\\(?:leq?|leqslant)(?![A-Za-z])"), "≤"), (re.compile(r"\\(?:geq?|geqslant)(?![A-Za-z])"), "≥"),
+           (re.compile(r"\\neq?(?![A-Za-z])"), "≠"), (re.compile(r"\\lt(?![A-Za-z])"), "<"),
+           (re.compile(r"\\gt(?![A-Za-z])"), ">"))
+TEX_VAL_RE = re.compile(r"(HALF|\b\d+)\s*(<|>|≤|≥|=|≠)\s*RE\b")
+TEX_RE_VAL = re.compile(r"\bRE\s*(<|>|≤|≥|=|≠)\s*(HALF|\d+\b)")
+WORD_FACTS = ((re.compile(r"\bcritical strip\b", re.I), {(">", "0"), ("<", "1")}),
+              (re.compile(r"\bcritical line\b", re.I), {("=", "1/2")}),
+              (re.compile(r"\bright of the critical line\b", re.I), {(">", "1/2")}))
+
+
+def _val(v: str) -> str:
+    return "1/2" if ("/" in v or v == "HALF") else v.strip()
+
+
+def re_facts_lean(text: str) -> set[tuple[str, str]]:
+    facts = {(_FLIP[m.group(2)], _val(m.group(1))) for m in LEAN_VAL_RE.finditer(text)}
+    return facts | {(m.group(1), _val(m.group(2))) for m in LEAN_RE_VAL.finditer(text)}
+
+
+def re_facts_text(block: str) -> set[tuple[str, str]]:
+    """The real-part conditions a passage states, in its formulas or in standard words."""
+    facts: set[tuple[str, str]] = set()
+    for seg in split_math(block):
+        if seg.kind not in ("inline", "display"):
+            continue
+        s = TEX_RE_TERM.sub(" RE ", seg.text)
+        s = TEX_HALF.sub(" HALF ", s)
+        for pattern, rel in TEX_REL:
+            s = pattern.sub(f" {rel} ", s)
+        facts |= {(_FLIP[m.group(2)], _val(m.group(1))) for m in TEX_VAL_RE.finditer(s)}
+        facts |= {(m.group(1), _val(m.group(2))) for m in TEX_RE_VAL.finditer(s)}
+    words = prose_text(block)
+    for pattern, implied in WORD_FACTS:
+        if pattern.search(words):
+            facts |= implied
+    return facts
+
+
+def _fact(f: tuple[str, str]) -> str:
+    return f"Re(s) {f[0]} {f[1]}"
+
+
+MALFORMED_TAG = re.compile(r"\[\[(?!lean:)[^\]\n]{1,80}\]\]")
+# the two classic slips about where the zeros are: they lie ON the critical line, inside the strip
+MISSTATEMENTS = (
+    (re.compile(r"\bnon-?vanishing\b[^.]{0,60}\bon the critical line\b|\bdoes not vanish\b[^.]{0,40}\bon the critical line\b|"
+                r"\bno zeros?\b[^.]{0,40}\bon the critical line\b", re.I),
+     "puts the non-vanishing on the critical line; the zeros lie on it, and the non-vanishing is to its right"),
+    (re.compile(r"\bno zeros?\b[^.]{0,40}\b(?:in|within|inside) (?:the|this) (?:critical )?strip\b|"
+                r"\bcannot vanish\b[^.]{0,30}\b(?:in|within) (?:the|this) (?:critical )?strip\b|"
+                r"\bnon-?vanishing\b[^.]{0,30}\b(?:in|within|on) (?:the|this) (?:critical )?strip\b", re.I),
+     "says there are no zeros in the critical strip; the source puts them on the line Re(s) = 1/2 inside it"),
+)
+SAME_AS = re.compile(r"\b(?:the same as|same as the|as above|likewise|analogous(?:ly)? to)\b", re.I)
+HAND_WAVE = re.compile(r"\b(?:bridges? (?:this|the) gap|the proof in the (?:Lean )?source)\b", re.I)
+
+
+def _named(full: str, block: str) -> bool:
+    """Whether a passage refers to a declaration by name: its tag; a name of two or more parts as a word or
+    spelled out (EveryCharacter, "Riemann hypothesis", "Half-Plane"); a one-word name such as Strip only
+    quoted or emphasized, since the plain word is ordinary prose."""
+    if f"[[lean:{full}]]" in block:
+        return True
+    short = full.rsplit(".", 1)[-1]
+    parts = re.findall(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|\d+", short)
+    if len(parts) >= 2:
+        prose = re.sub(r"[\s-]+", " ", prose_text(block).lower())
+        if re.search(rf"\b{re.escape(short)}\b", block) or " ".join(p.lower() for p in parts) in prose:
+            return True
+    return bool(re.search(rf"(?:\"|“|\*|\\textit\{{|\\emph\{{|\\mathrm\{{|\\text\{{){re.escape(short)}(?:\"|”|\*|\}})", block))
+
+
+def _conclusion(statement: str) -> str:
+    """What a theorem concludes: the type after its last top-level colon."""
+    depth, last = 0, -1
+    for i, ch in enumerate(statement):
+        if ch in "([{⟨":
+            depth += 1
+        elif ch in ")]}⟩":
+            depth -= 1
+        elif ch == ":" and depth == 0 and statement[i + 1:i + 2] != "=":
+            last = i
+    return statement[last + 1:] if last >= 0 else ""
 
 
 def _units(block: str) -> list[str]:
@@ -221,10 +347,32 @@ def check_doc(doc: ProofDoc, bundle: Bundle, *, katex: KatexChecker | None, requ
             rep.problems.append(f"{excerpt(block, 60)!r} claims an equivalence, but the Lean it cites proves only an "
                                 "implication")
     kinds = {**{m.name: m.kind for m in bundle.mathlib}, **{d.name: d.kind for d in bundle.decls}}
-    for block in blocks(md):
-        m = LABEL.match(block)
-        if not m:
+    raw = {**{m.name: m.text for m in bundle.mathlib}, **{d.name: d.text for d in bundle.decls}}
+    table = resolver(bundle)
+    prev: set[tuple[str, str]] = set()
+    for label, block in _statement_units(doc):
+        have = re_facts_text(block)
+        if SAME_AS.search(prose_text(block)):  # "the same as the statement above, but for primitive χ"
+            have |= prev
+        prev = have
+        stated = TAG.search(block)
+        if stated and _states_a_proposition(kinds.get(stated.group(1)), raw.get(stated.group(1), "")):
+            name = stated.group(1)
+            need = re_facts_lean(texts[name])
+            if kinds.get(name) in ("theorem", "lemma"):  # a conclusion that is a named Prop, such as `: Strip`
+                for token in re.findall(r"[A-Za-z_][\w.']*", _conclusion(texts[name])):
+                    full = table.get(token)
+                    if full and full != name and not _named(full, block) and \
+                            _states_a_proposition(kinds.get(full), raw.get(full, "")):
+                        need |= re_facts_lean(texts[full])
+            missing = need - have
+            if missing:
+                rep.problems.append(f"the statement of {name} in {excerpt(block, 40)!r} leaves out "
+                                    f"{', '.join(sorted(_fact(f) for f in missing))}, which its Lean statement has")
+        if label == "item":
             continue
+        m = LABEL.match(block)
+        assert m is not None
         body = TAG.sub(" ", block[m.end():])
         has_math = any(s.kind in ("inline", "display") for s in split_math(body))
         if not has_math and len(prose_text(body).split()) < STATEMENT_MIN_WORDS:
@@ -233,15 +381,26 @@ def check_doc(doc: ProofDoc, bundle: Bundle, *, katex: KatexChecker | None, requ
         for tag in TAG.findall(block):
             if kinds.get(tag) not in ("theorem", "lemma"):
                 continue
-            for prop in NAMED_HYPOTHESIS.findall(texts.get(tag, "")):
-                if kinds.get(prop) in ("def", "abbrev") and f"[[lean:{prop}]]" not in block and \
-                        prop.rsplit(".", 1)[-1] not in prose_text(block):
+            for short in NAMED_HYPOTHESIS.findall(texts.get(tag, "")):
+                prop = table.get(short, short)  # (h : HalfPlane) inside namespace Claim is Claim.HalfPlane
+                if kinds.get(prop) in ("def", "abbrev") and not _named(prop, block):
                     rep.problems.append(f"the statement of {tag} drops its hypothesis {prop}: say 'Assume "
                                         f"{prop.rsplit('.', 1)[-1]}' and cite [[lean:{prop}]]")
         tex = " ".join(s.text for s in split_math(block) if s.kind in ("inline", "display"))
         cited = [texts[x] for x in TAG.findall(block) if x in texts]
         if any("Gammaℝ" in x for x in cited) and PLAIN_GAMMA.search(tex) and not REAL_GAMMA.search(tex):
             rep.problems.append(f"{excerpt(block, 50)!r} writes Γ where the Lean it cites uses Γ_ℝ (Mathlib's Gammaℝ)")
+    for bad in sorted(set(MALFORMED_TAG.findall(md)))[:6]:
+        rep.problems.append(f"{bad} is not a tag the reader can open: write [[lean:Name]] with a name from the source")
+    for block in blocks(md):
+        for pattern, why in MISSTATEMENTS:
+            if pattern.search(prose_text(block)):
+                rep.problems.append(f"{excerpt(block, 50)!r} {why}")
+    proof = dict(doc.sections).get(SECTIONS[3], "")
+    for block in blocks(proof):
+        if HAND_WAVE.search(prose_text(block)):
+            rep.problems.append(f"{excerpt(block, 60)!r} defers to the source instead of giving the step: "
+                                "write the step the Lean takes, or leave the claim out")
     if any(TRIVIAL_LEAN.search(x) for x in texts.values()):
         for block in blocks(md):
             if TRIVIAL_WRONG.search(prose_text(block)) or any(TRIVIAL_WRONG.search(s.text) for s in split_math(block)

@@ -34,20 +34,35 @@ def resolver(bundle: Bundle) -> dict[str, str]:
     return out
 
 
+ALT_TAG = re.compile(r"\[\[(?:L|M|Lean|LEAN|lean4|Lean4)\s*:\s*([^\]\s]+)\]\]")  # [[M:RiemannHypothesis]]
+
+
+def _resolve(name: str, table: dict[str, str]) -> str | None:
+    target = table.get(name)
+    if target is None:  # a projection such as claimAll.2.1 cites claimAll
+        stem = re.sub(r"(?:\.\d+)+$", "", name)
+        target = table.get(stem) if stem != name else None
+    return target
+
+
 def normalize(md: str, table: dict[str, str]) -> tuple[str, int]:
     """Rewrite every resolvable tag to its full name; returns the text and how many tags changed."""
     changed = 0
 
     def fix(m: re.Match[str]) -> str:
         nonlocal changed
-        name = m.group(1)
-        target = table.get(name)
-        if target is None:  # a projection such as claimAll.2.1 cites claimAll
-            stem = re.sub(r"(?:\.\d+)+$", "", name)
-            target = table.get(stem) if stem != name else None
-        if target is None or target == name:
+        target = _resolve(m.group(1), table)
+        if target is None or target == m.group(1):
             return m.group(0)
         changed += 1
         return f"[[lean:{target}]]"
 
-    return TAG.sub(fix, md), changed
+    def alt(m: re.Match[str]) -> str:
+        nonlocal changed
+        target = _resolve(m.group(1), table)
+        if target is None:
+            return m.group(0)
+        changed += 1
+        return f"[[lean:{target}]]"
+
+    return TAG.sub(fix, ALT_TAG.sub(alt, md)), changed

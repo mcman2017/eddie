@@ -99,10 +99,18 @@ def parse_reply(text: str, *, refine: bool = False) -> ProofDoc:
     else:
         first = _H2.search(raw)
         lead = raw[: first.start()].strip() if first else ""
+        nxt = _H2.search(raw, first.end()) if first else None
+        stray = raw[first.end(): nxt.start()].strip() if first and nxt else ""
+        later = [section_for(h.group(1)) for h in _H2.finditer(raw, first.end())] if first else []
         if lead and "\n" not in lead and len(lead.split()) <= 25:  # a lone first line is the headline
             headline = lead.lstrip("#").strip().strip("*").strip()
             raw = raw[first.start():] if first else raw
             warnings.append("the headline came without its HEADLINE: label")
+        elif first and nxt and not lead and section_for(first.group(1)) in later and stray and "\n" not in stray \
+                and len(stray.split()) <= 25:  # "## Main theorem…" over the headline, then all four sections
+            headline = stray.strip("*").strip()
+            raw = raw[nxt.start():]
+            warnings.append("the headline came under a stray section heading, without its HEADLINE: label")
         else:
             problems.append("no HEADLINE: line")
 

@@ -137,15 +137,19 @@ def local_measurements(settings: Settings, db: Path | None) -> dict[str, Any]:
     if db is not None and db.exists():
         con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
         try:
-            rows = [r[0] for r in con.execute("SELECT length(proof_md) + length(COALESCE(headline, '')) FROM proof_chapters "
-                                              "WHERE provider = 'local'")]
+            # finished chapters: the passing versions, or failing ones with text (a cut-off reply is not a chapter)
+            size = "length(proof_md) + length(COALESCE(headline, ''))"
+            rows = [r[0] for r in con.execute(f"SELECT {size} FROM proof_chapters WHERE provider = 'local' "
+                                              "AND status = 'passing'")]
+            rows = rows or [r[0] for r in con.execute(f"SELECT {size} FROM proof_chapters WHERE provider = 'local' "
+                                                      "AND length(proof_md) > 0")]
         except sqlite3.OperationalError:
             rows = []
         finally:
             con.close()
         if rows:
             out["chapter_chars"] = int(statistics.mean(rows))
-            out["visible"] = (round(statistics.mean(rows) / 3.2), f"chapters the local runs wrote ({len(rows)})")
+            out["visible"] = (round(statistics.mean(rows) / 3.2), f"finished chapters the local runs wrote ({len(rows)})")
     return out
 
 

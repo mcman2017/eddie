@@ -445,3 +445,88 @@ def test_a_version_that_fails_todays_checks_is_never_shown(tmp_path):
     assert latest_passing(con, b.slug)["version"] == 1 and passing_slugs(con) == {b.slug}
     con.execute("DELETE FROM proof_chapters WHERE version = 1")
     assert latest_passing(con, b.slug) is None and passing_slugs(con) == set()
+
+
+def _facts_bundle() -> Bundle:
+    b = bundle()
+
+    def decl(label: str, i: int, name: str, kind: str, text: str) -> SourceDecl:
+        return SourceDecl(label=label, id=i, name=name, kind=kind, module="M", path="M.lean", lines=(i, i), chapter=2,
+                          chapter_title="Demo", role="lemma", imported=False, text=text, truncated=False, context=None)
+
+    b.decls += [
+        decl("L4", 10, "Demo.Half", "def", "def Demo.Half : Prop :=\n  ∀ (s : ℂ), 1 / 2 < s.re → s ≠ 1 → Demo.f s ≠ 0"),
+        decl("L5", 11, "Demo.Strip", "def", "def Demo.Strip : Prop :=\n  ∀ (s : ℂ), 0 < s.re → s.re < 1 → Demo.f s = 0 → s.re = 1 / 2"),
+        decl("L6", 12, "Demo.strip", "theorem", "theorem strip (h : Half) : Strip := by\n  intro s h0 h1 hz\n  exact absurd hz (h s (by linarith) (by simp))"),
+    ]
+    return b
+
+
+def _section_problems(b: Bundle, lemmas: str = "Nothing intermediate.", proof_note: str = "") -> list[str]:
+    text = good_text().replace("Nothing intermediate.", lemmas + "\n\nNothing intermediate.")
+    if proof_note:
+        text = text.replace("\\tfrac{1}{2}.\n$$\n\n", "\\tfrac{1}{2}.\n$$\n\n" + proof_note + "\n\n")
+    return check_doc(parse_reply(text), b, katex=None, require_katex=False).problems
+
+
+def test_real_part_conditions_must_be_the_ones_the_lean_states():
+    from eddie.decompile.checks import re_facts_lean, re_facts_text
+
+    assert re_facts_lean("∀ s, 0 < s.re → s.re < 1 → f s = 0 → s.re = 1 / 2 ∧ (1 / 2 : ℝ) < z.re ∧ 0 < re w") == {
+        (">", "0"), ("<", "1"), ("=", "1/2"), (">", "1/2")}
+    assert re_facts_text("with $0 < \\operatorname{Re}(s) < 1$, $\\Re(1-s) \\ge \\tfrac12$ and $\\mathrm{Re}\\,s \\neq \\frac{1}{2}$") \
+        >= {(">", "0"), ("<", "1"), ("≥", "1/2")}
+    assert re_facts_text("its zeros lie on the critical line") == {("=", "1/2")}
+
+    b = _facts_bundle()
+    wrong = "* **Half:** For every $s$ with $0 < \\operatorname{Re}(s) < 1$, $f(s) \\neq 0$ [[lean:Demo.Half]]."
+    assert any("Demo.Half" in p and "leaves out Re(s) > 1/2" in p for p in _section_problems(b, wrong))
+    right = "* **Half:** For every $s$ with $\\operatorname{Re}(s) > \\tfrac{1}{2}$ and $s \\ne 1$, $f(s) \\neq 0$ [[lean:Demo.Half]]."
+    assert _section_problems(b, right) == []
+    # a theorem that concludes a named Prop states its conditions, unless it names it (a one-word name only quoted,
+    # emphasized or tagged: "the Strip Lemma" does not name Strip)
+    vague = "* **The Strip Lemma:** [[lean:Demo.strip]] Given Half-hypothesis, $f(s) \\neq 0$ for $0 < \\operatorname{Re}(s) < 1$."
+    assert any("Demo.strip" in p and "Re(s) = 1/2" in p for p in _section_problems(b, vague))
+    named = "* **The Strip Lemma:** [[lean:Demo.strip]] Assume **Half** [[lean:Demo.Half]]; then **Strip** holds."
+    assert _section_problems(b, named) == []
+    # "the same as above" inherits the conditions of the item before it
+    same = ("* **Strip:** If $0 < \\operatorname{Re}(s) < 1$ and $f(s) = 0$, then $\\operatorname{Re}(s) = \\frac12$ "
+            "[[lean:Demo.Strip]].\n* **Strip, restated:** The same as the statement above [[lean:Demo.Strip]].")
+    assert _section_problems(b, same) == []
+
+
+def test_a_theorem_formula_in_its_own_paragraph_is_part_of_its_statement():
+    b = _facts_bundle()
+    block = "**Lemma 7.** [[lean:Demo.strip]] Assume Half [[lean:Demo.Half]]. Then:\n\n$$\n0 < \\operatorname{Re}(s) < 1,\\ f(s) = 0 \\implies \\operatorname{Re}(s) = \\tfrac{1}{2}.\n$$"
+    assert _section_problems(b, block) == []
+
+
+def test_a_proof_that_defers_to_the_source_is_refused():
+    note = "The proof in the source relies on the trivial character to bridge this gap."
+    assert any("defers to the source" in p for p in _section_problems(bundle(), proof_note=note))
+
+
+def test_tags_with_a_wrong_prefix_are_rewritten_when_the_name_resolves():
+    from eddie.decompile.tags import normalize, resolver
+
+    text, n = normalize("See [[M:Demo.main]] and [[L:main]], not [[M:Nope.thing]].", resolver(bundle()))
+    assert n == 2 and text == "See [[lean:Demo.main]] and [[lean:Demo.main]], not [[M:Nope.thing]]."
+
+
+def test_a_headline_under_a_stray_section_heading_is_recovered():
+    body = good_text().replace("HEADLINE: Zeros sit on the line\n\n", f"## {SECTIONS[3]}\n\nZeros sit on the line.\n\n")
+    doc = parse_reply(body)
+    assert doc.headline == "Zeros sit on the line." and "no HEADLINE: line" not in doc.problems
+    assert doc.markdown.count(f"## {SECTIONS[3]}") == 1 and "Zeros sit on the line." not in doc.markdown
+
+
+def test_malformed_tags_and_the_two_classic_zero_slips_are_refused():
+    b = bundle()
+    assert any("[[M:riemannZeta]] is not a tag" in p for p in _section_problems(b, "Here $\\zeta$ [[M:riemannZeta]] is zeta."))
+    on_line = "This gives the non-vanishing of the Riemann zeta function on the critical line."
+    assert any("puts the non-vanishing on the critical line" in p for p in _section_problems(b, on_line))
+    in_strip = "We show that no zeros can exist in this strip."
+    assert any("no zeros in the critical strip" in p for p in _section_problems(b, in_strip))
+    fine = ("There are no zeros to the right of the critical line, and the zeros in the critical strip lie on it; "
+            "this is the non-vanishing in the right half of the critical strip.")
+    assert _section_problems(b, fine) == []

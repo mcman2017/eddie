@@ -163,17 +163,19 @@ def _version(r: sqlite3.Row) -> Version:
                    json.loads(r["problems"]), json.loads(r["warnings"]))
 
 
-def recheck(headline: str | None, proof_md: str, bundle: dict[str, Any]) -> list[str]:
+def recheck(headline: str | None, proof_md: str, bundle: Any) -> list[str]:
     """Today's problems with a stored version: every check but KaTeX, which it passed when it was stored.
 
     Checks only get stricter, so a version stored as passing may fail them now; it is then never shown.
+    `bundle` is a Bundle or its JSON form.
     """
     from eddie.decompile.bundle import Bundle
     from eddie.decompile.checks import check_doc
     from eddie.decompile.parse import parse_reply
 
     doc = parse_reply(f"HEADLINE: {headline or ''}\n\n{proof_md}")
-    return check_doc(doc, Bundle.from_json(bundle), katex=None, require_katex=False).problems
+    b = bundle if isinstance(bundle, Bundle) else Bundle.from_json(bundle)
+    return check_doc(doc, b, katex=None, require_katex=False).problems
 
 
 def latest_passing(con: sqlite3.Connection, slug: str, schema: str = "main") -> dict[str, Any] | None:

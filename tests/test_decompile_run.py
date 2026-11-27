@@ -326,3 +326,26 @@ def test_the_spend_menu_prices_six_products_from_the_same_model(world):
         assert r["calls"] > 0 and 0 < r["expected_nano"] <= r["high_nano"] <= r["worst_nano"], r
     assert rows[-1]["calls"] == sum(r["calls"] for r in rows[:-1])
     assert rows[-1]["expected_nano"] == sum(r["expected_nano"] for r in rows[:-1])
+
+
+def test_a_resumed_refine_is_told_the_problems_todays_checks_find(world, tmp_path, monkeypatch):
+    import dataclasses
+
+    import eddie.decompile.run as run_mod
+
+    data, facts, chapters = world
+    settings = settings_for(load_settings(), "mock")
+    db = tmp_path / "preview.sqlite"
+    opts = RunOptions(phase="decompile", concurrency=1, db=db, chapters=chapters[:1], passes=1, provider="mock", katex=KATEX)
+    assert run(settings, opts, log=lambda *_: None).calls == 1  # pass 1 is stored as passing
+    told: list[list[str]] = []
+    real_input = run_mod.prompts.refine_input
+
+    def spy(*a, **k):
+        told.append(k["problems"])
+        return real_input(*a, **k)
+
+    monkeypatch.setattr(run_mod, "recheck", lambda *_a, **_k: ["a rule added since"])
+    monkeypatch.setattr(run_mod.prompts, "refine_input", spy)
+    summary = run(settings, dataclasses.replace(opts, passes=2), log=lambda *_: None)
+    assert summary.calls == 1 and told == [["a rule added since"]]  # pass 1 resumed for free, its new problem passed on
