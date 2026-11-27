@@ -686,7 +686,7 @@ def cmd_decompile_bundle(args: argparse.Namespace) -> int:
     _out(b.render())
     _out("")
     _out(f"chapter {b.chapter} ({b.slug}): {len(b.own)} declarations + {len(b.imported)} imported + {len(b.mathlib)} "
-         f"Mathlib, {b.chars:,} of {b.budget_chars:,} characters ({b.profile} profile), bundle {b.sha256[:12]}"
+         f"Mathlib, {b.bytes:,} of {b.budget_bytes:,} bytes ({b.profile} profile), bundle {b.sha256[:12]}"
          + ("; " + "; ".join(b.notes) if b.notes else ""))
     return 0
 

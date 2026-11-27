@@ -130,7 +130,7 @@ def bundle() -> Bundle:
                       context=None)
     math = MathlibDecl(label="M1", name="riemannZeta", kind="def", path="Mathlib/Z.lean", line=3, doc="zeta", text="def riemannZeta")
     return Bundle(slug="demo", chapter=2, chapters=2, title="Demo", tier_label="Summit", act="Act IV", profile="local",
-                  budget_chars=36_000, decls=[decl], mathlib=[math], mathlib_rev="abc", mathlib_missing=[], builds_on=[],
+                  budget_bytes=42_000, decls=[decl], mathlib=[math], mathlib_rev="abc", mathlib_missing=[], builds_on=[],
                   feeds=[], key_order=["Demo.main"])
 
 

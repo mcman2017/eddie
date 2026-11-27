@@ -111,7 +111,7 @@ class MathlibIndex:
         parts = ident.split(".")
         for i in range(len(parts)):
             suffix = ".".join(parts[i:])
-            if suffix in STOP or len(suffix) < 3:
+            if suffix in STOP or ("." not in suffix and len(suffix) < 6):  # `ext`, `comp`: too generic to guess
                 continue
             if suffix in self.entries:
                 return self.entries[suffix]

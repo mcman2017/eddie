@@ -187,7 +187,7 @@ def estimate(settings: Settings, *, chapters: tuple[int, ...] | None = None, max
             refine_text = prompts.refine_input(b, headline="x" * 80, markdown=_placeholder(chapter_chars),
                                                problems=["x" * 80] * 3, warnings=["x" * 80] * 5, version=1)
             refine_bound = _bound(refine_ins, refine_text, max_out=MAX_OUT)
-            est.chapters.append({"chapter": b.chapter, "slug": b.slug, "title": b.title, "source_chars": b.chars,
+            est.chapters.append({"chapter": b.chapter, "slug": b.slug, "title": b.title, "source_bytes": b.bytes,
                                  "draft_bound": draft_bound, "refine_bound": refine_bound})
             est.calls.append(_call(b.chapter, "draft", draft_bound, MAX_OUT, est.ratio, out_expected, out_high))
             for k in range(2, max_passes + 1):

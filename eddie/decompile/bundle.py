@@ -30,13 +30,14 @@ from eddie.planner.chapters import ACT, bottlenecks, chapter_facts, short_title
 DEF_KINDS = frozenset({"def", "abbrev", "structure", "class", "inductive", "instance", "opaque", "axiom"})
 LEMMA_KINDS = frozenset({"theorem", "lemma"})
 SMALL_CHAPTER = 40  # live declarations: below this a chapter goes in whole
+MATHLIB_PER_GROUP = 10  # so the first theorem's library names cannot crowd out the next theorem's
 KEY_CHOKEPOINTS = 10  # per chapter, as consumers when finding another chapter's interface
 
 
 @dataclass(frozen=True)
 class Profile:
     name: str
-    budget_chars: int
+    budget_bytes: int  # UTF-8 bytes of the rendered source: what the governor's upper-bound estimate counts
     body_cap: int
     interface: int
     chokepoints: int
@@ -47,12 +48,14 @@ class Profile:
 
 
 PROFILES = {
-    # gemma4-prod on the gateway: 32k context, 8,192 output tokens
-    "local": Profile("local", budget_chars=36_000, body_cap=2_400, interface=6, chokepoints=4, defs_per_decl=6,
-                     lemmas_per_decl=3, imported_cap=900, mathlib_max=12),
-    # Ember: room for longer bodies and more lemmas (still far below the 190K-token refusal)
-    "ember": Profile("ember", budget_chars=90_000, body_cap=6_000, interface=10, chokepoints=8, defs_per_decl=8,
-                     lemmas_per_decl=5, imported_cap=1_600, mathlib_max=20),
+    # gemma4-prod on the gateway: 32,768 tokens of context, 8,192 of them for the answer, and about
+    # 6k for the instructions and the style bank: the source gets what is left (Lean is ~3 bytes a token)
+    "local": Profile("local", budget_bytes=42_000, body_cap=2_400, interface=6, chokepoints=4, defs_per_decl=6,
+                     lemmas_per_decl=3, imported_cap=900, mathlib_max=20),
+    # Ember: room for longer bodies and more lemmas. Instructions, the style bank and a refine pass's
+    # chapter add about 40 KB, so every request stays well under the governor's 190,000-token refusal.
+    "ember": Profile("ember", budget_bytes=120_000, body_cap=6_000, interface=10, chokepoints=8, defs_per_decl=8,
+                     lemmas_per_decl=5, imported_cap=1_600, mathlib_max=32),
 }
 
 
@@ -94,7 +97,7 @@ class Bundle:
     tier_label: str
     act: str
     profile: str
-    budget_chars: int
+    budget_bytes: int
     decls: list[SourceDecl]
     mathlib: list[MathlibDecl]
     mathlib_rev: str | None
@@ -123,6 +126,11 @@ class Bundle:
     @property
     def chars(self) -> int:
         return sum(len(d.text) for d in self.decls) + sum(len(m.text) + len(m.doc or "") for m in self.mathlib)
+
+    @property
+    def bytes(self) -> int:
+        """UTF-8 size of the rendered source, the part the budget governs."""
+        return len(self.render_source().encode("utf-8"))
 
     def to_json(self) -> dict[str, Any]:
         out = asdict(self)
@@ -332,41 +340,49 @@ def build_bundle(con: sqlite3.Connection, slug: str, *, profile: str = "local", 
         if not picks:
             pick(f["head"]["id"], "chapter head")
 
-    # one level of what each pick uses, placed right after it (so the budget cuts the least important
-    # material first): definitions in full, same-chapter lemmas; other chapters' results go last
+    # Each pick is followed by what it uses: definitions (in full; they explain synthetic names), lemmas of
+    # the same chapter, results imported from other chapters (statements only), and the Mathlib entries its
+    # text names. Groups are added in the picks' order, so the budget cuts the least important group, never
+    # the definitions an important theorem needs.
     primary = list(picks.items())
-    picks = {}
-    imported: dict[int, str] = {}
+    primary_ids = {p for p, _ in primary}
+    seen: set[int] = set()
+    groups: list[list[tuple[int, str, bool]]] = []  # (decl id, role, imported)
     for decl_id, role in primary:
-        picks.setdefault(decl_id, role)
-        defs = lemmas = 0
+        if decl_id in seen:
+            continue
+        seen.add(decl_id)
+        group = [(decl_id, role, False)]
+        defs = lemmas = results = 0
         for d in _deps(con, decl_id):
-            if d["id"] in picks or d["id"] in imported or any(d["id"] == p for p, _ in primary):
+            if d["id"] in seen or d["id"] in primary_ids:
                 continue
             same = d["pillar_id"] == pid
             if d["kind"] in DEF_KINDS and defs < prof.defs_per_decl:
                 defs += 1
-                if same:
-                    picks[d["id"]] = "definition"
-                else:
-                    imported[d["id"]] = "definition"
+                group.append((d["id"], "definition", not same))
+                seen.add(d["id"])
             elif d["kind"] in LEMMA_KINDS and d["live"]:
                 if same and lemmas < prof.lemmas_per_decl:
                     lemmas += 1
-                    picks[d["id"]] = "lemma"
-                elif not same:
-                    imported[d["id"]] = "result"
+                    group.append((d["id"], "lemma", False))
+                    seen.add(d["id"])
+                elif not same and results < prof.lemmas_per_decl:
+                    results += 1
+                    group.append((d["id"], "result", True))
+                    seen.add(d["id"])
+        groups.append(group)
 
     decls: list[SourceDecl] = []
-    used = 0
-    labels = iter(range(1, 10_000))
+    mathlib_decls: list[MathlibDecl] = []
+    used = 0  # UTF-8 bytes of the rendered entries so far
     skipped = 0
 
-    def add(decl_id: int, role: str, *, is_imported: bool) -> None:
+    def add(decl_id: int, role: str, *, is_imported: bool) -> SourceDecl | None:
         nonlocal used, skipped
         row = reader.row(decl_id)
         if row is None or not row["full_name"]:
-            return
+            return None
         m = con.execute("SELECT pillar_id FROM decl_metrics WHERE decl_id = ?", (decl_id,)).fetchone()
         owner = by_pillar.get(m[0]) if m else None
         statement_only = is_imported and row["kind"] not in DEF_KINDS
@@ -374,54 +390,64 @@ def build_bundle(con: sqlite3.Connection, slug: str, *, profile: str = "local", 
         text, cut = reader.text(row, cap=cap, statement_only=statement_only)
         if is_imported and row["kind"] in DEF_KINDS and len(text) > prof.imported_cap:
             text, cut = reader.text(row, cap=0, statement_only=True)
-        if used + len(text) > prof.budget_chars:
-            skipped += 1
-            return
-        used += len(text)
-        decls.append(SourceDecl(
-            label=f"L{next(labels)}", id=decl_id, name=row["full_name"], kind=row["kind"], module=row["module"],
+        entry = SourceDecl(
+            label=f"L{len(decls) + 1}", id=decl_id, name=row["full_name"], kind=row["kind"], module=row["module"],
             path=row["path"], lines=(row["start_line"], row["end_line"]),
             chapter=owner["chapter"] if owner else 0, chapter_title=owner["title"] if owner else "outside the proof cone",
             role=role if not is_imported else ("definition, imported" if role == "definition" else "imported result"),
-            imported=is_imported, text=text, truncated=cut, context=row["context"]))
+            imported=is_imported, text=text, truncated=cut, context=row["context"])
+        cost = len(_render_decl(entry).encode("utf-8")) + 1
+        if used + cost > prof.budget_bytes:
+            skipped += 1
+            return None
+        used += cost
+        decls.append(entry)
+        return entry
 
-    for decl_id, role in picks.items():
-        add(decl_id, role, is_imported=False)
-    for decl_id, role in imported.items():
-        add(decl_id, role, is_imported=True)
-    if skipped:
-        notes.append(f"{skipped} declarations left out to stay within {prof.budget_chars:,} characters")
-
-    mathlib_decls: list[MathlibDecl] = []
-    missing: list[str] = []
-    rev = None
-    if mathlib is not None:
-        rev = mathlib.rev
-        seen_names = {d.name for d in decls}
+    def add_mathlib(added: list[SourceDecl]) -> None:
+        nonlocal used
+        own_names = {d.name for d in decls}
+        have = {m.name for m in mathlib_decls}
         wanted: list[str] = []
-        for d in decls:  # statements first: they are what a reader must understand
+        for d in added:  # statements first: they are what a reader must understand
             for ident in identifiers(d.text.split(":=")[0]) + identifiers(d.text):
-                if ident not in seen_names and ident not in wanted:
+                if ident not in own_names and ident not in wanted:
                     wanted.append(ident)
+        opens = _opens(decls)
+        taken = 0
         for ident in wanted:
-            if len(mathlib_decls) >= prof.mathlib_max:
-                break
-            hit = mathlib.lookup(ident, opens=_opens(decls))
-            if hit is None or hit["name"] in {m.name for m in mathlib_decls}:
+            if len(mathlib_decls) >= prof.mathlib_max or taken >= MATHLIB_PER_GROUP:
+                return
+            hit = mathlib.lookup(ident, opens=opens)
+            if hit is None or hit["name"] in have:
                 continue
-            text = hit["text"]
-            if used + len(text) > prof.budget_chars:
-                break
-            used += len(text) + len(hit.get("doc") or "")
-            mathlib_decls.append(MathlibDecl(label=f"M{len(mathlib_decls) + 1}", name=hit["name"], kind=hit["kind"],
-                                             path=hit["path"], line=hit["line"], doc=hit.get("doc"), text=text))
-    else:
-        missing = sorted(_likely_mathlib(decls))
+            entry = MathlibDecl(label=f"M{len(mathlib_decls) + 1}", name=hit["name"], kind=hit["kind"], path=hit["path"],
+                                line=hit["line"], doc=hit.get("doc"), text=hit["text"])
+            cost = len(_render_mathlib(entry).encode("utf-8")) + 1
+            if used + cost > prof.budget_bytes:
+                continue
+            used += cost
+            taken += 1
+            have.add(entry.name)
+            mathlib_decls.append(entry)
+
+    for group in groups:
+        added = [e for e in (add(i, role, is_imported=imp) for i, role, imp in group) if e is not None]
+        if mathlib is not None and added:
+            add_mathlib(added)
+    if skipped:
+        notes.append(f"{skipped} declarations left out to stay within {prof.budget_bytes:,} bytes")
+    # the rendered source lists this chapter's declarations, then the imported ones: keep labels in that order
+    decls.sort(key=lambda d: d.imported)
+    for i, d in enumerate(decls, start=1):
+        d.label = f"L{i}"
+    rev = mathlib.rev if mathlib is not None else None
+    missing = [] if mathlib is not None else sorted(_likely_mathlib(decls))
     own_order = [d.name for d in sorted((d for d in decls if not d.imported),
                                         key=lambda d: -_mass(con, d.id))][:12]
     return Bundle(
         slug=slug, chapter=f["chapter"], chapters=f["chapters"], title=f["title"], tier_label=f["tier_label"],
-        act=ACT.get(f["tier"], ""), profile=profile, budget_chars=prof.budget_chars, decls=decls, mathlib=mathlib_decls,
+        act=ACT.get(f["tier"], ""), profile=profile, budget_bytes=prof.budget_bytes, decls=decls, mathlib=mathlib_decls,
         mathlib_rev=rev, mathlib_missing=missing,
         builds_on=[{"chapter": n["chapter"], "title": n["title"], "slug": n["slug"]} for n in f["builds_on"]],
         feeds=[{"chapter": n["chapter"], "title": n["title"], "slug": n["slug"]} for n in f["feeds"]],

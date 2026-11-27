@@ -25,6 +25,7 @@ REGION = "R4.consolidator"
 MAX_OUTPUT = {"local": 8_192, "ember": 16_384, "mock": 8_192}
 EFFORT = {"local": "medium", "ember": "high", "mock": "high"}
 CAP_MARGIN = 300  # an answer this close to the output cap is treated as cut off
+LOCAL_CONTEXT = 32_768  # the gateway's num_ctx for its chat model: prompt and answer share it
 
 
 def provider_of(backend: str) -> str:
@@ -83,7 +84,7 @@ async def run_decompile(ctx: Any) -> None:
     for b in bundles:
         await ctx.write(lambda b=b: store.put_bundle(b.sha256, b.slug, b.profile, b.to_json()))
         ctx.log(f"chapter {b.chapter} ({b.slug}): source {len(b.own)} declarations + {len(b.imported)} imported + "
-                f"{len(b.mathlib)} Mathlib, {b.chars:,} characters, bundle {b.sha256[:12]}"
+                f"{len(b.mathlib)} Mathlib, {b.bytes:,} bytes, bundle {b.sha256[:12]}"
                 + ("; " + "; ".join(b.notes) if b.notes else ""))
     for b in bundles:
         if ctx.stopping:
@@ -147,6 +148,10 @@ async def decompile_chapter(ctx: Any, store: ProofStore, bundle: Bundle, *, prov
             report = check_doc(doc, bundle, katex=katex, require_katex=opts.katex)
             if cut:
                 report.problems.insert(0, "the reply was cut off at the output limit")
+            used = res.response.usage.input_tokens if res.response is not None else 0
+            if provider == "local" and used + max_out > LOCAL_CONTEXT:
+                report.problems.insert(0, f"the prompt ({used:,} tokens) and the answer cap no longer fit the local "
+                                          f"model's {LOCAL_CONTEXT:,}-token context: the server may have cut the prompt")
             model = _model(ctx, res)
             version = await ctx.write(lambda doc=doc, report=report, res=res, cut=cut, key=key, k=k, model=model: _store(
                 store, bundle, doc, report, res, key=key, pass_=k, provider=provider, cut=cut, model=model))
