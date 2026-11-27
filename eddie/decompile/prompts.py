@@ -21,7 +21,7 @@ REVIEW_WORDS = 250
 
 GROUND_RULES = """\
 Ground rules (these override everything else):
-1. Faithful statements. Every definition, hypothesis, equation and theorem must say exactly what the cited Lean declaration states: keep every hypothesis, every quantifier in its order, and every exception (for example "χ ≠ 1 or s ≠ 1", or "s is not a trivial zero −2(n+1)"). Never strengthen, weaken or generalize a statement, and never add one the source does not contain.
+1. Faithful statements. Every definition, hypothesis, equation and theorem must say exactly what the cited Lean declaration states: keep every hypothesis, every quantifier in its order, and every exception (for example "χ ≠ 1 or s ≠ 1", or "s is not a trivial zero −2(n+1)"). Never strengthen, weaken or generalize a statement, and never add one the source does not contain. The slips to avoid most: adding a hypothesis the Lean lacks (such as "primitive"); writing the trivial zeros as −2n instead of −2(n+1) with n ∈ ℕ; calling an implication an equivalence ("if and only if") when the Lean proves one direction.
 2. No invented steps. Each proof step must be one the Lean proof takes. When the source does not show how something is proved (a result imported from another chapter, a Mathlib lemma, or a body cut with "-- … (proof cut here …)"), say where the proof lives ("proved in Chapter 2", "a standard Mathlib result", "the remaining formal steps are in the source") instead of supplying an argument of your own.
 3. Tags. Put [[lean:FullName]] right after the bold label of every Theorem, Lemma, Proposition, Corollary or Definition, writing the declaration's full name exactly as the source spells it after its [L…] or [M…] label (for example [[lean:Formalism.VW.critLine]], never [[lean:L3]]): **Theorem 1 (Riemann hypothesis).** [[lean:riemannHypothesis]] For every … You may also tag a sentence that uses a result. Never tag a name that is not in the source.
 4. Other chapters. A result imported from another chapter is cited by chapter number ("by the main theorem of Chapter 2 [[lean:Name]]"); do not re-prove it.
@@ -95,6 +95,8 @@ Before writing, check every tagged statement against its Lean text, item by item
 - the conclusion;
 - when a lemma is applied to a specific argument (say χ⁻¹ or 1 − s), the instantiated formula, symbol by symbol;
 - every displayed equation, against the Lean statement it comes from (the same function on both sides of an equation is almost always a slip).
+
+Think briefly: your findings belong in the review, not in long private reasoning (the answer has a hard length limit).
 
 Do two things, in this order:
 1. Write "## Review" and then a short bulleted list, at most {REVIEW_WORDS} words in all, of the problems you found: statements that differ from the cited Lean (a missing or extra hypothesis, a quantifier in the wrong order, a missing exception), proof steps the Lean source does not take, undefined or inconsistent notation, broken LaTeX, and every finding of the automatic checks. Keep it short: the chapter matters more.

@@ -40,8 +40,12 @@ def normalize(md: str, table: dict[str, str]) -> tuple[str, int]:
 
     def fix(m: re.Match[str]) -> str:
         nonlocal changed
-        target = table.get(m.group(1))
-        if target is None or target == m.group(1):
+        name = m.group(1)
+        target = table.get(name)
+        if target is None:  # a projection such as claimAll.2.1 cites claimAll
+            stem = re.sub(r"(?:\.\d+)+$", "", name)
+            target = table.get(stem) if stem != name else None
+        if target is None or target == name:
             return m.group(0)
         changed += 1
         return f"[[lean:{target}]]"

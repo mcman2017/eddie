@@ -39,7 +39,7 @@ TELEMETRY = (
     (re.compile(r"\bgates?\s+\d", re.I), "a gate count"),
     (re.compile(r"\bnet\s+ref(?:erence)?s?\b", re.I), "a reference count"),
     (re.compile(r"\blive\s+proof\b", re.I), "'live proof' statistics"),
-    (re.compile(r"\b(?:fan[- ]?(?:in|out)|dom_mass|pillar)\b", re.I), "graph vocabulary"),
+    (re.compile(r"\b(?:fan[- ]?(?:in|out)|dom_mass)\b", re.I), "graph vocabulary"),
 )
 # standard Lean/Mathlib words a reader may meet in `backticks` without them being in the source
 PRIMITIVES = frozenset({
@@ -58,6 +58,38 @@ SYMBOLS = (  # (TeX pattern, Lean words, any of which the source should contain)
 NUMBER = re.compile(r"(?<![\w.])(\d{2,})(?![\w.])")
 # words in a statement that each require a matching hypothesis in the Lean it cites
 HYPOTHESIS_WORDS = (("primitive", r"\bprimitive\b", r"[Pp]rimitive"),)  # (word, in the prose, in the Lean)
+EQUIV_PROSE = re.compile(r"\b(?:equivalent|if and only if|iff)\b", re.I)
+EQUIV_TEX = re.compile(r"\\(?:iff|Leftrightarrow|Longleftrightarrow|leftrightarrow)\b")
+EQUIV_LEAN = re.compile(r"↔|\bIff\b|_iff\b|\biff\b")
+TRIVIAL_LEAN = re.compile(r"-2 \* \(\(?n")  # Mathlib's RiemannHypothesis: s = -2 * (n + 1)
+TRIVIAL_WRONG = re.compile(r"[-−]\s*2\s*n\b(?!\s*\+)|[-−]\s*2\s*\\?cdot\s*n\b(?!\s*\+)")
+
+
+def _statement(kind: str, text: str) -> str:
+    """What a declaration says: a definition is its whole text; a theorem, its statement (before `:=`)."""
+    if kind in ("def", "abbrev", "structure", "class", "inductive", "instance"):
+        return text
+    return text.split(":=", 1)[0]
+
+
+ITEM_LINE = re.compile(r"^\s*(?:[-*]|\d+\.)\s+")
+
+
+def _units(block: str) -> list[str]:
+    """A paragraph, or a list split into its items (a lead line stays with the first item's paragraph)."""
+    lines = block.split("\n")
+    if not any(ITEM_LINE.match(line) for line in lines):
+        return [block]
+    units: list[str] = []
+    current: list[str] = []
+    for line in lines:
+        if ITEM_LINE.match(line) and current:
+            units.append("\n".join(current))
+            current = []
+        current.append(line)
+    if current:
+        units.append("\n".join(current))
+    return units
 
 
 class KatexUnavailable(RuntimeError):
@@ -167,17 +199,30 @@ def check_doc(doc: ProofDoc, bundle: Bundle, *, katex: KatexChecker | None, requ
             rep.problems.append(f"the word {m.group(0)!r} may not appear (the film capture refuses it)")
             break
 
-    # hypotheses a statement names that its tagged Lean text does not have (warnings, fed to the refine pass)
-    texts = {**{m.name: m.text for m in bundle.mathlib}, **{d.name: d.text for d in bundle.decls}}
-    for block in blocks(md):
-        if not LABEL.match(block):
-            continue
+    # fidelity: what each paragraph or list item claims about the declarations it cites, against what they
+    # state (a theorem's statement, before its proof; a definition's whole text, which is its meaning)
+    texts = {**{m.name: _statement(m.kind, m.text) for m in bundle.mathlib},
+             **{d.name: _statement(d.kind, d.text) for d in bundle.decls}}
+    for block in (unit for b in blocks(md) for unit in _units(b)):
         tagged = [texts[t] for t in TAG.findall(block) if t in texts]
+        if not tagged:
+            continue
         words = prose_text(block)
+        tex = " ".join(s.text for s in split_math(block) if s.kind in ("inline", "display"))
         for word, said, lean in HYPOTHESIS_WORDS:
-            if tagged and re.search(said, words, re.I) and not any(re.search(lean, x) for x in tagged):
-                rep.warnings.append(f"the block {excerpt(block, 50)!r} says {word!r}, but the Lean it cites has no such "
-                                    "hypothesis")
+            if re.search(said, words, re.I) and not any(re.search(lean, x) for x in tagged):
+                rep.problems.append(f"{excerpt(block, 60)!r} says {word!r}, but no declaration it cites has that hypothesis "
+                                    "in its Lean statement")
+        if (EQUIV_PROSE.search(words) or EQUIV_TEX.search(tex)) and not any(EQUIV_LEAN.search(x) for x in tagged):
+            rep.problems.append(f"{excerpt(block, 60)!r} claims an equivalence, but the Lean it cites proves only an "
+                                "implication")
+    if any(TRIVIAL_LEAN.search(x) for x in texts.values()):
+        for block in blocks(md):
+            if TRIVIAL_WRONG.search(prose_text(block)) or any(TRIVIAL_WRONG.search(s.text) for s in split_math(block)
+                                                             if s.kind in ("inline", "display")):
+                rep.problems.append(f"{excerpt(block, 60)!r} writes the trivial zeros as -2n; the source has -2(n+1) "
+                                    "for n in N (so 0 is not one)")
+                break
 
     # grounding hints
     source = "\n".join(d.text for d in bundle.decls) + "\n" + "\n".join(m.text for m in bundle.mathlib)

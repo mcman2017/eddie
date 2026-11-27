@@ -348,4 +348,33 @@ def test_a_statement_may_not_add_a_hypothesis_its_lean_lacks():
     text = good_text().replace("**Theorem 2.** [[lean:Demo.main]] For all $s$,",
                                "**Theorem 2.** [[lean:Demo.main]] For every primitive character and all $s$,")
     rep = check_doc(parse_reply(text), bundle(), katex=None, require_katex=False)
-    assert rep.ok and any("says 'primitive'" in w for w in rep.warnings), rep.warnings
+    assert not rep.ok and any("says 'primitive'" in p for p in rep.problems), rep.problems
+
+
+def test_fidelity_slips_block_a_version():
+    rh = MathlibDecl(label="M2", name="RiemannHypothesis", kind="def", path="Mathlib/Z.lean", line=9, doc=None,
+                     text="def RiemannHypothesis : Prop := ∀ (s : ℂ) (_ : riemannZeta s = 0) (_ : ¬∃ n : ℕ, s = -2 * (n + 1)) "
+                          "(_ : s ≠ 1), s.re = 1 / 2")
+    b = bundle()
+    b.mathlib.append(rh)
+
+    def problems(text: str) -> list[str]:
+        return check_doc(parse_reply(text), b, katex=None, require_katex=False).problems
+
+    base = good_text()
+    assert problems(base) == []
+    primitive = base.replace("Nothing intermediate.", "By [[lean:Demo.main]], every primitive character works.")
+    assert any("says 'primitive'" in p for p in problems(primitive))
+    equiv = base.replace("Nothing intermediate.", "This is equivalent to the claim of [[lean:Demo.main]].")
+    assert any("claims an equivalence" in p for p in problems(equiv))
+    zeros = base.replace("Nothing intermediate.", "The trivial zeros $s = -2n$ are excluded [[lean:RiemannHypothesis]].")
+    assert any("-2(n+1)" in p for p in problems(zeros))
+    fine = base.replace("Nothing intermediate.", "The trivial zeros $s = -2(n+1)$ are excluded [[lean:RiemannHypothesis]].")
+    assert problems(fine) == []
+
+
+def test_projection_tags_cite_the_declaration():
+    from eddie.decompile.tags import normalize, resolver
+
+    text, n = normalize("Its second part [[lean:Demo.main.2.1]] and [[lean:main.1]].", resolver(bundle()))
+    assert n == 2 and text == "Its second part [[lean:Demo.main]] and [[lean:Demo.main]]."
