@@ -210,7 +210,38 @@ function LeanChip({ name, ctx }: { name: string; ctx: Ctx }) {
   );
 }
 
+// "`allChi` [[lean:allChi]]" would show the name twice: the chip alone says it (eddie/decompile/tags.py does the same)
+const NAME_THEN_CHIP = /`([^`\n]+)`([ \t]*)\[\[lean:([^\]\s]+)\]\]/g;
+
+function dedupeNames(text: string): string {
+  return text.replace(NAME_THEN_CHIP, (whole, code: string, _ws: string, name: string) =>
+    code === name || code === name.split(".").pop() ? `[[lean:${name}]]` : whole,
+  );
+}
+
 const ITEM = /^(?:[-*]|\d+\.)\s+/;
+// an indented step inside an item: "    a.  Since …", "  (b) …", "   2. …", "  - …"
+const SUB_ITEM = /^[ \t]{2,}([-*]|\d+\.|[a-z]\.|\([a-z]\))[ \t]+/;
+
+/** One list item: its own text, then its indented sub-steps as a nested list (a proof's Case 2, steps a–h). */
+function renderItem(item: string, ctx: Ctx, key: string): ReactNode {
+  const lines = item.split("\n");
+  const first = lines.findIndex((l) => SUB_ITEM.test(l));
+  if (first < 0) return inline(item, ctx, key);
+  const subs: string[] = [];
+  for (const line of lines.slice(first)) {
+    if (SUB_ITEM.test(line)) subs.push(line.replace(SUB_ITEM, ""));
+    else subs[subs.length - 1] += `\n${line.trim()}`;
+  }
+  const marker = SUB_ITEM.exec(lines[first])?.[1] ?? "-";
+  const kids = subs.map((s, j) => <li key={j}>{inline(s, ctx, `${key}-${j}`)}</li>);
+  return (
+    <>
+      {inline(lines.slice(0, first).join("\n"), ctx, `${key}-h`)}
+      {/^[-*]$/.test(marker) ? <ul>{kids}</ul> : <ol type={/^\d/.test(marker) ? "1" : "a"}>{kids}</ol>}
+    </>
+  );
+}
 
 function renderBlock(block: string, i: number | string, ctx: Ctx): ReactNode {
   const lines = block.split("\n");
@@ -233,8 +264,10 @@ function renderBlock(block: string, i: number | string, ctx: Ctx): ReactNode {
       if (ITEM.test(line)) items.push(line.replace(ITEM, ""));
       else if (items.length) items[items.length - 1] += `\n${line}`;
     }
-    const children = items.map((item, j) => <li key={j}>{inline(item, ctx, `l${i}-${j}`)}</li>);
-    return ordered ? <ol key={i}>{children}</ol> : <ul key={i}>{children}</ul>;
+    const children = items.map((item, j) => <li key={j}>{renderItem(item, ctx, `l${i}-${j}`)}</li>);
+    // a list split by blank lines arrives one block per item: "2." must still read 2
+    const start = Number(/^(\d+)\./.exec(lines[0])?.[1] ?? "1");
+    return ordered ? <ol key={i} start={start === 1 ? undefined : start}>{children}</ol> : <ul key={i}>{children}</ul>;
   }
   const joined = lines.join("\n");
   const hasDisplay = splitMath(joined).some((s) => s.kind === "display");
@@ -247,8 +280,18 @@ function renderBlock(block: string, i: number | string, ctx: Ctx): ReactNode {
   );
 }
 
+const NO_REFS: Ctx = { refs: {}, onSelectDecl: () => {} };
+
+/** One line with inline math and nothing else (a proof's headline, "… Dirichlet $L$-functions …"). */
+export function InlineMath({ text }: { text: string }) {
+  return <>{inline(text, NO_REFS, "line")}</>;
+}
+
 export function MathProse({ text, refs, onSelectDecl }: { text: string; refs: Record<string, LeanRef>; onSelectDecl: (id: number) => void }) {
   const ctx = useMemo(() => ({ refs, onSelectDecl }), [refs, onSelectDecl]);
-  const blocks = useMemo(() => text.replace(/\r\n/g, "\n").split(/\n(?:[ \t]*\n)+/).map((b) => b.replace(/^\n+|\n+$/g, "")).filter((b) => b.trim()), [text]);
+  const blocks = useMemo(
+    () => dedupeNames(text.replace(/\r\n/g, "\n")).split(/\n(?:[ \t]*\n)+/).map((b) => b.replace(/^\n+|\n+$/g, "")).filter((b) => b.trim()),
+    [text],
+  );
   return <div className="math-prose">{blocks.map((b, i) => renderBlock(b, i, ctx))}</div>;
 }

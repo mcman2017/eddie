@@ -16,6 +16,7 @@ type GuideView = "proof" | "audit";
 // KaTeX (about 270 kB with its fonts) loads only when a chapter with a proof is opened: production serves
 // none, so it never downloads it, and the main chunk stays as it was.
 const MathProse = lazy(() => import("./MathProse").then((m) => ({ default: m.MathProse })));
+const InlineMath = lazy(() => import("./MathProse").then((m) => ({ default: m.InlineMath })));
 
 /** Who wrote a proof chapter, said plainly: a local or mock text is never presented as Ember output. */
 function proofBadge(p: ProofChapter): string {
@@ -112,7 +113,17 @@ export function ChapterGuide({ slug, chapters, onChapter, onSelectDecl }: Props)
           </p>
         ) : proof && showProof ? (
           <>
-            {proof.headline && <p className="guide-headline" data-testid="proof-headline">{proof.headline}</p>}
+            {proof.headline && (
+              <p className="guide-headline" data-testid="proof-headline">
+                {proof.headline.includes("$") ? (
+                  <Suspense fallback={proof.headline.replace(/\$/g, "")}>
+                    <InlineMath text={proof.headline} />
+                  </Suspense>
+                ) : (
+                  proof.headline
+                )}
+              </p>
+            )}
             <p className={`proof-badge proof-${proof.provider}`} data-testid="proof-badge">
               {proofBadge(proof)}
             </p>

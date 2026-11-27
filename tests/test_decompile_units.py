@@ -561,3 +561,11 @@ def test_an_empty_headline_label_is_no_headline():
         doc = parse_reply(text)
         assert doc.headline is None and "no HEADLINE: line" in doc.problems
         assert len(doc.sections) == 4  # the first section is never taken for a headline
+
+
+def test_a_code_name_right_before_its_own_chip_is_dropped():
+    from eddie.decompile.tags import normalize, resolver
+
+    text, n = normalize("Assume `main` [[lean:Demo.main]], then `Demo.main` [[lean:main]]; keep `Prop` [[lean:Demo.main]].",
+                        resolver(bundle()))
+    assert text == "Assume [[lean:Demo.main]], then [[lean:Demo.main]]; keep `Prop` [[lean:Demo.main]]." and n == 3

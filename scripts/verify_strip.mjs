@@ -239,7 +239,7 @@ async function main() {
     await until("document.querySelectorAll('.guide .math-prose .katex').length > 0", "the proof's math to typeset (KaTeX loads with the first proof)");
     const math = await evaluate("({ katex: document.querySelectorAll('.guide .math-prose .katex').length, errors: document.querySelectorAll('.guide .katex-error').length, display: document.querySelectorAll('.guide .math-prose .katex-display').length })");
     check(math.katex >= 1 && math.errors === 0, `the proof renders ${math.katex} formulas (${math.display} displayed) and no KaTeX error`);
-    const stray = await evaluate("(() => { let n = 0; for (const el of document.querySelectorAll('.guide .math-prose')) { const c = el.cloneNode(true); c.querySelectorAll('.katex').forEach((k) => k.remove()); n += (c.textContent.match(/\\$/g) ?? []).length; } return n; })()");
+    const stray = await evaluate("(() => { let n = 0; for (const el of document.querySelectorAll('.guide .math-prose, .guide [data-testid=proof-headline]')) { const c = el.cloneNode(true); c.querySelectorAll('.katex').forEach((k) => k.remove()); n += (c.textContent.match(/\\$/g) ?? []).length; } return n; })()");
     check(stray === 0, `no stray dollar signs outside the formulas${stray ? ` (found ${stray})` : ""}`);
     const chips = await evaluate("document.querySelectorAll('.guide [data-testid=lean-ref]').length");
     check(chips >= 1, `the proof carries ${chips} Lean tags`);

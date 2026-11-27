@@ -34,6 +34,7 @@ def resolver(bundle: Bundle) -> dict[str, str]:
     return out
 
 
+NAME_THEN_CHIP = re.compile(r"`([^`\n]+)`([ \t]*)\[\[lean:([^\]\s]+)\]\]")  # mirrored in web/src/MathProse.tsx
 ALT_TAG = re.compile(r"\[\[(?:L|M|Lean|LEAN|lean4|Lean4)\s*:\s*([^\]\s]+)\]\]")  # [[M:RiemannHypothesis]]
 
 
@@ -65,4 +66,14 @@ def normalize(md: str, table: dict[str, str]) -> tuple[str, int]:
         changed += 1
         return f"[[lean:{target}]]"
 
-    return TAG.sub(fix, ALT_TAG.sub(alt, md)), changed
+    out = TAG.sub(fix, ALT_TAG.sub(alt, md))
+
+    def dedupe(m: re.Match[str]) -> str:  # "`allChi` [[lean:allChi]]" shows the name twice; the chip alone says it
+        nonlocal changed
+        code, name = m.group(1), m.group(3)
+        if code not in (name, name.rsplit(".", 1)[-1]):
+            return m.group(0)
+        changed += 1
+        return f"[[lean:{name}]]"
+
+    return NAME_THEN_CHIP.sub(dedupe, out), changed

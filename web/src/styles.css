@@ -1487,6 +1487,11 @@ pre {
   margin-top: 4px;
 }
 
+.math-prose li > ol,
+.math-prose li > ul {
+  margin: 4px 0 2px;
+}
+
 .math-prose h3 {
   margin: 12px 0 6px;
   font-size: 15px;
