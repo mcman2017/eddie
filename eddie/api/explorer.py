@@ -44,6 +44,10 @@ class ExplorerData:
         self.artifact_dir = _env_path("EDDIE_ARTIFACT_DIR", data / "artifacts")
         self.plan = _env_path("EDDIE_WORK_PLAN", data / "index" / "work_plan.json")
         self.landscape = _env_path("EDDIE_LANDSCAPE_DIR", data / "index" / "landscape")
+        # decompiled proof chapters: a preview database (EDDIE_PROOF_DB, never shipped) or, once
+        # promoted, the proof_chapters table of the artifacts database
+        proof = os.environ.get("EDDIE_PROOF_DB")
+        self.proof_db = Path(proof) if proof else None
         self._lock = threading.Lock()
         self._cache: dict[str, tuple[Any, Any]] = {}
 
@@ -62,12 +66,21 @@ class ExplorerData:
             con.execute("ATTACH ? AS idx", (f"file:{self.index}?mode=ro",))
             if self.artifacts_db.exists():
                 con.execute("ATTACH ? AS art", (f"file:{self.artifacts_db}?mode=ro",))
+            if self.proof_db is not None and self.proof_db.exists():
+                con.execute("ATTACH ? AS proof", (f"file:{self.proof_db}?mode=ro",))
             yield con
         finally:
             con.close()
 
     def has_artifacts(self) -> bool:
         return self.artifacts_db.exists()
+
+    def proof_schema(self) -> str | None:
+        """Where proof chapters are read from: the preview database when EDDIE_PROOF_DB names one, else
+        the artifacts database (the table exists there only once chapters are promoted)."""
+        if self.proof_db is not None:
+            return "proof" if self.proof_db.exists() else None
+        return "art" if self.has_artifacts() else None
 
     def _mtime(self, *files: Path) -> tuple:
         """Cache key: each file's real path and mtime. In the pod the data sits behind an atomically

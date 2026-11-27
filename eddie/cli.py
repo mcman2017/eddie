@@ -7,6 +7,7 @@
     python -m eddie.cli cone build|stats, plan-budget, build-landscape, seed-demo
     python -m eddie.cli [--run-cap-usd X] run-ember --phase calibrate|full-atlas [--dry-run]
     python -m eddie.cli run-ember status|audit
+    python -m eddie.cli decompile bundle|run|show|estimate|mathlib-fetch
 """
 
 from __future__ import annotations
@@ -651,6 +652,185 @@ def cmd_run_ember(args: argparse.Namespace) -> int:
     return summary.exit_code
 
 
+# --- decompile (Lean-to-human proof chapters, eddie/decompile/) ------------------------------------------
+
+
+def _chapter_list(raw: str | None) -> tuple[int, ...] | None:
+    if not raw or raw.strip().lower() == "all":
+        return None
+    try:
+        return tuple(int(x) for x in raw.split(",") if x.strip())
+    except ValueError as exc:
+        raise ConfigError("--chapters takes chapter numbers like 20,3 (or all)") from exc
+
+
+def cmd_decompile_bundle(args: argparse.Namespace) -> int:
+    from eddie.decompile.bundle import build_bundle
+    from eddie.decompile.mathlib import MathlibIndex
+    from eddie.pipeline.select import open_cone
+    from eddie.planner.chapters import chapter_facts
+
+    settings = load_settings()
+    con = open_cone(settings.data_dir / "index" / "eddie_cone.sqlite", settings.index_path)
+    try:
+        facts = chapter_facts(con)
+        f = next((x for x in facts if x["chapter"] == args.chapter), None)
+        if f is None:
+            raise ConfigError(f"no chapter {args.chapter} (there are {len(facts)})")
+        b = build_bundle(con, f["slug"], profile=args.profile, mathlib=MathlibIndex.load(settings.data_dir), facts=facts)
+    finally:
+        con.close()
+    if args.json:
+        _out(json.dumps(b.to_json(), indent=2, ensure_ascii=False))
+        return 0
+    _out(b.render())
+    _out("")
+    _out(f"chapter {b.chapter} ({b.slug}): {len(b.own)} declarations + {len(b.imported)} imported + {len(b.mathlib)} "
+         f"Mathlib, {b.chars:,} of {b.budget_chars:,} characters ({b.profile} profile), bundle {b.sha256[:12]}"
+         + ("; " + "; ".join(b.notes) if b.notes else ""))
+    return 0
+
+
+def cmd_decompile_run(args: argparse.Namespace) -> int:
+    from eddie.decompile.provider import check_lock, ledger_snapshot, resolve_provider, settings_for
+    from eddie.llm.transport import key_is_held
+    from eddie.pipeline.orchestrator import RunOptions, StopRun, run
+
+    provider = resolve_provider(args.provider, os.environ)
+    check_lock(provider, os.environ, key_held=key_is_held())
+    if provider == "ember":
+        if args.max_spend_usd is None:
+            raise ConfigError("--provider ember needs --max-spend-usd (this run's spend ceiling; above $0.10 it also "
+                              "needs --confirm-run-cap <amount>:<today's date>)")
+        args.run_cap_usd = args.max_spend_usd
+    elif args.max_spend_usd is not None:
+        _out("note: --max-spend-usd applies to --provider ember only; this run costs $0")
+    settings = settings_for(_settings(args), provider)
+    db = Path(args.db).expanduser()
+    canonical = settings.data_dir / "state" / "eddie_artifacts.sqlite"
+    if db.resolve() == canonical.resolve():
+        raise ConfigError("refusing to write proof chapters into the canonical eddie_artifacts.sqlite: use a preview "
+                          "database such as data/state/proof_preview.sqlite")
+    if not 1 <= args.passes <= 6:
+        raise ConfigError("--passes must be within 1..6")
+    if args.no_katex and provider != "mock":
+        raise ConfigError("--no-katex is for mock rehearsals only: real chapters must pass the KaTeX check")
+    if args.max_minutes is not None and not 0 < args.max_minutes <= 240:
+        raise ConfigError("--max-minutes must be within (0, 240]")
+    opts = RunOptions(phase="decompile", concurrency=1, db=db, chapters=_chapter_list(args.chapters), passes=args.passes,
+                      provider=provider, profile=args.profile, katex=not args.no_katex, max_calls=args.max_calls,
+                      max_minutes=args.max_minutes)
+    if provider == "ember":
+        from eddie.decompile.estimate import estimate, render, scenarios
+
+        est = estimate(settings, chapters=opts.chapters, max_passes=opts.passes, local_db=db)
+        for line in render(est, opts.passes):
+            _out(line)
+        expected = scenarios(est, opts.passes)[opts.passes - 1]["expected_with_retries_nano"]
+        if expected > settings.run_cap_nano:
+            raise ConfigError(f"the expected cost {format_usd(expected)} exceeds --max-spend-usd "
+                              f"{format_usd(settings.run_cap_nano)}; raise it or run fewer chapters or passes")
+    before = ledger_snapshot(settings)
+    try:
+        summary = run(settings, opts, log=_out)
+    except StopRun as exc:
+        _err(f"refused: {exc.reason}")
+        return 2
+    after = ledger_snapshot(settings)
+    cost = format_usd(summary.cost_nano) if provider == "ember" else "$0 (shadow-priced only)"
+    _out(f"decompile ({provider}): {summary.calls} calls, {cost}; preview database {db}")
+    for note in summary.notes:
+        _out(f"  {note}")
+    if summary.stopped:
+        _out(f"  stopped: {summary.stopped}" + ("" if summary.hard else "  (re-run the same command to resume)"))
+    if provider != "ember":
+        if before is None:
+            _out("  Ember ledger: not initialized on this machine, so nothing could be spent")
+        else:
+            _out(f"  Ember ledger before: {format_usd(before['committed_nano'])} committed, {before['settled']} settled calls")
+            _out(f"  Ember ledger after:  {format_usd(after['committed_nano']) if after else '?'} committed, "
+                 f"{after['settled'] if after else '?'} settled calls")
+            if before != after:
+                _err("WARNING: the Ember ledger changed during a $0 run")
+                return 5
+            _out("  Ember spend this run: $0.000000 (the ledger is unchanged)")
+    return summary.exit_code
+
+
+def cmd_decompile_show(args: argparse.Namespace) -> int:
+    import sqlite3
+
+    db = Path(args.db).expanduser()
+    if not db.exists():
+        raise ConfigError(f"no preview database at {db}")
+    con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+    con.row_factory = sqlite3.Row
+    try:
+        sql = "SELECT * FROM proof_chapters" + (" WHERE chapter = ?" if args.chapter else "") + " ORDER BY chapter, version"
+        rows = con.execute(sql, (args.chapter,) if args.chapter else ()).fetchall()
+    finally:
+        con.close()
+    if not rows:
+        _out("no proof chapters yet")
+        return 0
+    if args.text:
+        pick = [r for r in rows if (args.version is None or r["version"] == args.version)]
+        r = pick[-1] if pick else rows[-1]
+        _out(f"chapter {r['chapter']} version {r['version']} (pass {r['pass']}, {r['status']}, {r['provider']} "
+             f"{r['model'] or ''})")
+        _out(f"HEADLINE: {r['headline']}")
+        _out("")
+        _out(r["proof_md"])
+        if r["review_md"]:
+            _out("")
+            _out("REVIEW NOTES:")
+            _out(r["review_md"])
+        for p_ in json.loads(r["problems"]):
+            _out(f"PROBLEM  {p_}")
+        for w in json.loads(r["warnings"]):
+            _out(f"warning  {w}")
+        return 0
+    _out(f"{'ch':>3} {'ver':>3} {'pass':>4} {'status':<8} {'provider':<8} {'words':>5} {'tags':>4} {'math':>4} "
+         f"{'problems':>8} {'warn':>4} {'in':>6} {'out':>6}  model")
+    for r in rows:
+        stats = json.loads(r["stats"] or "{}")
+        _out(f"{r['chapter']:>3} {r['version']:>3} {r['pass']:>4} {r['status']:<8} {r['provider']:<8} "
+             f"{stats.get('words', 0):>5} {stats.get('tags', 0):>4} {stats.get('formulas', 0):>4} "
+             f"{len(json.loads(r['problems'])):>8} {len(json.loads(r['warnings'])):>4} {r['input_tokens'] or 0:>6} "
+             f"{r['output_tokens'] or 0:>6}  {r['model'] or ''}")
+    return 0
+
+
+def cmd_decompile_estimate(args: argparse.Namespace) -> int:
+    from eddie.decompile.estimate import as_json, estimate, render
+
+    settings = load_settings()
+    est = estimate(settings, chapters=_chapter_list(args.chapters), max_passes=args.passes,
+                   local_db=Path(args.db).expanduser() if args.db else None, deep_dive_lemmas=args.deep_dive_lemmas)
+    if args.json:
+        _out(json.dumps(as_json(est, args.passes), indent=2))
+        return 0
+    for line in render(est, args.passes):
+        _out(line)
+    return 0
+
+
+def cmd_decompile_mathlib_fetch(args: argparse.Namespace) -> int:
+    from eddie.decompile.mathlib import PREFIXES, build_refs, pinned_rev, refs_root
+    from eddie.ingest.fetch import fetch_mathlib_subset
+
+    settings = load_settings()
+    lean_root = settings.data_dir / "raw" / "extracted" / "lean"
+    rev = args.rev or pinned_rev(lean_root)
+    if not rev:
+        raise ConfigError(f"no Mathlib revision: pass --rev (none pinned in {lean_root / 'lake-manifest.json'})")
+    target = refs_root(settings.data_dir) / rev
+    src = asyncio.run(fetch_mathlib_subset(rev, target, PREFIXES, force=args.force, log=_out))
+    info = build_refs(src, target / "refs.json", rev=rev)
+    _out(f"mathlib {rev[:12]}: {info['files']} files, {info['decls']:,} declarations -> {target / 'refs.json'}")
+    return 0
+
+
 # --- release (a read-only data release for the cluster) -------------------------------------------------
 
 
@@ -839,6 +1019,44 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--db", help="artifacts database (default: the canonical one live, rehearsal.sqlite otherwise)")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_run_ember)
+
+    dc = sub.add_parser("decompile", help="Lean-to-human proof chapters (preview database; Ember only with --provider ember)"
+                        ).add_subparsers(dest="action", required=True)
+    p = dc.add_parser("bundle", help="print one chapter's mathematical source and its size ($0, no model)")
+    p.add_argument("--chapter", type=int, required=True)
+    p.add_argument("--profile", choices=["local", "ember"], default="local")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_decompile_bundle)
+    p = dc.add_parser("run", help="draft and refine proof chapters into a preview database")
+    p.add_argument("--provider", choices=["mock", "local", "ember"],
+                   help="default: EDDIE_PROVIDER or local; ember only when named here")
+    p.add_argument("--chapters", required=True, help="chapter numbers, e.g. 20,3 (or all)")
+    p.add_argument("--passes", type=int, default=2, help="1 draft + (N-1) critique-and-refine passes (1..6)")
+    p.add_argument("--db", required=True, help="the preview database (never the canonical eddie_artifacts.sqlite)")
+    p.add_argument("--profile", choices=["local", "ember"], help="source budget (default: ember for Ember, local otherwise)")
+    p.add_argument("--max-spend-usd", help="Ember only: this run's spend ceiling (the run cap)")
+    p.add_argument("--confirm-run-cap", default=argparse.SUPPRESS, help="<amount>:<YYYY-MM-DD> for a ceiling above $0.10")
+    p.add_argument("--max-calls", type=int)
+    p.add_argument("--max-minutes", type=float)
+    p.add_argument("--no-katex", action="store_true", help="mock rehearsals only: skip the KaTeX render check")
+    p.set_defaults(func=cmd_decompile_run)
+    p = dc.add_parser("show", help="list proof-chapter versions, or print one with --text")
+    p.add_argument("--db", required=True)
+    p.add_argument("--chapter", type=int)
+    p.add_argument("--version", type=int)
+    p.add_argument("--text", action="store_true")
+    p.set_defaults(func=cmd_decompile_show)
+    p = dc.add_parser("estimate", help="what an Ember decompile run would cost (nothing is sent)")
+    p.add_argument("--chapters", default="all")
+    p.add_argument("--passes", type=int, default=3, help="price 1..N passes")
+    p.add_argument("--deep-dive-lemmas", type=int, default=3, help="key lemmas per chapter for the deep-dive extra")
+    p.add_argument("--db", help="a preview database whose local runs calibrate the chapter length")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_decompile_estimate)
+    p = dc.add_parser("mathlib-fetch", help="download the pinned Mathlib folders the bundles quote (data/raw/mathlib-refs)")
+    p.add_argument("--rev", help="default: the revision the archive's lake-manifest.json pins")
+    p.add_argument("--force", action="store_true")
+    p.set_defaults(func=cmd_decompile_mathlib_fetch)
 
     rel = sub.add_parser("release", help="read-only data releases for the cluster").add_subparsers(dest="action", required=True)
     p = rel.add_parser("build", help="stage index, cone, artifacts, landscape and film into a release directory")

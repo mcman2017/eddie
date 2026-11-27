@@ -121,6 +121,7 @@ class Settings:
     dgx_vision_base_url: str | None
     dgx_vision_model: str
     dgx_api_key_file: Path | None
+    dgx_reasoning_effort: str | None = None  # DGX_REASONING_EFFORT: low|medium|high|none overrides the mapped effort
 
 
 def _path(env: Mapping[str, str], key: str, default: Path) -> Path:
@@ -197,6 +198,9 @@ def load_settings(
 
     data_dir = _path(env, "EDDIE_DATA_DIR", paths.data_dir())
     dgx_key = env.get("DGX_API_KEY_FILE")
+    dgx_effort = (env.get("DGX_REASONING_EFFORT") or "").strip().lower() or None
+    if dgx_effort not in (None, "low", "medium", "high", "none"):
+        raise ConfigError("DGX_REASONING_EFFORT must be low, medium, high or none")
 
     return Settings(
         backend=backend,
@@ -218,4 +222,5 @@ def load_settings(
         dgx_vision_base_url=env.get("DGX_VISION_BASE_URL") or None,
         dgx_vision_model=env.get("DGX_VISION_MODEL") or DEFAULT_DGX_MODEL,
         dgx_api_key_file=Path(dgx_key).expanduser() if dgx_key else None,
+        dgx_reasoning_effort=dgx_effort,
     )

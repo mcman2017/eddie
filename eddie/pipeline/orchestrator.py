@@ -70,7 +70,7 @@ from eddie.pipeline.witness import WitnessJob, run_witness
 from eddie.planner.chapters import chapter_facts, short_title
 from eddie.state.artifacts import ArtifactStore
 
-PHASES = ("calibrate", "full-atlas", "repair", "expand")
+PHASES = ("calibrate", "full-atlas", "repair", "expand", "decompile")
 REPAIR_ATTEMPTS = 3  # high-effort attempts the repair phase adds for a flagship with no verified witness
 TRIAGE_MAX = 4_096
 ARBITER_MAX = 8_192
@@ -112,6 +112,12 @@ class RunOptions:
     max_minutes: float | None = None  # stop sending at this wall-clock deadline, then drain (any phase)
     expand_triage: int = 30  # expand: declarations per chapter beyond the first PER_PILLAR
     expand_witnesses: int = 2  # expand: new flagships per chapter
+    # decompile (eddie/decompile/): which chapters, how many passes, who wrote it, which source budget
+    chapters: tuple[int, ...] | None = None
+    passes: int = 2
+    provider: str | None = None  # mock | local | ember (a label for the preview rows)
+    profile: str | None = None  # local | ember (the bundle's size)
+    katex: bool = True  # the KaTeX render check is required (a test may switch it off)
 
 
 @dataclass
@@ -970,6 +976,11 @@ async def run_pillar(ctx: RunContext, plan: PillarPlan, *, calibrate: bool) -> N
 
 
 async def execute(ctx: RunContext) -> None:
+    if ctx.opts.phase == "decompile":
+        from eddie.decompile.run import run_decompile
+
+        await run_decompile(ctx)
+        return
     if ctx.opts.phase == "repair":
         await repair(ctx)
         return
@@ -1028,10 +1039,16 @@ async def run_phase(settings: Settings, opts: RunOptions, *, sandbox: Any = None
             if done is None or done["status"] != "done":
                 raise StopRun("full-atlas waits for a finished calibrate (chapter 20's R4 chapter); pass --force to skip",
                               hard=True)
-        spent = phase_spend_nano(ledger_path_for(settings), opts.phase)
-        remaining = settings.run_cap_nano - spent
-        log(f"phase {opts.phase}: budget {usd(settings.run_cap_nano)}, already spent by this phase {usd(spent)}, "
-            f"remaining {usd(max(remaining, 0))}")
+        if opts.phase == "decompile" and not live:
+            # $0 providers price their calls on the shadow ledger only; an unsettled shadow call must not
+            # eat a "budget" that buys nothing (the Ember run of this phase keeps the real phase budget)
+            spent, remaining = 0, settings.run_cap_nano
+            log(f"phase decompile on {settings.backend}: $0 (shadow-priced only), no phase budget")
+        else:
+            spent = phase_spend_nano(ledger_path_for(settings), opts.phase)
+            remaining = settings.run_cap_nano - spent
+            log(f"phase {opts.phase}: budget {usd(settings.run_cap_nano)}, already spent by this phase {usd(spent)}, "
+                f"remaining {usd(max(remaining, 0))}")
         if remaining <= 0:
             summary.stopped, summary.hard = "this phase's budget is spent", False
             return summary
@@ -1042,7 +1059,7 @@ async def run_phase(settings: Settings, opts: RunOptions, *, sandbox: Any = None
             await gateway.aclose()
             raise StopRun("the key came through META_API_KEY; run live through scripts/ember-live.sh (pipe hand-off)",
                           hard=True)
-        if sandbox is None:
+        if sandbox is None and opts.phase != "decompile":  # the decompiler renders no witnesses
             sandbox = _default_sandbox(settings, opts, live=live)
         stored = store.meta("pipeline.structured")
         structured = opts.structured if opts.structured is not None else (stored != "0")

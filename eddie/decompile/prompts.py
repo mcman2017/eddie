@@ -1,0 +1,116 @@
+"""Instructions and inputs for the decompiler's draft pass and its refine passes.
+
+The model answers in plain Markdown (never JSON: a JSON string would mangle LaTeX backslashes),
+in a fixed shape that `parse.parse_reply` reads back: a `HEADLINE:` line, then the four sections.
+The ground rules come first and are repeated in every refine pass, because the refine pass is
+where a model is most tempted to "improve" a statement beyond what the Lean says.
+"""
+
+from __future__ import annotations
+
+from functools import lru_cache
+from pathlib import Path
+
+from eddie.decompile.bundle import Bundle
+from eddie.decompile.parse import SECTIONS
+
+DECOMPILE_VERSION = "dc1"
+MARKER = "EDDIE-DECOMPILE"  # first line of every decompiler instruction (the rehearsal mock keys on it)
+REVIEW_WORDS = 250
+
+GROUND_RULES = """\
+Ground rules (these override everything else):
+1. Faithful statements. Every definition, hypothesis, equation and theorem must say exactly what the cited Lean declaration states: keep every hypothesis, every quantifier in its order, and every exception (for example "χ ≠ 1 or s ≠ 1", or "s is not a trivial zero −2(n+1)"). Never strengthen, weaken or generalize a statement, and never add one the source does not contain.
+2. No invented steps. Each proof step must be one the Lean proof takes. When the source does not show how something is proved (a result imported from another chapter, a Mathlib lemma, or a body cut with "-- … (proof cut here …)"), say where the proof lives ("proved in Chapter 2", "a standard Mathlib result", "the remaining formal steps are in the source") instead of supplying an argument of your own.
+3. Tags. Put [[lean:FullName]] right after the bold label of every Theorem, Lemma, Proposition, Corollary or Definition, using exactly a name from the source (an [L…] or [M…] entry), for example: **Theorem 1 (Riemann hypothesis).** [[lean:Name]] For every … You may also tag a sentence that uses a result. Never tag a name that is not in the source.
+4. Other chapters. A result imported from another chapter is cited by chapter number ("by the main theorem of Chapter 2 [[lean:Name]]"); do not re-prove it.
+5. Mathlib. An [M…] entry is a standard library declaration: state it as its Lean statement says (the statement, not the docstring, is authoritative) and say it comes from Mathlib.
+6. Notation. Translate Lean into standard mathematics: `s.re` is $\\operatorname{Re}(s)$; `riemannZeta s` is $\\zeta(s)$; `DirichletCharacter.LFunction χ s` (or `LFunction χ s`) is $L(s,\\chi)$; `χ : DirichletCharacter ℂ N` is "a Dirichlet character $\\chi$ modulo $N$"; `[NeZero N]` is $N \\ge 1$; `χ ≠ 1` is "$\\chi$ is not the trivial character"; `χ⁻¹` is the inverse character $\\chi^{-1}$; `1 / 2` is $\\tfrac{1}{2}$; ∀, ∃, →, ∧, ∨, ¬ become quantifiers and connectives, in words or symbols. Keep Lean names in tags, not in sentences.
+7. No statistics. The CHAPTER CONTEXT is for orientation only. Never mention counts of declarations or modules, percentages, dominator sizes, "gates", reference counts or any other graph statistic.
+8. No machinery. Do not mention the software, the pipeline, any model or company, or any 3D view. Never write the words "meta", "anthropic" or "claude"."""
+
+FORMATTING = """\
+Math formatting:
+- Inline math in single dollars, e.g. $\\zeta(s) = 0$. Display math in double dollars on lines of their own:
+$$
+L(s,\\chi) \\neq 0 \\quad \\text{whenever} \\quad \\operatorname{Re}(s) > \\tfrac{1}{2}.
+$$
+- Use only LaTeX that KaTeX renders: \\frac, \\tfrac, \\operatorname, \\mathbb, \\mathrm, \\text, \\sum, \\prod, \\lim, \\le, \\ge, \\ne, \\neq, \\in, \\notin, \\subseteq, \\forall, \\exists, \\implies, \\iff, \\land, \\lor, \\neg, \\mid, \\gcd, \\pmod, \\chi, \\zeta, \\Gamma, \\Lambda, \\overline, \\cdot, and the aligned and cases environments. No \\newcommand, \\def, \\label, \\ref, \\tag, \\href, colours or HTML.
+- Never use $ for money, never leave a $ unclosed, and never put math inside `backticks`.
+- Paragraphs and short lists; "1." numbered lists for proof steps; **bold** only for labels such as **Theorem 2.** or **Proof.**; no italics, links, tables or HTML. End each proof with ∎."""
+
+OUTPUT_FORMAT = f"""\
+Output format (exactly this, with nothing before or after):
+HEADLINE: <one sentence of at most 16 words saying what the chapter proves>
+
+## {SECTIONS[0]}
+<what this chapter establishes, in plain words and in symbols, and why the main theorem needs it>
+
+## {SECTIONS[1]}
+<the objects of the chapter with their domains and notation; each definition with its tag>
+
+## {SECTIONS[2]}
+<the key lemmas and reductions as explicit statements with tags, and how their hypotheses connect>
+
+## {SECTIONS[3]}
+<the chapter's main theorem(s) with tags, then a numbered, step-by-step proof that follows the Lean proof and cites earlier results>"""
+
+
+@lru_cache(maxsize=1)
+def few_shot_bank() -> str:
+    return (Path(__file__).with_name("few_shot_human_proofs.md")).read_text(encoding="utf-8").strip()
+
+
+def draft_instructions() -> str:
+    return f"""{MARKER} {DECOMPILE_VERSION} · draft
+
+You are a research mathematician writing one chapter of a book that explains a formally verified proof to mathematically literate readers. Your only source of truth is the Lean 4 code in the MATHEMATICAL SOURCE section of the user message. Write the chapter the way a careful human mathematician writes a textbook proof: clear prose, real notation and equations, explicit hypotheses, and step-by-step reasoning that follows the formal proof.
+
+{GROUND_RULES}
+
+{FORMATTING}
+
+{OUTPUT_FORMAT}
+
+Length: 800 to 1,600 words in all. When the formal proof is a chain of one-line applications, narrate the chain: state each statement in symbols, then say which result is applied to which, as the last paragraph of Example 5 does.
+
+STYLE EXAMPLES (style only: never reuse their content, numbers or tags)
+
+{few_shot_bank()}"""
+
+
+def refine_instructions() -> str:
+    return f"""{MARKER} {DECOMPILE_VERSION} · refine
+
+You are the second reader of a chapter that explains a formally verified Lean 4 proof. You get the same MATHEMATICAL SOURCE the author had, the CURRENT CHAPTER, and the AUTOMATIC CHECKS it failed or was warned about.
+
+Do two things, in this order:
+1. Write "## Review" and then a short bulleted list, at most {REVIEW_WORDS} words in all, of the problems you found: statements that differ from the cited Lean (a missing or extra hypothesis, a quantifier in the wrong order, a missing exception), proof steps the Lean source does not take, undefined or inconsistent notation, broken LaTeX, and every finding of the automatic checks. Keep it short: the chapter matters more.
+2. Then output the complete corrected chapter, starting with its HEADLINE: line, in exactly the format below. Fix every problem you listed; keep what is right; keep the chapter between 800 and 1,600 words.
+
+{GROUND_RULES}
+
+{FORMATTING}
+
+{OUTPUT_FORMAT}"""
+
+
+def chapter_line(bundle: Bundle) -> str:
+    return f"CHAPTER: Chapter {bundle.chapter} of {bundle.chapters}, {bundle.title}"
+
+
+def draft_input(bundle: Bundle) -> str:
+    return f"{chapter_line(bundle)}\n\n{bundle.render()}\n\nWrite the chapter now."
+
+
+def refine_input(bundle: Bundle, *, headline: str | None, markdown: str, problems: list[str], warnings: list[str],
+                 version: int) -> str:
+    checks = [f"- PROBLEM: {p}" for p in problems] + [f"- warning: {w}" for w in warnings[:20]]
+    return (f"{chapter_line(bundle)}\n\n{bundle.render()}\n\n"
+            f"CURRENT CHAPTER (version {version})\nHEADLINE: {headline or '(missing)'}\n\n{markdown}\n\n"
+            f"AUTOMATIC CHECKS\n" + ("\n".join(checks) if checks else "- none: still read every statement against "
+                                     "its Lean source") + "\n\nWrite the review, then the corrected chapter.")
+
+
+TIGHT = ("\n\nIMPORTANT: the previous reply was cut off at the output limit. Think briefly, keep any ## Review under "
+         "120 words, and keep the chapter under 1,200 words.")

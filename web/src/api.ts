@@ -282,6 +282,60 @@ export interface ChapterSummary {
   badge: string | null;
   node_id: number | null;
   verified_witnesses: number;
+  /** A decompiled proof chapter passed every check (shown only where the API serves one). */
+  has_proof?: boolean;
+}
+
+/** What a [[lean:Name]] tag in a proof chapter points at (decl_id is null for a Mathlib name). */
+export interface LeanRef {
+  decl_id: number | null;
+  label: string;
+  chapter: number | null;
+  kind: string;
+  mathlib?: boolean;
+}
+
+/** One declaration of the Lean source a proof chapter was written from. */
+export interface ProofSourceDecl {
+  label: string;
+  id: number;
+  name: string;
+  kind: string;
+  role: string;
+  chapter: number;
+  chapter_title: string;
+  path: string;
+  lines: [number, number];
+  imported: boolean;
+  truncated: boolean;
+  text: string;
+}
+
+export interface ProofMathlibDecl {
+  label: string;
+  name: string;
+  kind: string;
+  path: string;
+  line: number;
+  doc: string | null;
+  text: string;
+}
+
+/** A chapter decompiled from its Lean source: four sections of prose and LaTeX, never Ember unless provider says so. */
+export interface ProofChapter {
+  version: number;
+  pass: number;
+  provider: "mock" | "local" | "ember";
+  model: string | null;
+  created_at: number;
+  headline: string | null;
+  sections: { title: string; md: string }[];
+  refs: Record<string, LeanRef>;
+  source: ProofSourceDecl[];
+  mathlib: ProofMathlibDecl[];
+  mathlib_rev: string | null;
+  stats: Record<string, number | string>;
+  warnings: string[];
 }
 
 export interface ChapterDetail extends ChapterSummary {
@@ -298,6 +352,7 @@ export interface ChapterDetail extends ChapterSummary {
   receipt?: Receipt | null;
   receipts?: Record<string, Receipt>;
   pipeline?: { steps: Record<string, Record<string, number>>; errors: string[] } | null;
+  proof?: ProofChapter | null;
 }
 
 export interface Neighbors {
