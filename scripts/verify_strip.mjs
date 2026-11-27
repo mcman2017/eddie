@@ -346,6 +346,8 @@ async function main() {
       await until(`(() => { const i = ${posterImg}; return !!i && i.complete && i.naturalWidth > 0; })()`, "the poster to load");
       const size = await evaluate(`(() => { const i = ${posterImg}; return i && i.naturalWidth ? [i.naturalWidth, i.naturalHeight] : null; })()`);
       check(!!size && size[0] >= 640, `the poster loads (${size ? size.join("x") : "missing"})`);
+      // decoding="async": a loaded image can still be a frame or two from the screen
+      await evaluate(`(${posterImg}?.decode() ?? Promise.resolve()).then(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(true)))), () => false)`);
     }
     await shot("21-film-card");
     check(await click("[data-testid=tour-play]"), "started the tour, then opened the film over it");
