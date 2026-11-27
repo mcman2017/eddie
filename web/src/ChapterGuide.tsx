@@ -1,7 +1,6 @@
-import { useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useState } from "react";
 import { api, type ChapterDetail, type ChapterSummary, type ChapterTheorem, type ProofChapter, type Tier } from "./api";
 import { AudioWitness } from "./AudioWitness";
-import { MathProse } from "./MathProse";
 import { Prose } from "./Prose";
 import { routeText, writeRoute } from "./route";
 import { StatusMark } from "./StatusMark";
@@ -13,6 +12,10 @@ const TIERS: Tier[] = ["foundations", "machinery", "bottleneck", "main"];
 const short = (title: string) => title.split(" · ").pop() ?? title;
 
 type GuideView = "proof" | "audit";
+
+// KaTeX (about 270 kB with its fonts) loads only when a chapter with a proof is opened: production serves
+// none, so it never downloads it, and the main chunk stays as it was.
+const MathProse = lazy(() => import("./MathProse").then((m) => ({ default: m.MathProse })));
 
 /** Who wrote a proof chapter, said plainly: a local or mock text is never presented as Ember output. */
 function proofBadge(p: ProofChapter): string {
@@ -143,12 +146,14 @@ export function ChapterGuide({ slug, chapters, onChapter, onSelectDecl }: Props)
 
       {proof && showProof && (
         <div className="proof" data-testid="proof-view">
-          {proof.sections.map((sec) => (
-            <section key={sec.title} className="proof-section">
-              <h2>{sec.title}</h2>
-              <MathProse text={sec.md} refs={proof.refs} onSelectDecl={onSelectDecl} />
-            </section>
-          ))}
+          <Suspense fallback={<p className="muted">Typesetting the proof…</p>}>
+            {proof.sections.map((sec) => (
+              <section key={sec.title} className="proof-section">
+                <h2>{sec.title}</h2>
+                <MathProse text={sec.md} refs={proof.refs} onSelectDecl={onSelectDecl} />
+              </section>
+            ))}
+          </Suspense>
         </div>
       )}
 

@@ -7,7 +7,7 @@
     python -m eddie.cli cone build|stats, plan-budget, build-landscape, seed-demo
     python -m eddie.cli [--run-cap-usd X] run-ember --phase calibrate|full-atlas [--dry-run]
     python -m eddie.cli run-ember status|audit
-    python -m eddie.cli decompile bundle|run|show|estimate|mathlib-fetch
+    python -m eddie.cli decompile bundle|run|show|report|estimate|mathlib-fetch
 """
 
 from __future__ import annotations
@@ -806,12 +806,39 @@ def cmd_decompile_estimate(args: argparse.Namespace) -> int:
 
     settings = load_settings()
     est = estimate(settings, chapters=_chapter_list(args.chapters), max_passes=args.passes,
-                   local_db=Path(args.db).expanduser() if args.db else None, deep_dive_lemmas=args.deep_dive_lemmas)
+                   local_db=Path(args.db).expanduser() if args.db else None, deep_dive_lemmas=args.deep_dive_lemmas,
+                   menu=args.menu)
     if args.json:
-        _out(json.dumps(as_json(est, args.passes), indent=2))
+        payload = as_json(est, args.passes)
+        if args.menu:
+            from eddie.decompile.estimate import menu_rows
+
+            payload["menu"] = menu_rows(est)
+        _out(json.dumps(payload, indent=2))
         return 0
     for line in render(est, args.passes):
         _out(line)
+    if args.menu:
+        from eddie.decompile.estimate import render_menu
+
+        for line in render_menu(est):
+            _out(line)
+    return 0
+
+
+def cmd_decompile_report(args: argparse.Namespace) -> int:
+    from eddie.decompile.report import write_reports
+
+    settings = load_settings()
+    chapters = _chapter_list(args.chapters)
+    if not chapters:
+        raise ConfigError("--chapters takes chapter numbers, e.g. 20,3,2")
+    db = Path(args.db).expanduser()
+    if not db.exists():
+        raise ConfigError(f"no preview database at {db}")
+    for path in write_reports(db, list(chapters), Path(args.out).expanduser(),
+                              artifacts_db=settings.data_dir / "state" / "eddie_artifacts.sqlite"):
+        _out(f"wrote {path}")
     return 0
 
 
@@ -1051,8 +1078,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--passes", type=int, default=3, help="price 1..N passes")
     p.add_argument("--deep-dive-lemmas", type=int, default=3, help="key lemmas per chapter for the deep-dive extra")
     p.add_argument("--db", help="a preview database whose local runs calibrate the chapter length")
+    p.add_argument("--menu", action="store_true", help="also price the optional Ember products (cards, deep dives, spine, checks)")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_decompile_estimate)
+    p = dc.add_parser("report", help="before/after Markdown per chapter (reads the canonical database read-only)")
+    p.add_argument("--db", required=True)
+    p.add_argument("--chapters", required=True)
+    p.add_argument("--out", default="data/verify/decompile")
+    p.set_defaults(func=cmd_decompile_report)
     p = dc.add_parser("mathlib-fetch", help="download the pinned Mathlib folders the bundles quote (data/raw/mathlib-refs)")
     p.add_argument("--rev", help="default: the revision the archive's lake-manifest.json pins")
     p.add_argument("--force", action="store_true")

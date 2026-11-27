@@ -6,6 +6,9 @@
 // WebSocket and fetch) and a running app (make api after npm --prefix web run build, or make dev).
 //
 //   node scripts/verify_strip.mjs [--base http://127.0.0.1:8765] [--out data/verify] [--port 9333]
+//   ... --proof-shots slug,slug [--shot-label after] [--shot-height 5200] [--shots-only 1]
+//       tall screenshots of those chapters' guide (proof and Lean audit views when a proof is served), so a
+//       whole chapter reads in one image; --shots-only skips the checks (a "before" server without proofs)
 //
 // Screenshots land in --out (git-ignored under data/). Frame times measured here come from
 // software GL and say nothing about the recording machine.
@@ -124,6 +127,37 @@ async function main() {
   await send("Log.enable");
   await send("Emulation.setDeviceMetricsOverride", { width: 1920, height: 1080, deviceScaleFactor: 1, mobile: false });
 
+  // tall screenshots of whole chapters (the guide scrolls inside the side panel, so the viewport grows instead)
+  const proofShots = async () => {
+    const slugs = String(args["proof-shots"] ?? "").split(",").map((x) => x.trim()).filter(Boolean);
+    const label = args["shot-label"] ?? "after";
+    const height = Number(args["shot-height"] ?? 5200);
+    for (const slug of slugs) {
+      await send("Emulation.setDeviceMetricsOverride", { width: 1920, height, deviceScaleFactor: 1, mobile: false });
+      await open(`freeze=12.5&chapter=${slug}`);
+      await ready();
+      await until(`document.querySelector('[data-testid=chapter-guide]')?.dataset.slug === ${JSON.stringify(slug)}`, `the ${slug} guide`);
+      const hasProof = await evaluate("!!document.querySelector('[data-testid=proof-view]')");
+      if (hasProof) await until("document.querySelectorAll('.guide .math-prose .katex').length > 0", `${slug}'s math to typeset`);
+      await sleep(400);
+      await shot(`${label}-${slug}${hasProof ? "-proof" : ""}`);
+      if (hasProof) {
+        await open(`freeze=12.5&chapter=${slug}&guide=audit`);
+        await ready();
+        await until("!!document.querySelector('[data-testid=lean-source]')", `${slug}'s audit view`);
+        await sleep(300);
+        await shot(`${label}-${slug}-audit`);
+      }
+      check(true, `tall screenshots of ${slug} (${hasProof ? "proof and audit views" : "the guide as served"})`);
+    }
+    await send("Emulation.setDeviceMetricsOverride", { width: 1920, height: 1080, deviceScaleFactor: 1, mobile: false });
+  };
+  if (args["shots-only"]) {
+    await proofShots();
+    ws.close();
+    return;
+  }
+
   // 1) WebGL and the first frame
   await open("freeze=12.5");
   if (!(await ready())) throw new Error(`the strip never became ready (errors: ${errors.join(" | ") || "none"})`);
@@ -202,6 +236,7 @@ async function main() {
 
   // 3b) a decompiled proof chapter: KaTeX math, Lean tags that open declarations, the audit view, the deep link
   if (lastDetail.proof) {
+    await until("document.querySelectorAll('.guide .math-prose .katex').length > 0", "the proof's math to typeset (KaTeX loads with the first proof)");
     const math = await evaluate("({ katex: document.querySelectorAll('.guide .math-prose .katex').length, errors: document.querySelectorAll('.guide .katex-error').length, display: document.querySelectorAll('.guide .math-prose .katex-display').length })");
     check(math.katex >= 1 && math.errors === 0, `the proof renders ${math.katex} formulas (${math.display} displayed) and no KaTeX error`);
     const stray = await evaluate("(() => { let n = 0; for (const el of document.querySelectorAll('.guide .math-prose')) { const c = el.cloneNode(true); c.querySelectorAll('.katex').forEach((k) => k.remove()); n += (c.textContent.match(/\\$/g) ?? []).length; } return n; })()");
@@ -409,6 +444,7 @@ async function main() {
   const frames = await evaluate("new Promise((done) => { const t = []; const step = (now) => { t.push(now); if (t.length < 90) requestAnimationFrame(step); else { const d = t.slice(1).map((v, i) => v - t[i]).sort((a, b) => a - b); done({ median: d[Math.floor(d.length / 2)], p95: d[Math.floor(d.length * 0.95)] }); } }; requestAnimationFrame(step); })");
   console.log(`note frame time on ${gl}: median ${frames.median.toFixed(1)} ms, p95 ${frames.p95.toFixed(1)} ms`);
 
+  if (args["proof-shots"]) await proofShots();
   check(errors.length === 0, `no console errors${errors.length ? `: ${errors.slice(0, 5).join(" | ")}` : ""}`);
   ws.close();
 }

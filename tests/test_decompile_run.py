@@ -285,3 +285,37 @@ def test_the_mathlib_fetch_keeps_only_wanted_lean_files(tmp_path):
     assert manifest["files"] == 1 and len(manifest["sha256"]) == 64
     with pytest.raises(FetchError, match="full 40-character"):
         asyncio.run(fetch_mathlib_subset("main", tmp_path / "x", ("Mathlib/",), log=lambda *_: None, transport=transport))
+
+
+def test_the_report_puts_the_proof_beside_the_served_text(world, tmp_path):
+    from eddie.decompile.report import write_reports
+
+    data, facts, chapters = world
+    settings = settings_for(load_settings(), "mock")
+    db = tmp_path / "preview.sqlite"
+    run(settings, RunOptions(phase="decompile", concurrency=1, db=db, chapters=chapters[:1], passes=2, provider="mock",
+                             katex=KATEX), log=lambda *_: None)
+    out = tmp_path / "reports"
+    (out).mkdir()
+    slug = next(f["slug"] for f in facts if f["chapter"] == chapters[0])
+    (out / f"after-{slug}-proof.png").write_bytes(b"png")
+    written = write_reports(db, [chapters[0], 99], out, artifacts_db=data / "state" / "eddie_artifacts.sqlite")
+    assert [p.name for p in written] == [f"ch{chapters[0]}_before_after.md"]  # chapter 99 has no versions: no file
+    text = written[0].read_text()
+    for needle in ("**Shown:** version 2", "## After: the decompiled proof", "## Before: the chapter as the site serves it today",
+                   "## The Lean source the proof was written from", "review notes", f"after-{slug}-proof.png", "| 1 | 1 | passing |"):
+        assert needle in text, needle
+    assert "## Mathematical goal and intuition" in text and "(no stored chapter text)" in text
+
+
+def test_the_spend_menu_prices_six_products_from_the_same_model(world):
+    from eddie.decompile.estimate import MENU, menu_rows
+
+    data, facts, chapters = world
+    est = estimate(load_settings(), chapters=chapters, max_passes=3, menu=True)
+    rows = menu_rows(est)
+    assert len(rows) == len(MENU) + 1 and rows[-1]["name"] == "All six"
+    for r in rows[:-1]:
+        assert r["calls"] > 0 and 0 < r["expected_nano"] <= r["high_nano"] <= r["worst_nano"], r
+    assert rows[-1]["calls"] == sum(r["calls"] for r in rows[:-1])
+    assert rows[-1]["expected_nano"] == sum(r["expected_nano"] for r in rows[:-1])

@@ -25,7 +25,14 @@ from typing import Any
 
 from eddie.config import NANO_PER_USD, Settings
 from eddie.decompile import prompts
-from eddie.decompile.bundle import Bundle, build_bundle, key_consumers
+from eddie.decompile.bundle import (
+    DEF_KINDS,
+    Bundle,
+    SourceReader,
+    _deps,
+    build_bundle,
+    key_consumers,
+)
 from eddie.decompile.mathlib import MathlibIndex
 from eddie.decompile.run import REGION
 from eddie.llm import pricing
@@ -42,6 +49,13 @@ DEFAULT_VISIBLE_TOKENS = 3_000
 DEFAULT_REASONING = (3_043, 6_500)  # Ember R4 median / max reasoning measured on Day 3, used without a ledger
 DEEP_DIVE_LEMMAS = 3
 DEEP_DIVE_OUT = 4_000
+# the spend menu (`decompile estimate --menu`): sizes of the optional products, priced with the same model
+CARDS_PER_CHAPTER = 16
+CARD_OUT = 1_200  # visible tokens of one proof card
+MENU_DEEP_DIVES = 6
+SPINE_LINKS = 40
+ARBITER = "R3.arbiter"
+ARBITER_MAX_OUT = 32_768
 
 
 @dataclass
@@ -137,8 +151,24 @@ def local_measurements(settings: Settings, db: Path | None) -> dict[str, Any]:
 
 def _bound(instructions: str, text: str, *, max_out: int, effort: str = "high", region: str = REGION) -> int:
     req = build_request(phase="decompile", structured=False, step_key="estimate", attempt=0, region=region, effort=effort,
-                        max_output=max_out, instructions=instructions, parts=[text_part(text)], schema=TEXT)
+                        max_output=max_out, instructions=instructions, parts=[text_part(text)], schema=TEXT,
+                        summary="concise" if region == ARBITER else None)
     return bound_tokens(req)
+
+
+def _card_bytes(con: Any, reader: SourceReader, decl_id: int) -> int:
+    """What one proof card would read: the declaration in full and what it uses, as statements."""
+    row = reader.row(decl_id)
+    if row is None:
+        return 0
+    text, _ = reader.text(row, cap=6_000)
+    total = len(text.encode("utf-8"))
+    for d in _deps(con, decl_id)[:6]:
+        dep = reader.row(d["id"])
+        if dep is not None:
+            t, _ = reader.text(dep, cap=1_600, statement_only=dep["kind"] not in DEF_KINDS)
+            total += len(t.encode("utf-8")) + 120
+    return total
 
 
 def _placeholder(chars: int) -> str:
@@ -152,7 +182,7 @@ def deep_dive_text(bundle: Bundle, lemma_name: str) -> str:
 
 
 def estimate(settings: Settings, *, chapters: tuple[int, ...] | None = None, max_passes: int = 3,
-             local_db: Path | None = None, deep_dive_lemmas: int = DEEP_DIVE_LEMMAS) -> Estimate:
+             local_db: Path | None = None, deep_dive_lemmas: int = DEEP_DIVE_LEMMAS, menu: bool = False) -> Estimate:
     est = Estimate()
     measured = local_measurements(settings, local_db)
     candidates = [x for x in (ember_ratio(settings), measured.get("ratio")) if x is not None]
@@ -178,6 +208,7 @@ def estimate(settings: Settings, *, chapters: tuple[int, ...] | None = None, max
         mathlib = MathlibIndex.load(data)
         main = next(x for x in facts if x["chapter"] == x["chapters"])
         consumers = key_consumers(con, main["pillar_id"])
+        reader = SourceReader(con)
         draft_ins, refine_ins = prompts.draft_instructions(), prompts.refine_instructions()
         for f in facts:
             if f["chapter"] not in wanted:
@@ -200,9 +231,88 @@ def estimate(settings: Settings, *, chapters: tuple[int, ...] | None = None, max
                 bound = _bound(draft_ins, deep_dive_text(b, d.name), max_out=MAX_OUT)
                 est.calls.append(_call(b.chapter, "lemma deep dive", bound, MAX_OUT, est.ratio,
                                        DEEP_DIVE_OUT + est.reasoning[0], DEEP_DIVE_OUT + est.reasoning[1]))
+            if menu:
+                _menu_chapter(est, con, reader, b, f, draft_ins, refine_ins, lemmas, chapter_chars)
+        if menu:
+            _menu_book(est, con, reader, facts, wanted, draft_ins, refine_ins, chapter_chars)
     finally:
         con.close()
     return est
+
+
+def _card_calls(est: Estimate, chapter: int, kind: str, nbytes: int, draft_ins: str, refine_ins: str) -> None:
+    """A draft and a refine call for one card-sized product (a proof card, a spine link)."""
+    out_e, out_h = CARD_OUT + est.reasoning[0], CARD_OUT + est.reasoning[1]
+    est.calls.append(_call(chapter, kind, _bound(draft_ins, "x" * nbytes, max_out=MAX_OUT), MAX_OUT, est.ratio, out_e, out_h))
+    est.calls.append(_call(chapter, kind, _bound(refine_ins, "x" * (nbytes + 4 * CARD_OUT), max_out=MAX_OUT), MAX_OUT,
+                           est.ratio, out_e, out_h))
+
+
+def _menu_chapter(est: Estimate, con: Any, reader: SourceReader, b: Bundle, f: dict[str, Any], draft_ins: str,
+                  refine_ins: str, lemmas: list[Any], chapter_chars: int) -> None:
+    for (decl_id,) in con.execute(
+            "SELECT m.decl_id FROM decl_metrics m JOIN idx.decls d ON d.id = m.decl_id WHERE m.pillar_id = ? AND m.live = 1 "
+            "AND d.full_name IS NOT NULL AND d.kind IN ('theorem', 'lemma', 'def', 'structure', 'abbrev') "
+            "ORDER BY m.dom_mass DESC, m.decl_id LIMIT ?", (f["pillar_id"], CARDS_PER_CHAPTER)).fetchall():
+        _card_calls(est, b.chapter, "proof card", _card_bytes(con, reader, decl_id), draft_ins, refine_ins)
+    for d in lemmas[:MENU_DEEP_DIVES]:
+        bound = _bound(draft_ins, deep_dive_text(b, d.name), max_out=MAX_OUT)
+        est.calls.append(_call(b.chapter, "menu deep dive", bound, MAX_OUT, est.ratio,
+                               DEEP_DIVE_OUT + est.reasoning[0], DEEP_DIVE_OUT + est.reasoning[1]))
+    # cross-chapter verification: this chapter's proof against the statements and proofs it imports
+    providers = max(1, len(b.builds_on))
+    nbytes = chapter_chars * (1 + min(providers, 3)) + sum(len(d.text.encode()) for d in b.imported)
+    bound = _bound(refine_ins, "x" * nbytes, max_out=ARBITER_MAX_OUT, effort="xhigh", region=ARBITER)
+    est.calls.append(_call(b.chapter, "cross-chapter check", bound, ARBITER_MAX_OUT, est.ratio,
+                           800 + 2 * est.reasoning[0], 800 + 2 * est.reasoning[1]))
+
+
+def _menu_book(est: Estimate, con: Any, reader: SourceReader, facts: list[dict[str, Any]], wanted: set[int],
+               draft_ins: str, refine_ins: str, chapter_chars: int) -> None:
+    # the spine: the heaviest links of the dominator tree, as one argument from the final theorem down
+    for (decl_id,) in con.execute(
+            "SELECT m.decl_id FROM decl_metrics m JOIN idx.decls d ON d.id = m.decl_id WHERE m.live = 1 "
+            "AND d.full_name IS NOT NULL AND d.kind IN ('theorem', 'lemma') ORDER BY m.dom_mass DESC, m.decl_id LIMIT ?",
+            (SPINE_LINKS,)).fetchall():
+        _card_calls(est, 0, "spine link", _card_bytes(con, reader, decl_id), draft_ins, refine_ins)
+    # one consistency pass per act over all of its chapters: notation, glossary, cross-references
+    acts: dict[str, int] = {}
+    for f in facts:
+        if f["chapter"] in wanted:
+            acts[f["tier"]] = acts.get(f["tier"], 0) + 1
+    for _tier, n in acts.items():
+        bound = _bound(refine_ins, "x" * (n * chapter_chars + 4_000), max_out=ARBITER_MAX_OUT)
+        est.calls.append(_call(0, "book consistency", bound, ARBITER_MAX_OUT, est.ratio,
+                               6_000 + est.reasoning[0], 6_000 + est.reasoning[1]))
+
+
+MENU = (
+    ("The 20 chapters: 3 passes and a high-effort pass", ("draft", "refine2", "refine3", "high-effort pass")),
+    (f"Proof cards in the Inspector: top {CARDS_PER_CHAPTER} declarations per chapter", ("proof card",)),
+    (f"Worked deep dives: {MENU_DEEP_DIVES} lemmas per chapter, full bodies", ("menu deep dive",)),
+    (f"The spine walkthrough: the {SPINE_LINKS} heaviest dominator links", ("spine link",)),
+    ("Cross-chapter verification (R3, xhigh)", ("cross-chapter check",)),
+    ("Book consistency: notation and cross-references, one per act", ("book consistency",)),
+)
+
+
+def menu_rows(est: Estimate) -> list[dict[str, Any]]:
+    rows = [_scenario(name, [c for c in est.calls if c.kind in kinds]) for name, kinds in MENU]
+    total = _scenario("All six", [c for _, kinds in MENU for c in est.calls if c.kind in kinds])
+    return [*rows, total]
+
+
+def render_menu(est: Estimate) -> list[str]:
+    lines = ["", "  Spend menu (each item its own approved run with --max-spend-usd; nothing is sent here)",
+             f"  {'item':<58} {'calls':>5} {'expected':>10} {'+15% retry':>11} {'high':>9} {'worst':>9}"]
+    rows = menu_rows(est)
+    for r in rows:
+        lines.append(f"  {r['name']:<58} {r['calls']:>5} {usd(r['expected_nano']):>10} {usd(r['expected_with_retries_nano']):>11} "
+                     f"{usd(r['high_nano']):>9} {usd(r['worst_nano']):>9}")
+    if est.committed_nano is not None:
+        after = est.committed_nano + rows[-1]["expected_with_retries_nano"]
+        lines.append(f"  ledger after all six: about {usd(after)} of the $8.00 cap (the contest line is $10.00)")
+    return lines
 
 
 def _call(chapter: int, kind: str, bound: int, max_out: int, ratio: float, out_expected: int, out_high: int) -> CallCost:
