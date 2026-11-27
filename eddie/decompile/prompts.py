@@ -8,6 +8,7 @@ where a model is most tempted to "improve" a statement beyond what the Lean says
 
 from __future__ import annotations
 
+import hashlib
 from functools import lru_cache
 from pathlib import Path
 
@@ -56,9 +57,12 @@ HEADLINE: <one sentence of at most 16 words saying what the chapter proves>
 <the chapter's main theorem(s) with tags, then a numbered, step-by-step proof that follows the Lean proof and cites earlier results>"""
 
 
+BANK_PATH = Path(__file__).with_name("few_shot_human_proofs.md")
+
+
 @lru_cache(maxsize=1)
 def few_shot_bank() -> str:
-    return (Path(__file__).with_name("few_shot_human_proofs.md")).read_text(encoding="utf-8").strip()
+    return BANK_PATH.read_text(encoding="utf-8").strip()
 
 
 def draft_instructions() -> str:
@@ -114,3 +118,15 @@ def refine_input(bundle: Bundle, *, headline: str | None, markdown: str, problem
 
 TIGHT = ("\n\nIMPORTANT: the previous reply was cut off at the output limit. Think briefly, keep any ## Review under "
          "120 words, and keep the chapter under 1,200 words.")
+
+
+def fingerprint() -> str:
+    """A short hash of everything that shapes a reply: the version, both instructions, the tight-retry
+    note and the raw few-shot file. It is part of every decompile step key, so editing a prompt or a
+    style example starts fresh steps instead of silently reusing answers written for the old text."""
+    h = hashlib.sha256()
+    for part in (DECOMPILE_VERSION, draft_instructions(), refine_instructions(), TIGHT):
+        h.update(part.encode("utf-8"))
+        h.update(b"\0")
+    h.update(BANK_PATH.read_bytes())
+    return h.hexdigest()[:10]

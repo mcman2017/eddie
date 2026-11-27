@@ -316,3 +316,19 @@ def test_mathlib_refs_are_parsed_with_eddies_own_parser(tmp_path):
     assert idx.lookup("LFunction") is None  # two candidates and no open namespace: unsure
     assert idx.lookup("LFunction", opens=["DemoChar"])["name"] == "DemoChar.LFunction"
     assert idx.lookup("Nat") is None
+
+
+def test_the_prompt_fingerprint_covers_the_instructions_and_the_style_bank(tmp_path, monkeypatch):
+    """Step keys carry it, so tuning a prompt or a style example never reuses answers written for the old text."""
+    from eddie.decompile import prompts
+
+    before = prompts.fingerprint()
+    assert before == prompts.fingerprint() and len(before) == 10
+    bank = tmp_path / "bank.md"
+    bank.write_bytes(prompts.BANK_PATH.read_bytes() + b"\nOne more example.\n")
+    monkeypatch.setattr(prompts, "BANK_PATH", bank)
+    assert prompts.fingerprint() != before
+    monkeypatch.undo()
+    assert prompts.fingerprint() == before
+    monkeypatch.setattr(prompts, "TIGHT", prompts.TIGHT + " Shorter.")
+    assert prompts.fingerprint() != before

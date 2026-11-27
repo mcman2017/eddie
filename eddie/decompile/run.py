@@ -109,11 +109,11 @@ async def decompile_chapter(ctx: Any, store: ProofStore, bundle: Bundle, *, prov
     opts = ctx.opts
     max_out = MAX_OUTPUT[provider]
     effort = EFFORT[provider]
-    slug, bkey = bundle.slug, bundle.sha256[:12]
+    slug, bkey, fp = bundle.slug, bundle.sha256[:12], prompts.fingerprint()
     prev: Version | None = None
     best: Version | None = None
     for k in range(1, opts.passes + 1):
-        key = f"dc:{slug}:{bkey}:p{k}"
+        key = f"dc:{slug}:{bkey}:{fp}:p{k}"
         step = await ctx.write(lambda key=key: ctx.store.ensure_step(
             phase=opts.phase, step_key=key, tag=key, kind="decompile", pillar_slug=slug, source=ctx.source))
         if step["status"] == "done":

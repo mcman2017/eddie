@@ -30,6 +30,7 @@ from eddie.planner.chapters import ACT, bottlenecks, chapter_facts, short_title
 DEF_KINDS = frozenset({"def", "abbrev", "structure", "class", "inductive", "instance", "opaque", "axiom"})
 LEMMA_KINDS = frozenset({"theorem", "lemma"})
 SMALL_CHAPTER = 40  # live declarations: below this a chapter goes in whole
+SOURCE_HEADERS = 640  # render_source's fixed headers and per-section lines, counted against the budget
 MATHLIB_PER_GROUP = 10  # so the first theorem's library names cannot crowd out the next theorem's
 KEY_CHOKEPOINTS = 10  # per chapter, as consumers when finding another chapter's interface
 
@@ -375,7 +376,7 @@ def build_bundle(con: sqlite3.Connection, slug: str, *, profile: str = "local", 
 
     decls: list[SourceDecl] = []
     mathlib_decls: list[MathlibDecl] = []
-    used = 0  # UTF-8 bytes of the rendered entries so far
+    used = SOURCE_HEADERS  # UTF-8 bytes rendered so far, starting with the section headers render_source adds
     skipped = 0
 
     def add(decl_id: int, role: str, *, is_imported: bool) -> SourceDecl | None:
