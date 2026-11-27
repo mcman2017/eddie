@@ -530,3 +530,34 @@ def test_malformed_tags_and_the_two_classic_zero_slips_are_refused():
     fine = ("There are no zeros to the right of the critical line, and the zeros in the critical strip lie on it; "
             "this is the non-vanishing in the right half of the critical strip.")
     assert _section_problems(b, fine) == []
+
+
+def test_a_statement_of_named_propositions_is_stated_by_naming_them():
+    b = _facts_bundle()  # Demo.strip is (h : Half) : Strip
+    named = "**Lemma 8.** [[lean:Demo.strip]] Assume **Half** [[lean:Demo.Half]]. Then **Strip** holds."
+    assert not any("names its result" in p for p in _section_problems(b, named))
+    title_only = "**Lemma 8 (Strip from Half).** [[lean:Demo.strip]]"
+    assert any("names its result" in p for p in _section_problems(b, title_only))
+
+
+def test_a_statement_may_not_add_a_real_part_condition():
+    b = _facts_bundle()
+    odd = ("* **Half:** If $\\operatorname{Re}(s) > \\tfrac12$, $s \\ne 1$ and $f(s) = 0$, then "
+           "$\\operatorname{Re}(s) = \\tfrac12$ [[lean:Demo.Half]].")
+    assert any("Demo.Half" in p and "adds Re(s) = 1/2" in p for p in _section_problems(b, odd))
+
+
+def test_a_headline_written_as_a_heading_is_recovered():
+    plain = good_text().replace("HEADLINE: Zeros sit on the line", "## Zeros sit on the line")
+    doc = parse_reply(plain)
+    assert doc.headline == "Zeros sit on the line" and "no HEADLINE: line" not in doc.problems
+    doc = parse_reply("## Review\n\n- fixed a tag.\n\n" + plain, refine=True)
+    assert doc.headline == "Zeros sit on the line" and doc.review == "- fixed a tag."
+
+
+def test_an_empty_headline_label_is_no_headline():
+    for text in (good_text().replace("HEADLINE: Zeros sit on the line", "HEADLINE: "),
+                 good_text().replace("HEADLINE: Zeros sit on the line", "HEADLINE:")):
+        doc = parse_reply(text)
+        assert doc.headline is None and "no HEADLINE: line" in doc.problems
+        assert len(doc.sections) == 4  # the first section is never taken for a headline

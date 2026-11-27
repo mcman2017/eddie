@@ -151,6 +151,11 @@ async def decompile_chapter(ctx: Any, store: ProofStore, bundle: Bundle, *, prov
                 return best
             cut = _cut_off(res, max_out)
             doc = parse_reply(res.text or "", refine=refine)
+            if refine and prev is not None and prev.headline and doc.headline is None and doc.sections and \
+                    "no HEADLINE: line" in doc.problems:
+                doc.headline = prev.headline  # the refine was told to keep what is right
+                doc.problems.remove("no HEADLINE: line")
+                doc.warnings.append(f"the reply had no headline; version {prev.version}'s was kept")
             table = resolver(bundle)
             fixed = 0
             for i, (title, body) in enumerate(doc.sections):

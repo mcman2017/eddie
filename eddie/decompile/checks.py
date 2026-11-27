@@ -141,6 +141,16 @@ def re_facts_lean(text: str) -> set[tuple[str, str]]:
 
 def re_facts_text(block: str) -> set[tuple[str, str]]:
     """The real-part conditions a passage states, in its formulas or in standard words."""
+    facts = re_facts_math(block)
+    words = prose_text(block)
+    for pattern, implied in WORD_FACTS:
+        if pattern.search(words):
+            facts |= implied
+    return facts
+
+
+def re_facts_math(block: str) -> set[tuple[str, str]]:
+    """The real-part conditions a passage's formulas state."""
     facts: set[tuple[str, str]] = set()
     for seg in split_math(block):
         if seg.kind not in ("inline", "display"):
@@ -151,10 +161,6 @@ def re_facts_text(block: str) -> set[tuple[str, str]]:
             s = pattern.sub(f" {rel} ", s)
         facts |= {(_FLIP[m.group(2)], _val(m.group(1))) for m in TEX_VAL_RE.finditer(s)}
         facts |= {(m.group(1), _val(m.group(2))) for m in TEX_RE_VAL.finditer(s)}
-    words = prose_text(block)
-    for pattern, implied in WORD_FACTS:
-        if pattern.search(words):
-            facts |= implied
     return facts
 
 
@@ -190,6 +196,21 @@ def _named(full: str, block: str) -> bool:
         if re.search(rf"\b{re.escape(short)}\b", block) or " ".join(p.lower() for p in parts) in prose:
             return True
     return bool(re.search(rf"(?:\"|“|\*|\\textit\{{|\\emph\{{|\\mathrm\{{|\\text\{{){re.escape(short)}(?:\"|”|\*|\}})", block))
+
+
+def _stated_by_names(name: str, after: str, texts: dict[str, str], kinds: dict[str, str], raw: dict[str, str],
+                     table: dict[str, str]) -> bool:
+    """A theorem whose statement is only named propositions, (h : EveryCharacter) : RiemannHypothesis, is
+    stated in full by naming each of them after its label: "Assume EveryCharacter. Then the Riemann hypothesis
+    holds." A title alone names nothing."""
+    if kinds.get(name) not in ("theorem", "lemma"):
+        return False
+    head = texts.get(name, "")
+    props = [table.get(t) for t in re.findall(r"[A-Za-z_][\w.']*", _conclusion(head))]
+    props = [p for p in props if p and _states_a_proposition(kinds.get(p), raw.get(p, ""))]
+    hyps = [table.get(h, h) for h in NAMED_HYPOTHESIS.findall(head)]
+    hyps = [h for h in hyps if kinds.get(h) in ("def", "abbrev")]
+    return bool(props) and all(_named(p, after) for p in props + hyps)
 
 
 def _conclusion(statement: str) -> str:
@@ -359,23 +380,40 @@ def check_doc(doc: ProofDoc, bundle: Bundle, *, katex: KatexChecker | None, requ
         if stated and _states_a_proposition(kinds.get(stated.group(1)), raw.get(stated.group(1), "")):
             name = stated.group(1)
             need = re_facts_lean(texts[name])
-            if kinds.get(name) in ("theorem", "lemma"):  # a conclusion that is a named Prop, such as `: Strip`
-                for token in re.findall(r"[A-Za-z_][\w.']*", _conclusion(texts[name])):
+            allowed = set(need)
+            if kinds.get(name) in ("theorem", "lemma"):
+                head = texts[name]
+                # a conclusion that is a named Prop (`: Strip`) is stated by its conditions unless it is named;
+                # stating the content of a named conclusion or hypothesis is always allowed
+                for token in dict.fromkeys(re.findall(r"[A-Za-z_][\w.']*", _conclusion(head))):
                     full = table.get(token)
-                    if full and full != name and not _named(full, block) and \
-                            _states_a_proposition(kinds.get(full), raw.get(full, "")):
-                        need |= re_facts_lean(texts[full])
+                    if full and full != name and _states_a_proposition(kinds.get(full), raw.get(full, "")):
+                        allowed |= re_facts_lean(texts[full])
+                        if not _named(full, block):
+                            need |= re_facts_lean(texts[full])
+                for short in NAMED_HYPOTHESIS.findall(head):
+                    full = table.get(short, short)
+                    if full in texts and _states_a_proposition(kinds.get(full), raw.get(full, "")):
+                        allowed |= re_facts_lean(texts[full])
             missing = need - have
             if missing:
                 rep.problems.append(f"the statement of {name} in {excerpt(block, 40)!r} leaves out "
                                     f"{', '.join(sorted(_fact(f) for f in missing))}, which its Lean statement has")
+            allowed |= {f for x in TAG.findall(block) if x in texts and x != name for f in re_facts_lean(texts[x])}
+            extra = re_facts_math(block) - allowed
+            if extra:
+                rep.problems.append(f"the statement of {name} in {excerpt(block, 40)!r} adds "
+                                    f"{', '.join(sorted(_fact(f) for f in extra))}, which neither its Lean statement nor "
+                                    "anything it cites has")
         if label == "item":
             continue
         m = LABEL.match(block)
         assert m is not None
-        body = TAG.sub(" ", block[m.end():])
+        after = block[m.end():]
+        body = TAG.sub(" ", after)
         has_math = any(s.kind in ("inline", "display") for s in split_math(body))
-        if not has_math and len(prose_text(body).split()) < STATEMENT_MIN_WORDS:
+        if not has_math and len(prose_text(body).split()) < STATEMENT_MIN_WORDS and \
+                not (stated and _stated_by_names(stated.group(1), after, texts, kinds, raw, table)):
             rep.problems.append(f"the {m.group(1)} block {excerpt(block, 50)!r} names its result without stating it: "
                                 "state it in words and symbols")
         for tag in TAG.findall(block):

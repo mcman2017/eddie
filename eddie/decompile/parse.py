@@ -18,7 +18,8 @@ SECTIONS = (
 )
 _THINK = re.compile(r"<think>.*?</think>", re.S | re.I)
 _FENCE = re.compile(r"^\s*```[A-Za-z]*\s*\n(.*)\n\s*```\s*$", re.S)
-_HEADLINE = re.compile(r"^\s*\**\s*HEADLINE\s*:\**\s*(.+?)\s*$", re.I | re.M)
+# one line ("HEADLINE: text"), or the label alone with the text on the next line, never a heading
+_HEADLINE = re.compile(r"^[ \t]*\**[ \t]*HEADLINE[ \t]*:\**[ \t]*(?:\n[ \t]*(?![#\s]))?([^\s][^\n]*?)[ \t]*$", re.I | re.M)
 _H2 = re.compile(r"^##[ \t]+(.+?)[ \t]*#*[ \t]*$", re.M)
 _REVIEW = re.compile(r"^##[ \t]+Review\b.*$", re.I | re.M)
 
@@ -83,12 +84,18 @@ def parse_reply(text: str, *, refine: bool = False) -> ProofDoc:
     problems: list[str] = []
     warnings: list[str] = []
     review = None
+    heading_headline: str | None = None
     rv = _REVIEW.search(raw)
     if rv:
         head = _HEADLINE.search(raw, rv.end())
         nxt = [x.start() for x in _H2.finditer(raw, rv.end()) if section_for(x.group(1))]
         end = min([p for p in [head.start() if head else None, nxt[0] if nxt else None] if p is not None], default=len(raw))
         review = raw[rv.end():end].strip()
+        tail = list(_H2.finditer(review))
+        if tail and not section_for(tail[-1].group(1)) and not review[tail[-1].end():].strip():
+            # "## The headline sentence" right before the first section: the headline, not review text
+            heading_headline = tail[-1].group(1).strip()
+            review = review[:tail[-1].start()].strip()
         raw = (raw[:rv.start()] + raw[end:]).strip()
     elif refine:
         warnings.append("the refine reply had no ## Review notes")
@@ -102,7 +109,15 @@ def parse_reply(text: str, *, refine: bool = False) -> ProofDoc:
         nxt = _H2.search(raw, first.end()) if first else None
         stray = raw[first.end(): nxt.start()].strip() if first and nxt else ""
         later = [section_for(h.group(1)) for h in _H2.finditer(raw, first.end())] if first else []
-        if lead and "\n" not in lead and len(lead.split()) <= 25:  # a lone first line is the headline
+        if first and not section_for(first.group(1)) and nxt and section_for(nxt.group(1)) and not lead and \
+                not stray and len(first.group(1).split()) <= 25:  # "## The headline sentence", then the sections
+            heading_headline = first.group(1).strip()
+            raw = raw[nxt.start():]
+        if heading_headline and len(heading_headline.split()) <= 25:
+            headline = heading_headline.strip("*").strip()
+            warnings.append("the headline came as a heading, without its HEADLINE: label")
+        elif lead and "\n" not in lead and len(lead.split()) <= 25 and not lead.lstrip("*# ").upper().startswith("HEADLINE"):
+            # a lone first line is the headline
             headline = lead.lstrip("#").strip().strip("*").strip()
             raw = raw[first.start():] if first else raw
             warnings.append("the headline came without its HEADLINE: label")

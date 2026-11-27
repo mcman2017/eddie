@@ -173,7 +173,7 @@ def recheck(headline: str | None, proof_md: str, bundle: Any) -> list[str]:
     from eddie.decompile.checks import check_doc
     from eddie.decompile.parse import parse_reply
 
-    doc = parse_reply(f"HEADLINE: {headline or ''}\n\n{proof_md}")
+    doc = parse_reply(f"HEADLINE: {headline}\n\n{proof_md}" if headline else proof_md)
     b = bundle if isinstance(bundle, Bundle) else Bundle.from_json(bundle)
     return check_doc(doc, b, katex=None, require_katex=False).problems
 

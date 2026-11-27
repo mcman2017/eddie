@@ -83,8 +83,8 @@ def respond(body: dict[str, Any]) -> str:
         f"$P(s)$ for $s \\in \\mathbb{{C}}$.{_conditions(entries, second)}\n\n{_filler(120)}",
         f"## {SECTIONS[2]}\n\n**Lemma 2.** [[lean:{second}]] [mock] {_assume(entries, second)}For every $n \\in \\mathbb{{N}}$,"
         f"{_conditions(entries, second)}\n\n$$\n\\sum_{{k=1}}^{{n}} k = \\frac{{n(n+1)}}{{2}}.\n$$\n\n{_filler(120)}",
-        f"## {SECTIONS[3]}\n\n**Theorem 3.** [[lean:{first}]] [mock] {_assume(entries, first)}For every $s \\in \\mathbb{{C}}$ "
-        f"with $\\operatorname{{Re}}(s) > \\tfrac{{1}}{{2}}$, the chapter's main statement holds.{_conditions(entries, first)}\n\n"
+        f"## {SECTIONS[3]}\n\n**Theorem 3.** [[lean:{first}]] [mock] {_assume(entries, first)}For every $s \\in \\mathbb{{C}}$, "
+        f"the chapter's main statement holds.{_conditions(entries, first)}\n\n"
         f"**Proof.**\n\n1. {_filler(60)}\n2. {_filler(60)}\n\nThis completes the rehearsal proof. ∎",
     ]
     chapter = f"HEADLINE: [mock] a rehearsal proof chapter citing {first}\n\n" + "\n\n".join(sections)

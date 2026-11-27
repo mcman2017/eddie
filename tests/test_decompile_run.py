@@ -349,3 +349,21 @@ def test_a_resumed_refine_is_told_the_problems_todays_checks_find(world, tmp_pat
     monkeypatch.setattr(run_mod.prompts, "refine_input", spy)
     summary = run(settings, dataclasses.replace(opts, passes=2), log=lambda *_: None)
     assert summary.calls == 1 and told == [["a rule added since"]]  # pass 1 resumed for free, its new problem passed on
+
+
+def test_a_refine_reply_without_a_headline_keeps_the_previous_one(world, tmp_path, monkeypatch):
+    import eddie.decompile.mock as mock_mod
+
+    real = mock_mod.respond
+
+    def no_headline(body):
+        text = real(body)
+        return re.sub(r"^HEADLINE: .*\n", "", text, flags=re.M) if "· refine" in (body.get("instructions") or "") else text
+
+    monkeypatch.setattr(mock_mod, "respond", no_headline)
+    data, facts, chapters = world
+    db = tmp_path / "preview.sqlite"
+    opts = RunOptions(phase="decompile", concurrency=1, db=db, chapters=chapters[:1], passes=2, provider="mock", katex=KATEX)
+    run(settings_for(load_settings(), "mock"), opts, log=lambda *_: None)
+    (h1, s1, w1), (h2, s2, w2) = rows(db, "SELECT headline, status, warnings FROM proof_chapters ORDER BY version")
+    assert s2 == "passing" and h2 == h1 and "version 1's was kept" in w2
