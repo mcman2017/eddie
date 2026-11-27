@@ -56,6 +56,8 @@ SYMBOLS = (  # (TeX pattern, Lean words, any of which the source should contain)
     (re.compile(r"\\Gamma\b"), ("Gamma", "gammaFactor", "Γ")),
 )
 NUMBER = re.compile(r"(?<![\w.])(\d{2,})(?![\w.])")
+# words in a statement that each require a matching hypothesis in the Lean it cites
+HYPOTHESIS_WORDS = (("primitive", r"\bprimitive\b", r"[Pp]rimitive"),)  # (word, in the prose, in the Lean)
 
 
 class KatexUnavailable(RuntimeError):
@@ -164,6 +166,18 @@ def check_doc(doc: ProofDoc, bundle: Bundle, *, katex: KatexChecker | None, requ
         if m:
             rep.problems.append(f"the word {m.group(0)!r} may not appear (the film capture refuses it)")
             break
+
+    # hypotheses a statement names that its tagged Lean text does not have (warnings, fed to the refine pass)
+    texts = {**{m.name: m.text for m in bundle.mathlib}, **{d.name: d.text for d in bundle.decls}}
+    for block in blocks(md):
+        if not LABEL.match(block):
+            continue
+        tagged = [texts[t] for t in TAG.findall(block) if t in texts]
+        words = prose_text(block)
+        for word, said, lean in HYPOTHESIS_WORDS:
+            if tagged and re.search(said, words, re.I) and not any(re.search(lean, x) for x in tagged):
+                rep.warnings.append(f"the block {excerpt(block, 50)!r} says {word!r}, but the Lean it cites has no such "
+                                    "hypothesis")
 
     # grounding hints
     source = "\n".join(d.text for d in bundle.decls) + "\n" + "\n".join(m.text for m in bundle.mathlib)

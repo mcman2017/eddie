@@ -332,3 +332,20 @@ def test_the_prompt_fingerprint_covers_the_instructions_and_the_style_bank(tmp_p
     assert prompts.fingerprint() == before
     monkeypatch.setattr(prompts, "TIGHT", prompts.TIGHT + " Shorter.")
     assert prompts.fingerprint() != before
+
+
+def test_labels_and_short_names_become_full_names():
+    from eddie.decompile.tags import normalize, resolver
+
+    b = bundle()
+    table = resolver(b)
+    text, n = normalize("By [[lean:L1]], [[lean:main]], [[lean:M1]] and [[lean:Demo.main]]; not [[lean:L9]].", table)
+    assert n == 3
+    assert text == "By [[lean:Demo.main]], [[lean:Demo.main]], [[lean:riemannZeta]] and [[lean:Demo.main]]; not [[lean:L9]]."
+
+
+def test_a_statement_may_not_add_a_hypothesis_its_lean_lacks():
+    text = good_text().replace("**Theorem 2.** [[lean:Demo.main]] For all $s$,",
+                               "**Theorem 2.** [[lean:Demo.main]] For every primitive character and all $s$,")
+    rep = check_doc(parse_reply(text), bundle(), katex=None, require_katex=False)
+    assert rep.ok and any("says 'primitive'" in w for w in rep.warnings), rep.warnings

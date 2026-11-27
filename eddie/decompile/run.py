@@ -18,6 +18,7 @@ from eddie.decompile.checks import CheckReport, KatexChecker, KatexUnavailable, 
 from eddie.decompile.mathlib import MathlibIndex
 from eddie.decompile.parse import ProofDoc, parse_reply
 from eddie.decompile.store import ProofStore, Version
+from eddie.decompile.tags import normalize, resolver
 from eddie.pipeline.calls import TEXT, text_part
 from eddie.planner.chapters import chapter_facts
 
@@ -145,6 +146,14 @@ async def decompile_chapter(ctx: Any, store: ProofStore, bundle: Bundle, *, prov
                 return best
             cut = _cut_off(res, max_out)
             doc = parse_reply(res.text or "", refine=refine)
+            table = resolver(bundle)
+            fixed = 0
+            for i, (title, body) in enumerate(doc.sections):
+                body, n = normalize(body, table)
+                doc.sections[i] = (title, body)
+                fixed += n
+            if fixed:
+                doc.warnings.append(f"{fixed} [[lean:…]] tags written as labels or short names were rewritten to full names")
             report = check_doc(doc, bundle, katex=katex, require_katex=opts.katex)
             if cut:
                 report.problems.insert(0, "the reply was cut off at the output limit")

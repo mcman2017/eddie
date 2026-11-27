@@ -212,10 +212,20 @@ function LeanChip({ name, ctx }: { name: string; ctx: Ctx }) {
 
 const ITEM = /^(?:[-*]|\d+\.)\s+/;
 
-function renderBlock(block: string, i: number, ctx: Ctx): ReactNode {
+function renderBlock(block: string, i: number | string, ctx: Ctx): ReactNode {
   const lines = block.split("\n");
   const heading = /^#{2,4}\s+(.+)$/.exec(block);
   if (heading && lines.length === 1) return <h3 key={i}>{inline(heading[1], ctx, `h${i}`)}</h3>;
+  // a lead line ("**Theorem 2.** … consisting of:") followed by list items, with no blank line between
+  const firstItem = lines.findIndex((l) => ITEM.test(l));
+  if (firstItem > 0) {
+    return (
+      <div key={i} className="mp-group">
+        {renderBlock(lines.slice(0, firstItem).join("\n"), `${i}a`, ctx)}
+        {renderBlock(lines.slice(firstItem).join("\n"), `${i}b`, ctx)}
+      </div>
+    );
+  }
   if (ITEM.test(lines[0])) {
     const ordered = /^\d+\./.test(lines[0]);
     const items: string[] = [];
