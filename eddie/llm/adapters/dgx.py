@@ -137,8 +137,10 @@ class DgxAdapter:
             "stream": True,
             "stream_options": {"include_usage": True},
         }
+        # Measured on the gateway's gemma4 (2026-11-27): low, medium and high all think at length; only "none"
+        # turns thinking off. "omit" sends no field at all.
         effort = self.effort_override or _EFFORT_MAP[body["reasoning"]["effort"]]
-        if effort != "none":
+        if effort != "omit":
             payload["reasoning_effort"] = effort
         if "temperature" in body:
             payload["temperature"] = body["temperature"]

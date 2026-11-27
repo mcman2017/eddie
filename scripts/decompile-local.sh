@@ -12,7 +12,7 @@
 #   DGX_TEXT_BASE_URL=http://<gateway address>:11434/v1
 #   DGX_API_KEY_FILE=<path of the tenant token file>
 #   DGX_TEXT_MODEL=<the gateway's chat model>        (optional)
-#   DGX_REASONING_EFFORT=medium                       (optional: low|medium|high|none)
+#   DGX_REASONING_EFFORT=none                         (optional: low|medium|high|none|omit; none = no thinking)
 # The token itself is never read into this script's arguments or printed.
 set -euo pipefail
 case "$-" in *x*) echo "refusing to run with shell tracing on" >&2; exit 2 ;; esac

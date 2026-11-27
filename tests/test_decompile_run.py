@@ -182,6 +182,13 @@ def test_a_local_run_streams_through_the_gateway_waits_out_its_503s_and_never_bu
     assert [r[:4] for r in got] == [(1, "passing", "local", "gemma4-prod:20260910"), (2, "passing", "local", "gemma4-prod:20260910")]
     assert all(r[4] == 900 and r[5] == 700 and r[6] == 0 for r in got)  # real usage recorded, nothing charged
     assert not settings.ledger_path.exists()
+    assert all(":r=medium:p" in r[0] for r in rows(db, "SELECT step_key FROM proof_chapters"))
+    # another reasoning setting is another computation: fresh steps, and thinking switched off on the wire
+    seen.clear()
+    off = settings_for(load_settings({**env, "DGX_REASONING_EFFORT": "none"}), "local")
+    asyncio.run(_run(off, opts, factory))
+    assert seen and all(p["reasoning_effort"] == "none" for p in seen)
+    assert len(rows(db, "SELECT id FROM proof_chapters WHERE step_key LIKE '%:r=none:p%'")) == 2
 
 
 async def _run(settings, opts, factory):

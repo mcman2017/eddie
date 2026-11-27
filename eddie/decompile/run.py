@@ -111,6 +111,8 @@ async def decompile_chapter(ctx: Any, store: ProofStore, bundle: Bundle, *, prov
     max_out = MAX_OUTPUT[provider]
     effort = EFFORT[provider]
     slug, bkey, fp = bundle.slug, bundle.sha256[:12], prompts.fingerprint()
+    if provider == "local":  # the reasoning setting changes a local answer as much as the prompt does
+        fp += f":r={getattr(ctx.settings, 'dgx_reasoning_effort', None) or effort}"
     prev: Version | None = None
     best: Version | None = None
     for k in range(1, opts.passes + 1):

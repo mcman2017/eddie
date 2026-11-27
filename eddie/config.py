@@ -121,7 +121,9 @@ class Settings:
     dgx_vision_base_url: str | None
     dgx_vision_model: str
     dgx_api_key_file: Path | None
-    dgx_reasoning_effort: str | None = None  # DGX_REASONING_EFFORT: low|medium|high|none overrides the mapped effort
+    # DGX_REASONING_EFFORT overrides the mapped effort: low|medium|high, none (sent as is: Ollama then does not
+    # think at all) or omit (no reasoning_effort field, for a server that refuses it)
+    dgx_reasoning_effort: str | None = None
 
 
 def _path(env: Mapping[str, str], key: str, default: Path) -> Path:
@@ -199,8 +201,8 @@ def load_settings(
     data_dir = _path(env, "EDDIE_DATA_DIR", paths.data_dir())
     dgx_key = env.get("DGX_API_KEY_FILE")
     dgx_effort = (env.get("DGX_REASONING_EFFORT") or "").strip().lower() or None
-    if dgx_effort not in (None, "low", "medium", "high", "none"):
-        raise ConfigError("DGX_REASONING_EFFORT must be low, medium, high or none")
+    if dgx_effort not in (None, "low", "medium", "high", "none", "omit"):
+        raise ConfigError("DGX_REASONING_EFFORT must be low, medium, high, none or omit")
 
     return Settings(
         backend=backend,

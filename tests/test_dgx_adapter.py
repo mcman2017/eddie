@@ -90,3 +90,19 @@ async def test_audio_is_refused_before_any_reservation():
 def test_unconfigured_dgx_refuses():
     with pytest.raises(ConfigError):
         EddieLLMGateway(load_settings({**os.environ, "EDDIE_BACKEND": "dgx"}))
+
+
+@pytest.mark.parametrize(("setting", "sent_effort"), [("none", "none"), ("omit", None), ("high", "high")])
+async def test_the_reasoning_override_can_turn_thinking_off_or_drop_the_field(setting, sent_effort):
+    seen = []
+    gw = EddieLLMGateway(_settings(DGX_REASONING_EFFORT=setting),
+                         dgx_transport=httpx.MockTransport(lambda r: seen.append(r) or httpx.Response(200, json=_openai_reply())))
+    await gw.respond(EddieRequest.simple("hi", brain_region="R4.consolidator", effort="medium", max_output_tokens=64))
+    sent = json.loads(seen[0].content)
+    assert sent.get("reasoning_effort") == sent_effort and (sent_effort is not None or "reasoning_effort" not in sent)
+    await gw.aclose()
+
+
+def test_an_unknown_reasoning_override_is_refused():
+    with pytest.raises(ConfigError, match="none or omit"):
+        _settings(DGX_REASONING_EFFORT="off")
