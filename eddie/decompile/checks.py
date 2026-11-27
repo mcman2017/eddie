@@ -62,6 +62,10 @@ EQUIV_PROSE = re.compile(r"\b(?:equivalent|if and only if|iff)\b", re.I)
 EQUIV_TEX = re.compile(r"\\(?:iff|Leftrightarrow|Longleftrightarrow|leftrightarrow)\b")
 EQUIV_LEAN = re.compile(r"↔|\bIff\b|_iff\b|\biff\b")
 TRIVIAL_LEAN = re.compile(r"-2 \* \(\(?n")  # Mathlib's RiemannHypothesis: s = -2 * (n + 1)
+STATEMENT_MIN_WORDS = 10  # a labelled Theorem/Lemma/Definition block must say what it states
+NAMED_HYPOTHESIS = re.compile(r"\(\s*\w+\s*:\s*([A-Za-z_][\w.]*)\s*\)")  # (h : UpperTheory.EveryCharacter)
+PLAIN_GAMMA = re.compile(r"\\Gamma(?!_)")
+REAL_GAMMA = re.compile(r"\\Gamma_\{?\\mathbb\{?R")
 TRIVIAL_WRONG = re.compile(r"[-−]\s*2\s*n\b(?!\s*\+)|[-−]\s*2\s*\\?cdot\s*n\b(?!\s*\+)")
 
 
@@ -216,6 +220,28 @@ def check_doc(doc: ProofDoc, bundle: Bundle, *, katex: KatexChecker | None, requ
         if (EQUIV_PROSE.search(words) or EQUIV_TEX.search(tex)) and not any(EQUIV_LEAN.search(x) for x in tagged):
             rep.problems.append(f"{excerpt(block, 60)!r} claims an equivalence, but the Lean it cites proves only an "
                                 "implication")
+    kinds = {**{m.name: m.kind for m in bundle.mathlib}, **{d.name: d.kind for d in bundle.decls}}
+    for block in blocks(md):
+        m = LABEL.match(block)
+        if not m:
+            continue
+        body = TAG.sub(" ", block[m.end():])
+        has_math = any(s.kind in ("inline", "display") for s in split_math(body))
+        if not has_math and len(prose_text(body).split()) < STATEMENT_MIN_WORDS:
+            rep.problems.append(f"the {m.group(1)} block {excerpt(block, 50)!r} names its result without stating it: "
+                                "state it in words and symbols")
+        for tag in TAG.findall(block):
+            if kinds.get(tag) not in ("theorem", "lemma"):
+                continue
+            for prop in NAMED_HYPOTHESIS.findall(texts.get(tag, "")):
+                if kinds.get(prop) in ("def", "abbrev") and f"[[lean:{prop}]]" not in block and \
+                        prop.rsplit(".", 1)[-1] not in prose_text(block):
+                    rep.problems.append(f"the statement of {tag} drops its hypothesis {prop}: say 'Assume "
+                                        f"{prop.rsplit('.', 1)[-1]}' and cite [[lean:{prop}]]")
+        tex = " ".join(s.text for s in split_math(block) if s.kind in ("inline", "display"))
+        cited = [texts[x] for x in TAG.findall(block) if x in texts]
+        if any("Gammaℝ" in x for x in cited) and PLAIN_GAMMA.search(tex) and not REAL_GAMMA.search(tex):
+            rep.problems.append(f"{excerpt(block, 50)!r} writes Γ where the Lean it cites uses Γ_ℝ (Mathlib's Gammaℝ)")
     if any(TRIVIAL_LEAN.search(x) for x in texts.values()):
         for block in blocks(md):
             if TRIVIAL_WRONG.search(prose_text(block)) or any(TRIVIAL_WRONG.search(s.text) for s in split_math(block)

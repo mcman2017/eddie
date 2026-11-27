@@ -120,7 +120,7 @@ async def decompile_chapter(ctx: Any, store: ProofStore, bundle: Bundle, *, prov
         if step["status"] == "done":
             done = store.by_step(key)
             if done is not None:
-                prev = done
+                prev = done if done.proof_md.strip() else prev
                 best = done if done.status == "passing" else best
                 continue
         refine = prev is not None
@@ -177,7 +177,8 @@ async def decompile_chapter(ctx: Any, store: ProofStore, bundle: Bundle, *, prov
         assert version is not None
         await ctx.write(lambda key=key, v=version: ctx.store.mark_step(
             key, "done", result={"version": v.version, "status": v.status, "problems": len(v.problems)}))
-        prev = version
+        if version.proof_md.strip():  # a reply cut off before any chapter text is no draft to refine
+            prev = version
         if version.status == "passing":
             best = version
     if best is None:

@@ -139,6 +139,11 @@ class Bundle:
             d["lines"] = list(d["lines"])
         return out
 
+    @classmethod
+    def from_json(cls, data: dict[str, Any]) -> Bundle:
+        return cls(**{**data, "decls": [SourceDecl(**{**d, "lines": tuple(d["lines"])}) for d in data["decls"]],
+                      "mathlib": [MathlibDecl(**m) for m in data["mathlib"]]})
+
     @property
     def sha256(self) -> str:
         data = json.dumps(self.to_json(), sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()

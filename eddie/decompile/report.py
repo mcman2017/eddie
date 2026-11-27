@@ -15,6 +15,8 @@ import sqlite3
 from pathlib import Path
 from typing import Any
 
+from eddie.decompile.store import recheck
+
 
 def _ro(path: Path) -> sqlite3.Connection:
     con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
@@ -58,7 +60,10 @@ def chapter_report(db: Path, chapter: int, *, artifacts_db: Path, shots: Path) -
     versions = _versions(db, chapter)
     if not versions:
         return None
-    shown = next((v for v in reversed(versions) if v["status"] == "passing"), None)
+    stale = {v["version"]: recheck(v["headline"], v["proof_md"], _bundle(db, v["bundle_sha256"]))
+             for v in versions if v["status"] == "passing"}
+    stale = {k: p for k, p in stale.items() if p}
+    shown = next((v for v in reversed(versions) if v["status"] == "passing" and v["version"] not in stale), None)
     latest = versions[-1]
     pick = shown or latest
     slug, title = pick["pillar_slug"], pick["title"]
@@ -74,7 +79,8 @@ def chapter_report(db: Path, chapter: int, *, artifacts_db: Path, shots: Path) -
               "|---|---|---|---|---|---|---|---|---|---|---|"]
     for v in versions:
         st = json.loads(v["stats"] or "{}")
-        lines.append(f"| {v['version']} | {v['pass']} | {v['status']} | {st.get('words', '')} | {st.get('formulas', '')} | "
+        status = "passed then, fails today's checks" if v["version"] in stale else v["status"]
+        lines.append(f"| {v['version']} | {v['pass']} | {status} | {st.get('words', '')} | {st.get('formulas', '')} | "
                      f"{st.get('tags', '')} | {len(json.loads(v['problems']))} | {len(json.loads(v['warnings']))} | "
                      f"{v['input_tokens'] or ''} | {v['output_tokens'] or ''} | "
                      f"{round(v['latency_ms'] / 1000) if v['latency_ms'] else ''} |")
@@ -90,7 +96,7 @@ def chapter_report(db: Path, chapter: int, *, artifacts_db: Path, shots: Path) -
     if pick is not shown:
         lines += [f"> Version {pick['version']} did not pass the checks; it is reproduced for reading, and is not shown on the site.", ""]
     lines += [f"**{pick['headline'] or '(no headline)'}**", "", pick["proof_md"] or "", ""]
-    problems = json.loads(pick["problems"])
+    problems = json.loads(pick["problems"]) + stale.get(pick["version"], [])
     warnings = json.loads(pick["warnings"])
     if problems or warnings:
         lines += ["### Automatic checks on this version", ""]

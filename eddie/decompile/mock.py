@@ -25,6 +25,15 @@ def _filler(words: int) -> str:
     return " ".join([_FILLER] * max(1, words // n))
 
 
+def _assume(text: str, name: str) -> str:
+    """'Assume P [[lean:P]]. ' for each named hypothesis `(h : P)` of `name`'s statement in the source list."""
+    m = re.search(rf"^\[L\d+\] \w+ {re.escape(name)}\b.*?\n(.*?)(?=^\[[LM]\d+\] |\Z)", text, re.M | re.S)
+    head = (m.group(1) if m else "").split(":=", 1)[0]
+    listed = set(re.findall(r"^\[[LM]\d+\] \w+ (\S+)", text, re.M))  # only names the source list declares
+    props = [p for p in dict.fromkeys(re.findall(r"\(\s*\w+\s*:\s*([A-Za-z_][\w.]*)\s*\)", head)) if p in listed]
+    return "".join(f"Assume {p.rsplit('.', 1)[-1]} [[lean:{p}]]. " for p in props)
+
+
 def respond(body: dict[str, Any]) -> str:
     text = _user_text(body)
     names = re.findall(r"^\[L\d+\] \w+ (\S+)", text, re.M) or ["mock.missing"]
@@ -37,7 +46,8 @@ def respond(body: dict[str, Any]) -> str:
         f"$P(s)$ for $s \\in \\mathbb{{C}}$.\n\n{_filler(120)}",
         f"## {SECTIONS[2]}\n\n**Lemma 2.** [[lean:{second}]] [mock] For every $n \\in \\mathbb{{N}}$,\n\n"
         f"$$\n\\sum_{{k=1}}^{{n}} k = \\frac{{n(n+1)}}{{2}}.\n$$\n\n{_filler(120)}",
-        f"## {SECTIONS[3]}\n\n**Theorem 3.** [[lean:{first}]] [mock] The chapter's main statement holds.\n\n"
+        f"## {SECTIONS[3]}\n\n**Theorem 3.** [[lean:{first}]] [mock] {_assume(text, first)}For every $s \\in \\mathbb{{C}}$ "
+        f"with $\\operatorname{{Re}}(s) > \\tfrac{{1}}{{2}}$, the chapter's main statement holds.\n\n"
         f"**Proof.**\n\n1. {_filler(60)}\n2. {_filler(60)}\n\nThis completes the rehearsal proof. ∎",
     ]
     chapter = f"HEADLINE: [mock] a rehearsal proof chapter citing {first}\n\n" + "\n\n".join(sections)

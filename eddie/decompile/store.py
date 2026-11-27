@@ -3,7 +3,7 @@
 The table lives in the run's own `--db` (default `data/state/proof_preview.sqlite`), never in
 the canonical `eddie_artifacts.sqlite`: `release.py` ships only the canonical file, so a preview
 cannot reach the cluster by accident. Versions are append-only; the API shows the newest
-`passing` one when `EDDIE_PROOF_DB` points at this file.
+`passing` one that still passes today's checks, when `EDDIE_PROOF_DB` points at this file.
 """
 
 from __future__ import annotations
@@ -163,19 +163,36 @@ def _version(r: sqlite3.Row) -> Version:
                    json.loads(r["problems"]), json.loads(r["warnings"]))
 
 
+def recheck(headline: str | None, proof_md: str, bundle: dict[str, Any]) -> list[str]:
+    """Today's problems with a stored version: every check but KaTeX, which it passed when it was stored.
+
+    Checks only get stricter, so a version stored as passing may fail them now; it is then never shown.
+    """
+    from eddie.decompile.bundle import Bundle
+    from eddie.decompile.checks import check_doc
+    from eddie.decompile.parse import parse_reply
+
+    doc = parse_reply(f"HEADLINE: {headline or ''}\n\n{proof_md}")
+    return check_doc(doc, Bundle.from_json(bundle), katex=None, require_katex=False).problems
+
+
 def latest_passing(con: sqlite3.Connection, slug: str, schema: str = "main") -> dict[str, Any] | None:
-    """The newest passing version of a chapter with its bundle, for the read-only API."""
+    """The newest version of a chapter that passed its checks and still passes today's, with its bundle."""
     try:
-        r = con.execute(
+        rows = con.execute(
             f"SELECT c.*, b.bundle_json FROM {schema}.proof_chapters c JOIN {schema}.proof_bundles b ON b.sha256 = c.bundle_sha256 "
-            "WHERE c.pillar_slug = ? AND c.status = 'passing' ORDER BY c.version DESC LIMIT 1", (slug,)).fetchone()
+            "WHERE c.pillar_slug = ? AND c.status = 'passing' ORDER BY c.version DESC", (slug,)).fetchall()
     except sqlite3.OperationalError:
         return None
-    return dict(r) if r else None
+    for r in rows:
+        if not recheck(r["headline"], r["proof_md"], json.loads(r["bundle_json"])):
+            return dict(r)
+    return None
 
 
 def passing_slugs(con: sqlite3.Connection, schema: str = "main") -> set[str]:
     try:
-        return {r[0] for r in con.execute(f"SELECT DISTINCT pillar_slug FROM {schema}.proof_chapters WHERE status = 'passing'")}
+        slugs = [r[0] for r in con.execute(f"SELECT DISTINCT pillar_slug FROM {schema}.proof_chapters WHERE status = 'passing'")]
     except sqlite3.OperationalError:
         return set()
+    return {s for s in slugs if latest_passing(con, s, schema) is not None}

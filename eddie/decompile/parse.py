@@ -97,7 +97,14 @@ def parse_reply(text: str, *, refine: bool = False) -> ProofDoc:
     if hm:
         raw = (raw[:hm.start()] + raw[hm.end():]).strip()
     else:
-        problems.append("no HEADLINE: line")
+        first = _H2.search(raw)
+        lead = raw[: first.start()].strip() if first else ""
+        if lead and "\n" not in lead and len(lead.split()) <= 25:  # a lone first line is the headline
+            headline = lead.lstrip("#").strip().strip("*").strip()
+            raw = raw[first.start():] if first else raw
+            warnings.append("the headline came without its HEADLINE: label")
+        else:
+            problems.append("no HEADLINE: line")
 
     found: dict[str, list[str]] = {}
     order: list[str] = []

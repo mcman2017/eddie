@@ -17,8 +17,9 @@ import asyncio
 import json
 import os
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
+from typing import Any
 
 from eddie import paths
 from eddie.config import (
@@ -787,18 +788,41 @@ def cmd_decompile_show(args: argparse.Namespace) -> int:
             _out(r["review_md"])
         for p_ in json.loads(r["problems"]):
             _out(f"PROBLEM  {p_}")
+        if r["status"] == "passing":
+            for p_ in _recheck_row(db, r):
+                _out(f"NOW FAILS  {p_}")
         for w in json.loads(r["warnings"]):
             _out(f"warning  {w}")
         return 0
     _out(f"{'ch':>3} {'ver':>3} {'pass':>4} {'status':<8} {'provider':<8} {'words':>5} {'tags':>4} {'math':>4} "
          f"{'problems':>8} {'warn':>4} {'in':>6} {'out':>6}  model")
+    stale = 0
     for r in rows:
         stats = json.loads(r["stats"] or "{}")
-        _out(f"{r['chapter']:>3} {r['version']:>3} {r['pass']:>4} {r['status']:<8} {r['provider']:<8} "
+        status = r["status"]
+        if status == "passing" and _recheck_row(db, r):
+            status, stale = "passing*", stale + 1
+        _out(f"{r['chapter']:>3} {r['version']:>3} {r['pass']:>4} {status:<8} {r['provider']:<8} "
              f"{stats.get('words', 0):>5} {stats.get('tags', 0):>4} {stats.get('formulas', 0):>4} "
              f"{len(json.loads(r['problems'])):>8} {len(json.loads(r['warnings'])):>4} {r['input_tokens'] or 0:>6} "
              f"{r['output_tokens'] or 0:>6}  {r['model'] or ''}")
+    if stale:
+        _out(f"* passed when stored, fails today's checks: never shown ({stale} version{'s' if stale > 1 else ''}; "
+             "--text lists why)")
     return 0
+
+
+def _recheck_row(db: Path, row: Mapping[str, Any]) -> list[str]:
+    import sqlite3
+
+    from eddie.decompile.store import recheck
+
+    con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+    try:
+        b = con.execute("SELECT bundle_json FROM proof_bundles WHERE sha256 = ?", (row["bundle_sha256"],)).fetchone()
+    finally:
+        con.close()
+    return recheck(row["headline"], row["proof_md"], json.loads(b[0])) if b else []
 
 
 def cmd_decompile_estimate(args: argparse.Namespace) -> int:

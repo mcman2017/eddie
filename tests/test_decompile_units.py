@@ -378,3 +378,70 @@ def test_projection_tags_cite_the_declaration():
 
     text, n = normalize("Its second part [[lean:Demo.main.2.1]] and [[lean:main.1]].", resolver(bundle()))
     assert n == 2 and text == "Its second part [[lean:Demo.main]] and [[lean:Demo.main]]."
+
+
+def test_a_lone_first_line_is_the_headline():
+    doc = parse_reply(reply().replace("HEADLINE: A demo chapter", "A demo chapter, unlabelled"))
+    assert doc.headline == "A demo chapter, unlabelled" and "no HEADLINE: line" not in doc.problems
+    assert any("without its HEADLINE: label" in w for w in doc.warnings)
+
+
+def _round3_bundle() -> Bundle:
+    b = bundle()
+    every = SourceDecl(label="L2", id=8, name="Demo.Every", kind="def", module="M", path="M.lean", lines=(3, 3), chapter=2,
+                       chapter_title="Demo", role="definition", imported=False, text="def Demo.Every : Prop := ∀ n : ℕ, n = n",
+                       truncated=False, context=None)
+    crit = SourceDecl(label="L3", id=9, name="Demo.crit", kind="theorem", module="M", path="M.lean", lines=(5, 6), chapter=2,
+                      chapter_title="Demo", role="lemma", imported=False,
+                      text="theorem Demo.crit (h : Demo.Every) (s : ℂ) : s.re = 1 / 2 := by\n  sorry", truncated=False, context=None)
+    gamma = MathlibDecl(label="M2", name="Demo.gammaFactor", kind="def", path="Mathlib/G.lean", line=1, doc=None,
+                        text="def gammaFactor (s : ℂ) := if True then Gammaℝ s else Gammaℝ (s + 1)")
+    b.decls += [every, crit]
+    b.mathlib.append(gamma)
+    return b
+
+
+def test_statements_in_full_with_their_named_hypotheses_and_real_gamma():
+    b = _round3_bundle()
+
+    def problems(extra: str) -> list[str]:
+        text = good_text().replace("Nothing intermediate.", extra + "\n\nNothing intermediate.")  # its own paragraph
+        return check_doc(parse_reply(text), b, katex=None, require_katex=False).problems
+
+    assert any("names its result without stating it" in p for p in problems("**Lemma 9.** [[lean:Demo.crit]]"))
+    assert any("drops its hypothesis Demo.Every" in p for p in problems(
+        "**Lemma 9.** [[lean:Demo.crit]] For every $s \\in \\mathbb{C}$ we have $\\operatorname{Re}(s) = \\tfrac12$."))
+    assert problems("**Lemma 9.** [[lean:Demo.crit]] Assume Every [[lean:Demo.Every]]. For every $s \\in \\mathbb{C}$ we have "
+                    "$\\operatorname{Re}(s) = \\tfrac12$.") == []
+    assert any("Γ_ℝ" in p for p in problems("**Definition 9.** [[lean:Demo.gammaFactor]] It is $\\Gamma(s)$ or $\\Gamma(s+1)$."))
+    assert problems("**Definition 9.** [[lean:Demo.gammaFactor]] It is $\\Gamma_{\\mathbb{R}}(s)$ or "
+                    "$\\Gamma_{\\mathbb{R}}(s+1)$.") == []
+
+
+def test_a_version_that_fails_todays_checks_is_never_shown(tmp_path):
+    import sqlite3
+
+    from eddie.decompile.store import ProofStore, latest_passing, passing_slugs
+
+    b = _round3_bundle()
+    store = ProofStore(tmp_path / "preview.sqlite")
+    store.put_bundle(b.sha256, b.slug, b.profile, b.to_json())
+
+    def add(text: str) -> None:
+        doc = parse_reply(text)
+        store.add_version(slug=b.slug, chapter=b.chapter, title=b.title, pass_=1, status="passing", provider="mock",
+                          backend="mock", model="mock", headline=doc.headline, proof_md=doc.markdown, review_md=None,
+                          problems=[], warnings=[], stats={}, bundle_sha256=b.sha256, step_key=None, call_id=None,
+                          response_id=None, finish="completed", input_tokens=1, output_tokens=1, reasoning_tokens=0,
+                          cost_nano=0, shadow_nano=0, latency_ms=1, prompt_version="test")
+
+    good = good_text()
+    stale = good.replace("Nothing intermediate.", "**Lemma 9.** [[lean:Demo.crit]] For every $s \\in \\mathbb{C}$ we "
+                         "have $\\operatorname{Re}(s) = \\tfrac12$.\n\nNothing intermediate.")  # drops (h : Demo.Every)
+    add(good)
+    add(stale)  # stored as passing under older, looser checks
+    con = sqlite3.connect(tmp_path / "preview.sqlite")
+    con.row_factory = sqlite3.Row
+    assert latest_passing(con, b.slug)["version"] == 1 and passing_slugs(con) == {b.slug}
+    con.execute("DELETE FROM proof_chapters WHERE version = 1")
+    assert latest_passing(con, b.slug) is None and passing_slugs(con) == set()
