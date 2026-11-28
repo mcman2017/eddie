@@ -411,17 +411,50 @@ async function main() {
     if (await evaluate("!!document.querySelector('[data-testid=film-pill] .film-pill-expand')")) await click("[data-testid=film-pill] .film-pill-expand");
     const overlap = await evaluate(`(() => { const c = document.querySelector('[data-testid=film-card]')?.getBoundingClientRect(); if (!c) return 'no card'; return ['.strip-shots', '.strip-legend', '.strip-caption', '.strip-console'].filter((s) => { const r = document.querySelector(s)?.getBoundingClientRect(); return r && r.width > 0 && !(c.right <= r.left || r.right <= c.left || c.bottom <= r.top || r.bottom <= c.top); }).join(', '); })()`);
     check(overlap === "", `the film card collides with nothing${overlap ? ` (it overlaps ${overlap})` : ""}`);
+    // the card says "draft" exactly when the API does, and its poster really loads
+    const draft = film.cut === "draft";
+    const caption = (await evaluate("document.querySelector('[data-testid=film-card] .film-caption')?.textContent ?? ''")).trim();
+    check(/draft/i.test(caption) === draft, `the card caption ${draft ? "says draft cut" : `says nothing about a draft (the API's cut is ${film.cut})`}: "${caption}"`);
+    if (film.poster_src) {
+      const posterImg = "document.querySelector('[data-testid=film-card] .film-open img')";
+      await until(`(() => { const i = ${posterImg}; return !!i && i.complete && i.naturalWidth > 0; })()`, "the poster to load");
+      const size = await evaluate(`(() => { const i = ${posterImg}; return i && i.naturalWidth ? [i.naturalWidth, i.naturalHeight] : null; })()`);
+      check(!!size && size[0] >= 640, `the poster loads (${size ? size.join("x") : "missing"})`);
+      // decoding="async": a loaded image can still be a frame or two from the screen
+      await evaluate(`(${posterImg}?.decode() ?? Promise.resolve()).then(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(true)))), () => false)`);
+    }
     await shot("21-film-card");
     check(await click("[data-testid=tour-play]"), "started the tour, then opened the film over it");
     await until(`window.__eddieStrip.tour().playing && ${nar}?.playing === 0`, "the tour and its voice to run");
     check(await click("[data-testid=film-card] .film-open"), "opened the film");
     await until("!!document.querySelector('dialog[open][data-testid=film-modal]') && !!document.querySelector('[data-testid=film-video], [data-testid=film-iframe]')", "the lightbox and its player");
     check(await evaluate(`window.__eddieStrip.tour().t === null && (${nar}?.playing ?? null) === null`), "opening the film stops the tour and the voice");
+    const head = (await evaluate("document.querySelector('dialog[open] .film-head')?.textContent ?? ''")).replace("×", "").trim();
+    check(/draft/i.test(head) === draft, `the lightbox header ${draft ? "says draft cut" : "says nothing about a draft"}: "${head}"`);
+    let seekTo = null;
     if (film.mode === "local") {
-      await until("(() => { const v = document.querySelector('[data-testid=film-video]'); return !!v && v.readyState >= 1 && v.duration > 60; })()", "the film's metadata (served with byte ranges)");
+      const video = "document.querySelector('[data-testid=film-video]')";
+      await until(`(() => { const v = ${video}; return !!v && v.readyState >= 1 && v.duration > 60; })()`, "the film's metadata (served with byte ranges)");
+      // it really plays, at the size the API reports, with sound (Chrome still decodes audio under --mute-audio;
+      // without that counter, an audio track in a capture of the element will do)
+      const played = await until(`(() => { const v = ${video}; return !!v && !v.paused && v.currentTime > 1.5; })()`, "the film to play past 1.5 s", 30000);
+      const v = await evaluate(`(() => { const v = ${video}; const audio = v.webkitAudioDecodedByteCount ?? null; let tracks = null; if (audio === null) { try { tracks = v.captureStream().getAudioTracks().length; } catch {} } return { w: v.videoWidth, h: v.videoHeight, t: v.currentTime, d: v.duration, audio, tracks, error: v.error ? v.error.code : null }; })()`);
+      if (played) {
+        check(v.w === film.width && v.h === film.height && v.error === null, `the film plays at ${v.w}x${v.h} (the API says ${film.width}x${film.height})${v.error ? `, media error ${v.error}` : ""}`);
+        check(v.audio > 0 || (v.audio === null && v.tracks > 0), `the film has sound (${v.audio ?? "no counter"} audio bytes decoded, ${v.tracks ?? "no"} audio tracks)`);
+      }
+      seekTo = Math.max(1, Math.min(102, (film.duration_s ?? v.d) - 5));
     }
     await sleep(400);
     await shot("22-film-lightbox");
+    if (seekTo !== null) {
+      // a jump near the end needs a byte range from the middle of the file: it proves ranges end to end
+      const seek = await evaluate(`new Promise((done) => { const v = document.querySelector('[data-testid=film-video]'); const t0 = performance.now(); const timer = setTimeout(() => done({ ok: false, t: v.currentTime }), 15000); v.addEventListener('seeked', () => { clearTimeout(timer); done({ ok: true, t: v.currentTime, ms: performance.now() - t0 }); }, { once: true }); v.currentTime = ${seekTo}; })`);
+      check(seek.ok && Math.abs(seek.t - seekTo) < 1.5, `a seek to ${seekTo.toFixed(0)} s lands (${seek.ok ? `at ${seek.t.toFixed(2)} s, ${Math.round(seek.ms)} ms` : `no seeked event; at ${seek.t.toFixed(2)} s`})`);
+      await until("(() => { const v = document.querySelector('[data-testid=film-video]'); return !!v && v.readyState >= 2; })()", "a frame after the seek");
+      await sleep(600);
+      await shot("23-film-seek");
+    }
     await press("Escape", 27);
     await until("!document.querySelector('dialog[open]') && !document.querySelector('[data-testid=film-video], [data-testid=film-iframe]')", "Escape to close the film and stop its sound");
     check(await click("[data-testid=film-card] .film-tuck"), "tucked the card away");

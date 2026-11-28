@@ -6,6 +6,7 @@ from __future__ import annotations
 import gzip
 import hashlib
 import json
+import os
 import shutil
 import sqlite3
 import subprocess
@@ -17,7 +18,7 @@ from eddie.config import load_settings
 from eddie.ingest.build import build_index
 from eddie.ingest.cone import build_cone
 from eddie.ingest.synthetic import write_sample_tree
-from eddie.media_sync import probe, sync_local, sync_youtube
+from eddie.media_sync import SyncError, probe, sync_local, sync_youtube
 from eddie.release import ReleaseError, build_release
 from eddie.state.artifacts import ArtifactStore
 from tests.helpers import make_png
@@ -84,7 +85,8 @@ def test_a_release_ships_the_allowlist_and_nothing_else(data, tmp_path):
         "media/eddie_demo.json", "media/eddie_demo.mp4", "media/eddie_demo_poster.jpg", "public/status.json",
         "state/eddie_artifacts.sqlite",
     ])
-    assert info["artifacts"] == 1 and info["media_mode"] == "local"
+    assert info["artifacts"] == 1 and info["media_mode"] == "local" and info["media_cut"] == "draft"
+    assert json.loads((out / "RELEASE.json").read_text())["media_cut"] == "draft"
     for db in out.rglob("*.sqlite"):
         con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
         assert con.execute("PRAGMA journal_mode").fetchone()[0] == "delete"
@@ -101,7 +103,7 @@ def test_youtube_mode_keeps_the_film_at_home(data, tmp_path):
     _, settings, media_dir, _ = data
     (media_dir / media.SIDECAR_NAME).write_text(json.dumps({"mode": "youtube", "youtube_id": "dQw4w9WgXcQ"}))
     info = build_release(settings, tmp_path / "rel")
-    assert info["media_mode"] == "youtube"
+    assert info["media_mode"] == "youtube" and info["media_cut"] == "final"  # an upload is the final cut
     assert not (tmp_path / "rel" / "media" / media.VIDEO_NAME).exists()
     assert (tmp_path / "rel" / "media" / media.POSTER_NAME).exists()
 
@@ -134,3 +136,55 @@ def test_the_film_sync_remuxes_takes_a_poster_and_switches_to_youtube(tmp_path):
     assert yt["mode"] == "youtube" and yt["youtube_id"] == "dQw4w9WgXcQ" and yt["cut"] == "final"
     meta = media.meta(out)
     assert meta["mode"] == "youtube" and meta["poster"] and not media.serves_local_file(out)
+
+
+def _film(path, *, colour: str, mtime: int) -> None:
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", f"color=c={colour}:size=160x90:rate=5:duration=31",
+                    "-f", "lavfi", "-i", "sine=frequency=440:duration=31", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                    "-c:a", "aac", "-shortest", str(path)], check=True)
+    os.utime(path, (mtime, mtime))
+
+
+@pytest.mark.skipif(not FFMPEG, reason="ffmpeg is not installed")
+def test_the_final_720p_replaces_the_draft_and_a_release_says_final(data, tmp_path):
+    _, settings, _, _ = data
+    out_dir = tmp_path / "eddie-demo" / "out"
+    out_dir.mkdir(parents=True)
+    web = out_dir / "eddie_demo_720p.mp4"
+    _film(web, colour="red", mtime=1_800_000_000)  # `make draft`: the draft master, then the 720p
+    (out_dir / "eddie_demo_draft.mp4").write_bytes(b"draft master")
+    os.utime(out_dir / "eddie_demo_draft.mp4", (1_799_999_990, 1_799_999_990))
+    served = tmp_path / "served"
+    draft = sync_local(media_dir=served, demo_dir=out_dir.parent, log=lambda *_: None)
+    assert draft["cut"] == "draft"
+    old = tmp_path / "deploy-old"  # an earlier release links the draft's files
+    old.mkdir()
+    for name in (media.VIDEO_NAME, media.POSTER_NAME, media.SIDECAR_NAME):
+        os.link(served / name, old / name)
+    draft_poster = (served / media.POSTER_NAME).read_bytes()
+
+    (out_dir / "eddie_demo.mp4").write_bytes(b"final master")  # `make render-final`: the master, then the 720p
+    os.utime(out_dir / "eddie_demo.mp4", (1_800_000_100, 1_800_000_100))
+    web.unlink()
+    _film(web, colour="blue", mtime=1_800_000_200)
+    sha = hashlib.sha256(web.read_bytes()).hexdigest()
+    with pytest.raises(SyncError, match="not the expected"):
+        sync_local(media_dir=served, demo_dir=out_dir.parent, src=web, expect_sha256="0" * 64, log=lambda *_: None)
+    assert (served / media.POSTER_NAME).read_bytes() == draft_poster  # refused: nothing changed
+
+    side = sync_local(media_dir=served, demo_dir=out_dir.parent, src=web, cut="final", expect_sha256=sha,
+                      log=lambda *_: None)
+    assert side["cut"] == "final" and side["source_sha256"] == sha and side["duration_s"] == pytest.approx(31, abs=0.5)
+    assert side["sha256"] == hashlib.sha256((served / media.VIDEO_NAME).read_bytes()).hexdigest()
+    assert (served / media.POSTER_NAME).read_bytes() != draft_poster  # taken from the new cut (blue, not red)
+    meta = media.meta(served)
+    assert meta["cut"] == "final" and meta["version"] == side["sha256"][:12] and meta["src"].endswith(side["sha256"][:12])
+    assert (old / media.POSTER_NAME).read_bytes() == draft_poster  # the earlier release keeps the draft
+    assert json.loads((old / media.SIDECAR_NAME).read_text())["cut"] == "draft"
+    assert hashlib.sha256((old / media.VIDEO_NAME).read_bytes()).hexdigest() == draft["sha256"]
+    assert sorted(p.name for p in served.iterdir()) == sorted([media.VIDEO_NAME, media.POSTER_NAME, media.SIDECAR_NAME])
+
+    info = build_release(settings, tmp_path / "rel", media_dir=served)
+    assert info["media_mode"] == "local" and info["media_cut"] == "final"
+    shipped = json.loads((tmp_path / "rel" / "media" / media.SIDECAR_NAME).read_text())
+    assert shipped["cut"] == "final" and shipped["sha256"] == side["sha256"]

@@ -120,7 +120,7 @@ make seed       # sandbox-rendered demo witnesses and 20 chapter stubs, labeled 
 make rehearse   # $0: the whole calibrate phase on the mock backend, into data/state/rehearsal.sqlite
 make sandbox-image   # the container model-written witness scripts run in
 make narration       # the tour's voice-over (Kokoro, local CPU); VOICE=bm_george or af_heart to switch
-make sync-demo-video # the film from ~/eddie-demo/out into data/media/ (read-only there)
+make sync-demo-video # the film's 720p from ~/eddie-demo/out into data/media/ (read-only there)
 make dev        # API on 127.0.0.1:8765 + Vite on 127.0.0.1:5173
 node scripts/verify_strip.mjs   # headless Chrome check of the 3D view (after make web-build and make api)
 ```

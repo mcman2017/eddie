@@ -3,7 +3,9 @@
 Two modes, chosen by the sidecar and served by `/api/demo-video/meta`:
 
 * local: the MP4 next to the sidecar is streamed by the API (with byte ranges). This is the
-  mode while the site is behind Basic Auth and the cut is still a draft.
+  mode while the site is behind Basic Auth, whichever cut it is: the sidecar's `cut` ("final"
+  or "draft", written by `eddie/media_sync.py`) is what the film card says, and a sidecar
+  without one counts as a draft.
 * youtube: the film is embedded from youtube-nocookie.com; the local MP4 is neither served nor
   shipped to the cluster. The local poster stays, so the card itself makes no third-party
   request until someone presses play.
