@@ -11,18 +11,26 @@ const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "
 const TIERS: Tier[] = ["foundations", "machinery", "bottleneck", "main"];
 const short = (title: string) => title.split(" · ").pop() ?? title;
 
-type GuideView = "proof" | "audit";
+export type GuideView = "proof" | "human" | "audit";
 
 // KaTeX (about 270 kB with its fonts) loads only when a chapter with a proof is opened: production serves
 // none, so it never downloads it, and the main chunk stays as it was.
 const MathProse = lazy(() => import("./MathProse").then((m) => ({ default: m.MathProse })));
 const InlineMath = lazy(() => import("./MathProse").then((m) => ({ default: m.InlineMath })));
+const HumanProof = lazy(() => import("./HumanProof").then((m) => ({ default: m.HumanProof })));
+const WrittenLine = lazy(() => import("./HumanProof").then((m) => ({ default: m.WrittenLine })));
 
-/** Who wrote a proof chapter, said plainly: a local or mock text is never presented as Ember output. */
+/** Who wrote a proof chapter, said plainly: a gemma4 or mock text is never presented as Ember output. */
 function proofBadge(p: ProofChapter): string {
-  if (p.provider === "ember") return "Decompiled from the Lean source by the R4 consolidator";
-  if (p.provider === "mock") return "Mock rehearsal text, not written by a model";
-  return `Decompiled from the Lean source by ${p.model ?? "the local model"} · local preview, not Ember`;
+  const source = p.written_by?.source ?? (p.provider === "local" ? "gemma4" : p.provider);
+  if (source === "ember") return "Decompiled from the Lean source by the R4 consolidator (Ember)";
+  if (source === "mock") return "Mock rehearsal text, not written by a model";
+  return `Decompiled from the Lean source by ${p.model ?? "gemma4"} · $0 local draft, not Ember`;
+}
+
+function viewFromRoute(): GuideView {
+  const v = routeText("guide");
+  return v === "audit" || v === "human" ? v : "proof";
 }
 
 function day(iso: string | null): string {
@@ -48,16 +56,24 @@ interface Props {
   chapters: ChapterSummary[];
   onChapter: (slug: string | null) => void;
   onSelectDecl: (id: number) => void;
+  /** The capture layout: the guide reads exactly as it did before proof chapters existed. */
+  cinema?: boolean;
+  /** A tab asked for from outside (the summary's chips); the nonce makes the same ask count twice. */
+  ask?: { view: GuideView; nonce: number } | null;
+  onReadSummary?: () => void;
 }
 
-export function ChapterGuide({ slug, chapters, onChapter, onSelectDecl }: Props) {
+export function ChapterGuide({ slug, chapters, onChapter, onSelectDecl, cinema = false, ask = null, onReadSummary }: Props) {
   const [detail, setDetail] = useState<ChapterDetail | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [view, setView] = useState<GuideView>(() => (routeText("guide") === "audit" ? "audit" : "proof"));
+  const [view, setView] = useState<GuideView>(viewFromRoute);
   const changeView = (next: GuideView) => {
     setView(next);
-    writeRoute({ guide: next === "audit" ? "audit" : null });
+    writeRoute({ guide: next === "proof" ? null : next });
   };
+  useEffect(() => {
+    if (ask) setView(ask.view);
+  }, [ask]);
 
   useEffect(() => {
     if (!slug) return;
@@ -72,7 +88,7 @@ export function ChapterGuide({ slug, chapters, onChapter, onSelectDecl }: Props)
     };
   }, [slug]);
 
-  if (!slug) return <Contents chapters={chapters} onChapter={onChapter} />;
+  if (!slug) return <Contents chapters={chapters} onChapter={onChapter} onReadSummary={cinema ? undefined : onReadSummary} />;
   if (error) return <p className="note-error">{error}</p>;
   if (!detail) return <p className="muted">Opening the chapter…</p>;
 
@@ -82,8 +98,11 @@ export function ChapterGuide({ slug, chapters, onChapter, onSelectDecl }: Props)
   const audio = d.witnesses.filter((w) => w.kind === "audio");
   const spectrograms = d.witnesses.filter((w) => w.kind === "spectrogram");
   const text = d.synthesis_md ? (d.source === "seed" ? synopsis(d.synthesis_md, d.badge) : d.synthesis_md) : "";
-  const proof = d.proof ?? null;
+  // #cinema keeps the guide as it was before proofs existed: no proof, no tabs, nothing new in the frame
+  const proof = cinema ? null : (d.proof ?? null);
   const showProof = proof !== null && view === "proof";
+  const showHuman = proof !== null && view === "human";
+  const reading = showProof || showHuman;
 
   return (
     <article className="guide" data-testid="chapter-guide" data-slug={d.slug} aria-busy={stale}>
@@ -111,7 +130,7 @@ export function ChapterGuide({ slug, chapters, onChapter, onSelectDecl }: Props)
           <p className="stub-badge" data-testid="stub-badge">
             {d.badge}
           </p>
-        ) : proof && showProof ? (
+        ) : proof && reading ? (
           <>
             {proof.headline && (
               <p className="guide-headline" data-testid="proof-headline">
@@ -124,9 +143,14 @@ export function ChapterGuide({ slug, chapters, onChapter, onSelectDecl }: Props)
                 )}
               </p>
             )}
-            <p className={`proof-badge proof-${proof.provider}`} data-testid="proof-badge">
+            <p className={`proof-badge proof-${proof.written_by?.source ?? proof.provider}`} data-testid="proof-badge">
               {proofBadge(proof)}
             </p>
+            {proof.written_by?.source === "ember" && (
+              <Suspense fallback={null}>
+                <WrittenLine by={proof.written_by} what="Written" />
+              </Suspense>
+            )}
           </>
         ) : d.source ? (
           <>
@@ -148,6 +172,9 @@ export function ChapterGuide({ slug, chapters, onChapter, onSelectDecl }: Props)
             <button type="button" role="tab" aria-selected={view === "proof"} data-testid="guide-view-proof" onClick={() => changeView("proof")}>
               Proof
             </button>
+            <button type="button" role="tab" aria-selected={view === "human"} data-testid="guide-view-human" onClick={() => changeView("human")}>
+              Human proof
+            </button>
             <button type="button" role="tab" aria-selected={view === "audit"} data-testid="guide-view-audit" onClick={() => changeView("audit")}>
               Lean audit
             </button>
@@ -168,13 +195,19 @@ export function ChapterGuide({ slug, chapters, onChapter, onSelectDecl }: Props)
         </div>
       )}
 
-      {!showProof && text && (
+      {proof && showHuman && (
+        <Suspense fallback={<p className="muted">Typesetting the proof…</p>}>
+          <HumanProof proof={proof} onSelectDecl={onSelectDecl} />
+        </Suspense>
+      )}
+
+      {!reading && text && (
         <div className="prose">
           <Prose text={text} />
         </div>
       )}
 
-      {!showProof && (d.builds_on.length > 0 || d.feeds.length > 0) && (
+      {!reading && (d.builds_on.length > 0 || d.feeds.length > 0) && (
         <section className="insp-section">
           <h2>Where it sits in the proof</h2>
           <div className="guide-flow">
@@ -192,14 +225,14 @@ export function ChapterGuide({ slug, chapters, onChapter, onSelectDecl }: Props)
         </section>
       )}
 
-      {!showProof && d.final_theorems.length > 0 && (
+      {!reading && d.final_theorems.length > 0 && (
         <section className="insp-section">
           <h2>Final theorems</h2>
           <TheoremList items={d.final_theorems} onSelectDecl={onSelectDecl} total={d.live_total} gates={false} />
         </section>
       )}
 
-      {!showProof && d.bottlenecks.length > 0 && (
+      {!reading && d.bottlenecks.length > 0 && (
         <section className="insp-section">
           <h2>Chokepoints</h2>
           <p className="guide-note">Every route from the final theorem to the stated share of the live proof runs through each of these.</p>
@@ -207,7 +240,7 @@ export function ChapterGuide({ slug, chapters, onChapter, onSelectDecl }: Props)
         </section>
       )}
 
-      {proof && !showProof && <LeanSource proof={proof} onSelectDecl={onSelectDecl} />}
+      {proof && !reading && <LeanSource proof={proof} onSelectDecl={onSelectDecl} />}
 
       <section className="insp-section">
         <h2>See it and hear it</h2>
@@ -230,7 +263,7 @@ export function ChapterGuide({ slug, chapters, onChapter, onSelectDecl }: Props)
         )}
       </section>
 
-      {!showProof && d.remark_steps.length > 0 && (
+      {!reading && d.remark_steps.length > 0 && (
         <p className="guide-note">
           Matches the authors' summary PDF by keyword: {d.remark_steps.map((s) => `step ${s.number}, ${s.phrase}`).join("; ")}.
         </p>
@@ -328,7 +361,7 @@ function TheoremList({ items, onSelectDecl, total, gates }: { items: ChapterTheo
   );
 }
 
-function Contents({ chapters, onChapter }: { chapters: ChapterSummary[]; onChapter: (slug: string) => void }) {
+function Contents({ chapters, onChapter, onReadSummary }: { chapters: ChapterSummary[]; onChapter: (slug: string) => void; onReadSummary?: () => void }) {
   if (!chapters.length) return <p className="muted">The atlas needs the proof cone: run make cone, then make seed.</p>;
   const stubs = chapters.filter((c) => c.source === "seed").length;
   return (
@@ -343,6 +376,13 @@ function Contents({ chapters, onChapter }: { chapters: ChapterSummary[]; onChapt
           The Lean archive is its authors' work. Eddie shows the statements of its declarations and what it measured about them,
           never the proofs themselves.
         </p>
+        {onReadSummary && (
+          <p>
+            <button type="button" className="link" data-testid="read-summary" onClick={onReadSummary}>
+              Read the proof in {chapters.length} steps →
+            </button>
+          </p>
+        )}
         {stubs > 0 && (
           <p className="stub-badge">
             {stubs === chapters.length ? `All ${stubs}` : `${stubs} of ${chapters.length}`} chapters are drafts built from structure alone ($0). No

@@ -1,0 +1,256 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { api, type AuditVerdict, type ProofSummary, type SummaryStep, type Tier } from "./api";
+import { InlineMath, MathProse } from "./MathProse";
+import { StatusMark } from "./StatusMark";
+import { COLORS, TIER_FILL, actName, hexAlpha } from "./theme";
+import { money } from "./TopBar";
+
+const TIERS: Tier[] = ["foundations", "machinery", "bottleneck", "main"];
+
+/** How a guide tab is asked for from a step: the proof itself, or the human proof with R3's notes. */
+export type GuideTab = "proof" | "human";
+
+interface Props {
+  active: boolean;
+  chapter: string | null;
+  onChapter: (slug: string, tab: GuideTab) => void;
+  onSelectDecl: (id: number) => void;
+  compact: boolean;
+}
+
+/** Who wrote the summary, said plainly: a $0 draft or a structural outline is never presented as Ember. */
+function provenance(s: ProofSummary): string {
+  if (s.source === "structure") return s.badge ?? "Outline from the proof's structure ($0)";
+  if (s.source === "mock") return "Mock rehearsal text, not written by a model";
+  const p = s.provenance;
+  if (s.source === "gemma4") return `Drafted by ${p?.model ?? "gemma4"} from the 20 proof chapters · $0 local draft, not Ember`;
+  const r = p?.receipt;
+  return `Written by the R4 consolidator (Ember) from the ${s.chapters} proof chapters` +
+    (r ? ` · ${money(r.cost_usd)} · ${(r.input_tokens ?? 0).toLocaleString()} in / ${(r.output_tokens ?? 0).toLocaleString()} out` : "");
+}
+
+const VERDICT_WORD: Record<AuditVerdict, string> = { faithful: "R3 faithful", needs_fix: "R3 needs fix", unfaithful: "R3 unfaithful" };
+
+export function Verdict({ verdict }: { verdict: AuditVerdict }) {
+  // a status is a shape with a word: a check badge, an open ring, a dashed ring
+  return (
+    <>
+      <StatusMark status={verdict === "faithful" ? "verified" : verdict === "needs_fix" ? "live" : "dead"} />
+      {VERDICT_WORD[verdict]}
+    </>
+  );
+}
+
+/**
+ * The step rail: one dot per chapter, in order, coloured by its act, with an arc from every chapter a
+ * step uses to the step (arcs on the left for earlier chapters, dashed on the right for the few later
+ * ones the proof's order cannot avoid). Arcs are mixed toward ink and cased in white, never additive.
+ */
+function StepRail({ steps, current, hover, onJump, onHover }: {
+  steps: SummaryStep[];
+  current: number | null;
+  hover: number | null;
+  onJump: (step: number) => void;
+  onHover: (step: number | null) => void;
+}) {
+  const gap = 26;
+  const x = 74;
+  const top = 18;
+  const h = top * 2 + gap * (steps.length - 1);
+  const y = (n: number) => top + gap * (n - 1);
+  const focus = hover ?? current;
+  const arcs = steps.flatMap((s) => s.uses.map((u) => ({ from: u.chapter, to: s.chapter, tier: s.tier })));
+  return (
+    <svg className="step-rail" width={148} height={h} viewBox={`0 0 148 ${h}`} role="img" data-testid="step-rail"
+      aria-label="How the steps build on one another: an arc joins each step to the chapters it uses">
+      {arcs.map((a, i) => {
+        const back = a.from > a.to;
+        const bulge = 14 + 3.2 * Math.abs(a.to - a.from);
+        const sx = back ? x + 8 : x - 8;
+        const cx = back ? sx + bulge : sx - bulge;
+        const d = `M ${sx} ${y(a.from)} C ${cx} ${y(a.from)}, ${cx} ${y(a.to)}, ${sx} ${y(a.to)}`;
+        const on = focus != null && (a.to === focus || a.from === focus);
+        const ink = on ? TIER_FILL[a.tier] : hexAlpha(COLORS.ink3, 0.42);
+        return (
+          <g key={i}>
+            <path d={d} fill="none" stroke={COLORS.raised} strokeWidth={on ? 5 : 3.5} />
+            <path d={d} fill="none" stroke={ink} strokeWidth={on ? 2.2 : 1.2} strokeDasharray={back ? "3 3" : undefined} />
+          </g>
+        );
+      })}
+      {steps.map((s) => (
+        <g key={s.step} className="rail-dot" onClick={() => onJump(s.step)} onMouseEnter={() => onHover(s.step)}
+          onMouseLeave={() => onHover(null)} role="button" aria-label={`Step ${s.step}: ${s.title}`} tabIndex={-1}>
+          <circle cx={x} cy={y(s.step)} r={focus === s.step ? 9 : 7.5} fill={TIER_FILL[s.tier]} stroke={COLORS.raised} strokeWidth={2} />
+          <text x={x} y={y(s.step) + 3.6} textAnchor="middle" fontSize={9.5} fontWeight={700} fill={COLORS.raised}>
+            {s.step}
+          </text>
+        </g>
+      ))}
+    </svg>
+  );
+}
+
+function StepCard({ s, current, refs, onChapter, onSelectDecl, onJump, onHover }: {
+  s: SummaryStep;
+  current: boolean;
+  refs: ProofSummary["refs"];
+  onChapter: Props["onChapter"];
+  onSelectDecl: Props["onSelectDecl"];
+  onJump: (step: number) => void;
+  onHover: (step: number | null) => void;
+}) {
+  return (
+    <li className={`step-card tier-${s.tier}${current ? " step-current" : ""}`} data-testid="summary-step" data-step={s.step}
+      data-step-slug={s.slug} id={`summary-step-${s.step}`} onMouseEnter={() => onHover(s.step)} onMouseLeave={() => onHover(null)}>
+      <button type="button" className="step-open" data-testid="summary-step-open" onClick={() => onChapter(s.slug, "proof")}
+        aria-label={`Step ${s.step}, chapter ${s.chapter}: ${s.title}. Open the chapter`}>
+        <span className="step-num" style={{ background: TIER_FILL[s.tier] }}>{s.step}</span>
+        <span className="step-title">{s.title}</span>
+        <span className="step-go" aria-hidden="true">
+          Open the chapter →
+        </span>
+      </button>
+      <div className="step-text">
+        {s.text_md ? (
+          <MathProse text={s.text_md} refs={refs} onSelectDecl={onSelectDecl} />
+        ) : s.headline ? (
+          <p className="step-headline">{s.headline.includes("$") ? <InlineMath text={s.headline} /> : s.headline}</p>
+        ) : (
+          <p className="muted">No headline yet.</p>
+        )}
+      </div>
+      <div className="step-meta">
+        {s.uses.length > 0 && (
+          <span className="step-uses">
+            Uses
+            {s.uses.map((u) => (
+              <button key={u.chapter} type="button" className="chip chip-step" data-testid="summary-uses"
+                onClick={() => onJump(u.chapter)} title={`Go to step ${u.chapter}`}>
+                {u.chapter}
+              </button>
+            ))}
+          </span>
+        )}
+        {s.has_proof && (
+          <button type="button" className="chip" data-testid="step-proof" onClick={() => onChapter(s.slug, "proof")}>
+            <StatusMark status="verified" />
+            Proof{s.proof_source && s.proof_source !== "ember" ? ` (${s.proof_source} draft)` : ""}
+          </button>
+        )}
+        {s.audit?.verdict ? (
+          <button type="button" className="chip" data-testid="step-audit" onClick={() => onChapter(s.slug, "human")}>
+            <Verdict verdict={s.audit.verdict} />
+          </button>
+        ) : s.gate?.r3_verdict ? (
+          <button type="button" className="chip" data-testid="step-gate" onClick={() => s.gate && onSelectDecl(s.gate.decl_id)}
+            title={`R3's audit of ${s.gate.full_name}, from the atlas run`}>
+            <StatusMark status={s.gate.r3_verdict === "faithful" ? "verified" : "live"} />
+            R3 on its gate: {s.gate.r3_verdict.replace("_", " ")}
+          </button>
+        ) : null}
+        {s.verified_witnesses > 0 && (
+          <button type="button" className="chip" data-testid="step-witnesses" onClick={() => onChapter(s.slug, "proof")}>
+            {s.verified_witnesses} verified {s.verified_witnesses === 1 ? "witness" : "witnesses"}
+          </button>
+        )}
+        {s.has_example && (
+          <button type="button" className="chip" data-testid="step-example" onClick={() => onChapter(s.slug, "human")}>
+            Worked example
+          </button>
+        )}
+      </div>
+    </li>
+  );
+}
+
+/**
+ * The proof in 20 steps (#view=summary): the arc, then one card per chapter in the order the proof is
+ * built, grouped by act. A card opens its chapter in the guide; its chips go to the proof, to R3's audit
+ * and the worked example (the Human proof tab), and the rail shows which steps each one uses.
+ * `#view=summary&chapter=<slug>` scrolls to that step, so a take is repeatable.
+ */
+export default function SummaryView({ active, chapter, onChapter, onSelectDecl, compact }: Props) {
+  const [data, setData] = useState<ProofSummary | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [hover, setHover] = useState<number | null>(null);
+  const scroller = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    api.summary().then(setData).catch((e: Error) => setError(e.message));
+  }, []);
+
+  const current = useMemo(() => data?.steps.find((s) => s.slug === chapter)?.step ?? null, [data, chapter]);
+
+  const jump = useCallback((step: number) => {
+    const el = scroller.current?.querySelector<HTMLElement>(`#summary-step-${step}`);
+    if (!el) return;
+    el.scrollIntoView({ block: compact ? "start" : "center" });
+    el.classList.remove("step-flash");
+    void el.offsetWidth; // restart the flash
+    el.classList.add("step-flash");
+  }, [compact]);
+
+  useEffect(() => {
+    if (active && current != null) jump(current);
+  }, [active, current, jump]);
+
+  if (error) return <section className="summary summary-empty"><p className="note-error">{error}</p></section>;
+  if (!data) return <section className="summary summary-empty"><p className="muted">Opening the summary…</p></section>;
+
+  const title = data.title ?? `The proof in ${data.chapters} steps`;
+  return (
+    <section className="summary" data-testid="summary-view" data-source={data.source} aria-label="The proof in 20 steps">
+      <div className="summary-scroll" ref={scroller}>
+        <header className="summary-head">
+          <p className="summary-kicker">The Riemann hypothesis, as the Lean archive proves it · {data.chapters} steps</p>
+          <h1 data-testid="summary-title">{title.includes("$") ? <InlineMath text={title} /> : title}</h1>
+          <p className={`proof-badge proof-${data.source}`} data-testid="summary-badge">
+            {provenance(data)}
+            {data.provenance?.stale ? " · written before the newest chapter versions" : ""}
+          </p>
+          {data.arc_md && (
+            <div className="summary-arc" data-testid="summary-arc">
+              <MathProse text={data.arc_md} refs={data.refs} onSelectDecl={onSelectDecl} />
+            </div>
+          )}
+        </header>
+        <div className="summary-body">
+          {!compact && (
+            <aside className="summary-rail">
+              <StepRail steps={data.steps} current={current} hover={hover} onJump={jump} onHover={setHover} />
+              <p className="guide-note">An arc joins a step to each chapter it uses; dashed arcs reach a later chapter.</p>
+            </aside>
+          )}
+          <div className="summary-acts">
+            {TIERS.map((tier) => {
+              const rows = data.steps.filter((s) => s.tier === tier);
+              if (!rows.length) return null;
+              return (
+                <section key={tier} className="summary-act">
+                  <h2 className={`contents-act tier-${tier}`}>
+                    <i className="act-chip" />
+                    {actName(tier, true)}
+                  </h2>
+                  <ol className="step-list">
+                    {rows.map((s) => (
+                      <StepCard key={s.step} s={s} current={s.step === current} refs={data.refs} onChapter={onChapter}
+                        onSelectDecl={onSelectDecl} onJump={jump} onHover={setHover} />
+                    ))}
+                  </ol>
+                </section>
+              );
+            })}
+            {data.outlook_md && (
+              <section className="summary-outlook" data-testid="summary-outlook">
+                <h2>Where the reduction leads</h2>
+                <MathProse text={data.outlook_md} refs={data.refs} onSelectDecl={onSelectDecl} />
+                <p className="guide-note">An interpretation of what the formal proof states and joins, not part of the proof.</p>
+              </section>
+            )}
+          </div>
+        </div>
+      </div>
+    </section>
+  );
+}

@@ -1,6 +1,6 @@
 import { Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
 import { api, type ChapterSummary, type Overview } from "./api";
-import { ChapterGuide } from "./ChapterGuide";
+import { ChapterGuide, type GuideView } from "./ChapterGuide";
 import { Inspector } from "./Inspector";
 import { scrollMotion, useCompactLayout } from "./layout";
 import { ProofMap } from "./ProofMap";
@@ -8,13 +8,22 @@ import { routeFlag, routeNumber, routeText, writeRoute } from "./route";
 import { TopBar } from "./TopBar";
 
 const StripView = lazy(() => import("./strip/StripView"));
+// the summary typesets with KaTeX, so it loads (with it) only when its tab is opened
+const SummaryView = lazy(() => import("./SummaryView"));
 
-type View = "strip" | "wheel";
+type View = "strip" | "wheel" | "summary";
+
+function viewFromRoute(cinema: boolean): View {
+  const v = routeText("view");
+  if (v === "summary" && !cinema) return "summary"; // #cinema never shows the summary: its frame stays as it was
+  return v === "wheel" || routeNumber("node") != null ? "wheel" : "strip";
+}
 type Panel = "guide" | "inspector";
 
 /**
- * Two views of one proof share the stage: the 3D critical strip (the default) and the
- * dependency wheel. The right panel is either the chapter guide or the declaration inspector.
+ * Three views of one proof share the stage: the 3D critical strip (the default), the dependency
+ * wheel and the proof in 20 steps (the summary). The right panel is either the chapter guide or the
+ * declaration inspector; a step of the summary opens its chapter there.
  * Deep links are documented in route.ts.
  *
  * With #cinema the stage is laid out for capture: the top bar and the view fill the frame, and
@@ -30,8 +39,11 @@ export function App() {
   const [overview, setOverview] = useState<Overview | null>(null);
   const [chapters, setChapters] = useState<ChapterSummary[]>([]);
   const [error, setError] = useState<string | null>(null);
-  const [view, setView] = useState<View>(() => (routeText("view") === "wheel" || routeNumber("node") != null ? "wheel" : "strip"));
-  const [visited, setVisited] = useState<Record<View, boolean>>({ strip: view === "strip", wheel: view === "wheel" });
+  const [view, setView] = useState<View>(() => viewFromRoute(routeFlag("cinema")));
+  // the strip mounts first even under the summary: the capture hooks (__eddieStrip, the tour) live there
+  const [visited, setVisited] = useState<Record<View, boolean>>({ strip: view !== "wheel", wheel: view === "wheel",
+                                                                  summary: view === "summary" });
+  const [guideAsk, setGuideAsk] = useState<{ view: GuideView; nonce: number } | null>(null);
   const [panel, setPanel] = useState<Panel>(() => (routeNumber("decl") != null && !routeText("chapter") ? "inspector" : "guide"));
   const [chapter, setChapter] = useState<string | null>(() => routeText("chapter"));
   const [selected, setSelected] = useState<number | null>(null);
@@ -102,6 +114,11 @@ export function App() {
     writeRoute({ view: next === "strip" ? null : next });
   }, []);
 
+  // under #cinema the summary is never on stage (the tabs are put away there too)
+  useEffect(() => {
+    if (cinema && view === "summary") show("strip");
+  }, [cinema, view, show]);
+
   const select = useCallback((declId: number, fly: boolean) => {
     setSelected(declId);
     setPanel("inspector");
@@ -117,6 +134,13 @@ export function App() {
     writeRoute({ chapter: slug });
     follow(chapterLabel(slug));
   }, [follow]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  /** A step of the summary: open its chapter on the tab the chip asked for. */
+  const openStep = useCallback((slug: string, tab: GuideView) => {
+    setGuideAsk({ view: tab, nonce: performance.now() });
+    writeRoute({ guide: tab === "proof" ? null : tab });
+    openChapter(slug);
+  }, [openChapter]);
 
   const showPanel = (next: Panel) => {
     setPanel(next);
@@ -199,10 +223,16 @@ export function App() {
         <div className="views" ref={viewsRef}>
           <div className="view-tabs" role="tablist" aria-label="View">
             <button type="button" role="tab" aria-selected={view === "strip"} onClick={() => show("strip")}>
-              3D Critical Strip &amp; Wave
+              <span className="tab-long">3D Critical Strip &amp; Wave</span>
+              <span className="tab-short" aria-hidden="true">3D Strip</span>
             </button>
             <button type="button" role="tab" aria-selected={view === "wheel"} onClick={() => show("wheel")}>
-              Dependency Wheel
+              <span className="tab-long">Dependency Wheel</span>
+              <span className="tab-short" aria-hidden="true">Wheel</span>
+            </button>
+            <button type="button" role="tab" aria-selected={view === "summary"} data-testid="view-summary" onClick={() => show("summary")}>
+              <span className="tab-long">Proof in 20 Steps</span>
+              <span className="tab-short" aria-hidden="true">20 Steps</span>
             </button>
           </div>
           <div className={`view ${view === "strip" ? "" : "view-off"}`} inert={view !== "strip"}>
@@ -228,6 +258,14 @@ export function App() {
                 </section>
               ))}
           </div>
+          <div className={`view view-summary ${view === "summary" ? "" : "view-off"}`} inert={view !== "summary"}>
+            {visited.summary && !cinema && (
+              <Suspense fallback={<section className="summary summary-empty"><p className="muted">Opening the summary…</p></section>}>
+                <SummaryView active={view === "summary"} chapter={chapter} onChapter={openStep} compact={compact}
+                  onSelectDecl={(id) => select(id, false)} />
+              </Suspense>
+            )}
+          </div>
         </div>
         <aside className="side" ref={sideRef} aria-label={panel === "guide" ? "Chapter guide" : "Theorem inspector"} inert={cinema && !drawer}>
           {compact ? (
@@ -235,7 +273,7 @@ export function App() {
               {tabs}
               <button type="button" className="side-back" data-testid="back-to-view"
                 onClick={() => viewsRef.current?.scrollIntoView({ block: "start", behavior: scrollMotion() })}>
-                <span aria-hidden="true">↑</span> {view === "strip" ? "3D view" : "Wheel"}
+                <span aria-hidden="true">↑</span> {view === "strip" ? "3D view" : view === "wheel" ? "Wheel" : "Summary"}
               </button>
             </div>
           ) : (
@@ -243,7 +281,8 @@ export function App() {
           )}
           {panel === "guide" ? (
             <div className="side-body">
-              <ChapterGuide slug={chapter} chapters={chapters} onChapter={openChapter} onSelectDecl={(id) => select(id, view === "wheel")} />
+              <ChapterGuide slug={chapter} chapters={chapters} onChapter={openChapter} onSelectDecl={(id) => select(id, view === "wheel")}
+                cinema={cinema} ask={guideAsk} onReadSummary={() => show("summary")} />
             </div>
           ) : (
             <Inspector declId={selected} onSelect={(id, fly) => select(id, fly && view === "wheel")} />

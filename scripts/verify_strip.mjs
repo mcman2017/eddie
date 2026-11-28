@@ -142,6 +142,11 @@ async function main() {
       await sleep(400);
       await shot(`${label}-${slug}${hasProof ? "-proof" : ""}`);
       if (hasProof) {
+        await open(`freeze=12.5&chapter=${slug}&guide=human`);
+        await ready();
+        await until("!!document.querySelector('[data-testid=human-proof]')", `${slug}'s human proof`);
+        await sleep(400);
+        await shot(`${label}-${slug}-human`);
         await open(`freeze=12.5&chapter=${slug}&guide=audit`);
         await ready();
         await until("!!document.querySelector('[data-testid=lean-source]')", `${slug}'s audit view`);
@@ -472,6 +477,57 @@ async function main() {
     await sleep(600);
     check(await evaluate("!document.querySelector('[data-testid=film-card], [data-testid=film-pill]')"), "no film yet: the card stays hidden");
   }
+
+  // 6b) the proof in 20 steps (#view=summary): every step, its provenance said plainly, a step opens its
+  //     chapter, a chip opens the human proof, and #cinema never shows any of it
+  const sum = await evaluate("fetch('/api/summary').then(r => r.json())");
+  await open("view=summary");
+  await until(`document.querySelectorAll('[data-testid=summary-step]').length === ${sum.steps.length}`, "the summary's steps");
+  check(true, `the summary shows ${sum.steps.length} steps (source ${sum.source})`);
+  const badge = await evaluate("document.querySelector('[data-testid=summary-badge]')?.textContent ?? ''");
+  check(sum.source === "ember" ? /Ember/.test(badge) : !/\(Ember\)|by Ember/.test(badge),
+    `the summary's badge names who wrote it (${sum.source}): ${badge.slice(0, 80)}`);
+  if (sum.arc_md) {
+    await until("document.querySelectorAll('[data-testid=summary-view] .katex').length > 0 || !/\\$/.test(document.querySelector('[data-testid=summary-arc]')?.textContent ?? '')", "the summary's math");
+    const sumMath = await evaluate("({ errors: document.querySelectorAll('[data-testid=summary-view] .katex-error').length })");
+    check(sumMath.errors === 0, "the summary typesets without a KaTeX error");
+  }
+  const pick = sum.steps[Math.min(2, sum.steps.length - 1)];
+  check(await click(`[data-testid=summary-step][data-step="${pick.step}"] [data-testid=summary-step-open]`), `clicked step ${pick.step}`);
+  await until(`document.querySelector('[data-testid=chapter-guide]')?.dataset.slug === ${JSON.stringify(pick.slug)}`, "the step to open its chapter");
+  check((await evaluate("location.hash")).includes(`chapter=${pick.slug}`) && (await evaluate("location.hash")).includes("view=summary"),
+    "the step's chapter is in the URL and the summary stays on stage");
+  await shot("24-summary");
+  const withHuman = sum.steps.find((s) => s.has_proof && (s.audit || s.has_example));
+  if (withHuman) {
+    const chip = withHuman.audit ? "step-audit" : "step-example";
+    await evaluate(`document.querySelector('[data-testid=summary-step][data-step="${withHuman.step}"]').scrollIntoView({ block: 'center' })`);
+    await sleep(200);
+    check(await click(`[data-testid=summary-step][data-step="${withHuman.step}"] [data-testid=${chip}]`), `clicked step ${withHuman.step}'s ${chip}`);
+    await until("!!document.querySelector('[data-testid=human-proof]')", "the human proof tab");
+    check((await evaluate("location.hash")).includes("guide=human"), "the human proof is in the URL");
+    const human = await evaluate("({ rows: document.querySelectorAll('[data-testid=human-row]').length, cites: document.querySelectorAll('[data-testid=human-cite]').length, audit: !!document.querySelector('[data-testid=human-audit]'), errors: document.querySelectorAll('[data-testid=human-proof] .katex-error').length })");
+    check(human.rows > 0 && human.audit && human.errors === 0, `the human proof shows ${human.rows} steps beside ${human.cites} Lean statements, and R3's audit`);
+    await shot("25-summary-human");
+  }
+  const uses = sum.steps.find((s) => s.uses.length > 0);
+  if (uses) {
+    await evaluate(`document.querySelector('[data-testid=summary-step][data-step="${uses.step}"]').scrollIntoView({ block: 'center' })`);
+    await sleep(150);
+    check(await click(`[data-testid=summary-step][data-step="${uses.step}"] [data-testid=summary-uses]`), `clicked a 'Uses' chip of step ${uses.step}`);
+    await until(`document.querySelector('[data-testid=summary-step][data-step="${uses.uses[0].chapter}"]')?.classList.contains('step-flash')`, "the used step to be shown");
+  }
+  await open(`view=summary&chapter=${sum.steps[sum.steps.length - 1].slug}`);
+  await until(`document.querySelector('[data-testid=summary-step][data-step="${sum.steps.length}"]')?.classList.contains('step-current')`, "a summary deep link to mark its step");
+  check(await evaluate(`(() => { const r = document.querySelector('[data-testid=summary-step][data-step="${sum.steps.length}"]').getBoundingClientRect(); return r.top >= 0 && r.bottom <= innerHeight + 2; })()`), "the deep-linked step is in view");
+  await open("cinema&view=summary&freeze=12.5");
+  await ready();
+  check(await evaluate("!document.querySelector('[data-testid=summary-view]')"), "cinema: the summary is never on stage");
+  await open(`cinema&freeze=12.5&chapter=${last}`);
+  await ready();
+  await until(`document.querySelector('[data-testid=chapter-guide]')?.dataset.slug === ${JSON.stringify(last)}`, "cinema: the last chapter in the drawer");
+  check(await evaluate("!document.querySelector('[data-testid=guide-view-switch], [data-testid=proof-view], [data-testid=human-proof], [data-testid=read-summary]')"),
+    "cinema: the drawer reads as before (no proof tabs, no summary link)");
 
   // 7) frame pacing (software GL here: an upper bound on trouble, not a prediction)
   const frames = await evaluate("new Promise((done) => { const t = []; const step = (now) => { t.push(now); if (t.length < 90) requestAnimationFrame(step); else { const d = t.slice(1).map((v, i) => v - t[i]).sort((a, b) => a - b); done({ median: d[Math.floor(d.length / 2)], p95: d[Math.floor(d.length * 0.95)] }); } }; requestAnimationFrame(step); })");

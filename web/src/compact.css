@@ -389,3 +389,64 @@ html {
   flex: none;
   font-weight: 700;
 }
+
+/* --- the proof in 20 steps on a phone or a tablet: one flowing column ------------------------------ */
+
+.app-compact .summary {
+  position: static;
+}
+
+.app-compact .summary-scroll {
+  height: auto;
+  overflow: visible;
+  padding: 4px 14px 24px;
+}
+
+.app-compact .summary-head h1 {
+  font-size: 26px;
+}
+
+.app-compact .summary-arc {
+  font-size: 16px;
+}
+
+.app-compact .summary-body {
+  display: block;
+}
+
+.app-compact .step-card {
+  padding: 12px 12px 10px;
+  scroll-margin: 64px 0 0;
+}
+
+.app-compact .step-open {
+  min-height: 44px;
+}
+
+.app-compact .step-title {
+  font-size: 17px;
+}
+
+.app-compact .step-go {
+  display: none;
+}
+
+.app-compact .step-text,
+.app-compact .step-meta {
+  margin-left: 0;
+}
+
+.app-compact .step-meta .chip {
+  min-height: 36px;
+  padding: 6px 12px;
+  font-size: 13.5px;
+}
+
+.app-compact .human-row {
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+}
+
+.app-compact .summary-outlook {
+  padding: 12px 14px;
+}

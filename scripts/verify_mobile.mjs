@@ -508,6 +508,27 @@ async function main() {
       await until("!document.querySelector('dialog[open]')", `${name}: the x to close the film`);
     }
 
+    // 6b) the proof in 20 steps: one flowing column, every card within the screen, a tap on a step opens
+    //     its chapter and the pill says where it went
+    await open("view=summary");
+    await until("document.querySelectorAll('[data-testid=summary-step]').length > 0", `${name}: the summary`);
+    await sleep(500);
+    await fits(name, dev, "the summary");
+    const cards = await evaluate(`(() => { const all = [...document.querySelectorAll('[data-testid=summary-step]')].map((el) => __vm.box(el));
+      return { n: all.length, inside: all.filter((b) => b && b.x >= -1 && b.right <= innerWidth + 1).length,
+               open: (() => { const b = __vm.box('[data-testid=summary-step-open]'); return b ? Math.round(b.h) : 0; })() }; })()`);
+    check(cards.n === chapters.length && cards.inside === cards.n, `${name}: the summary shows ${cards.n} steps, all inside the screen`);
+    if (dev.touch) check(cards.open >= 40, `${name}: a step's open target is ${cards.open} px tall`);
+    await shot(`${label}-${name}-summary`);
+    const target = chapters[Math.min(2, chapters.length - 1)];
+    await evaluate(`__vm.scrollTo('[data-testid=summary-step][data-step="${target.chapter}"]', 'center')`);
+    await sleep(250);
+    check(await press(dev, `[data-testid=summary-step][data-step="${target.chapter}"] [data-testid=summary-step-open]`), `${name}: tapped step ${target.chapter}`);
+    await until(`document.querySelector('[data-testid=chapter-guide]')?.dataset.slug === ${JSON.stringify(target.slug)}`, `${name}: the step to open its chapter`);
+    await until("(() => { const b = __vm.box('[data-testid=jump-hint]'); return !!b && b.y >= 0 && b.bottom <= innerHeight; })() || (() => { const b = __vm.box('.side'); return !!b && b.y < innerHeight; })()",
+      `${name}: the pill (or the guide) after a step`);
+    check(true, `${name}: a step of the summary opened chapter ${target.chapter}`);
+
     // 7) the findings card opens in the flow, with its chart inside it
     await open("freeze=12.5");
     await ready();
