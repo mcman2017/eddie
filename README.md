@@ -132,22 +132,30 @@ Backends (`EDDIE_BACKEND`):
 - `dgx`: an OpenAI-compatible local server, $0.
 - `ember`: paid. It additionally needs `EDDIE_ALLOW_LIVE_EMBER=true`, an anchored ledger (`budget init`, run once interactively) and a mode-600 key file. It runs only from the host CLI, never in a container and never under pytest.
 
-## The Lean-to-human decompiler (preview, $0 to build)
+## The Lean-to-human decompiler, the summary and the human proofs
 
 The 20 Ember chapters describe the proof's graph. The decompiler rewrites each chapter as a mathematician would: what it proves, the objects and their notation, the key lemmas as explicit statements, and a step-by-step proof with real LaTeX. It works from the chapter's actual Lean text: statements, definitions and proof bodies, plus the pinned Mathlib definitions they cite.
 
-- `decompile bundle --chapter N` prints exactly what a model would read, at $0. The graph statistics stay out of it; the UI's audit view keeps showing them.
-- Every reply is plain Markdown in four fixed sections. It must pass the checks before it may be shown: KaTeX renders every formula; every `[[lean:Name]]` tag names a declaration of the source; there are no graph statistics in the prose. Pass 2 onwards critiques the draft against the Lean, then rewrites it (`--passes N`).
-- Results go to a preview database that `release.py` never ships. The API serves them only when `EDDIE_PROOF_DB` points at it; the chapter guide then opens on a **Proof** view, with the old text, the chokepoints and the Lean source under **Lean audit**.
-- Providers: `mock` (rehearsal), `local` (the shared llm-gateway's model, through `scripts/decompile-local.sh`) and `ember`, which only `--provider ember` on the command line can choose. It also needs `scripts/ember-live.sh` and `--max-spend-usd`, and prints its estimate first.
+One `decompile` phase runs four products in order, each on the chapter version that is shown at that moment:
+
+- **chapters**: a draft, then critique-and-refine passes (`--passes N`). A reply is plain Markdown in four fixed sections and must pass the checks before it may be shown: KaTeX renders every formula; every `[[lean:Name]]` tag names a declaration of the source; statements keep every hypothesis and exception the Lean has; there are no graph statistics in the prose.
+- **audit**: R3 reads the chapter against the same Lean and writes a verdict with one note per statement and per flagged step. A chapter it does not find faithful gets one fix round (a refine told R3's findings) and one re-audit; the verdict of exactly the shown version is displayed, never hidden.
+- **examples**: for the chapters whose own Lean speaks about ζ(s), L(s,χ) or characters, a worked example at concrete values. Every decimal in it must come from a table Eddie computes with mpmath (`eddie/decompile/facts.py`).
+- **summary**: the whole proof as 20 steps, one per chapter, each saying which chapters it uses (only chapters the cone says it builds on), and a closing outlook limited to what the final theorems state and which areas the chapters join.
+
+Providers: `mock` (rehearsal), `gemma4` (the shared llm-gateway's model, $0, through `scripts/decompile-local.sh`) and `ember`, which only `--provider ember` on the command line can choose; it also needs `scripts/ember-live.sh` and `--max-spend-usd`, prints its forecast first and refuses when it does not fit what the phase has left. Every row records its `source` (mock, gemma4, ember), taken from the backend that answered; the UI shows Ember's version first and labels a gemma4 draft as a $0 draft.
+
+Results go to a preview database. `decompile promote` writes the one proof file a release may ship, `data/state/proof_public.sqlite`: Ember rows that pass `run-ember audit`, statements only (no proof body of the archive leaves the host), receipts rebuilt from the ledger. In the explorer the summary is the third stage tab (`#view=summary`) and each chapter guide has a **Human proof** tab (`#guide=human`): every step of the proof beside the Lean statements it cites, R3's notes and the worked example.
 
 ```bash
-uv run python -m eddie.cli decompile mathlib-fetch              # pinned Mathlib folders -> data/raw/mathlib-refs/
 uv run python -m eddie.cli decompile bundle --chapter 20        # the source a model would read ($0)
-uv run python -m eddie.cli decompile run --provider mock --chapters 20,3 --passes 2 --db data/state/proof_rehearsal.sqlite
-scripts/decompile-local.sh run --chapters 20,3 --passes 2 --db data/state/proof_preview.sqlite
-uv run python -m eddie.cli decompile show --db data/state/proof_preview.sqlite [--chapter 20 --text]
-uv run python -m eddie.cli decompile estimate --db data/state/proof_preview.sqlite   # what Ember would cost (nothing sent)
+uv run python -m eddie.cli decompile run --provider mock --chapters all --passes 3 --db data/state/proof_rehearsal.sqlite
+scripts/decompile-local.sh run --chapters all --passes 3 --db data/state/proof_preview.sqlite        # gemma4, $0
+uv run python -m eddie.cli decompile run --provider ember --chapters all --passes 3 \
+    --db data/state/proof_preview.sqlite --max-spend-usd 1.25 --dry-run                           # the forecast, $0
+uv run python -m eddie.cli decompile products --db data/state/proof_preview.sqlite [--text]   # audits, examples, summaries
+uv run python -m eddie.cli run-ember audit --db data/state/proof_preview.sqlite               # every Ember row against the ledger
+uv run python -m eddie.cli decompile promote --from data/state/proof_preview.sqlite           # the shippable proof file
 EDDIE_PROOF_DB=data/state/proof_preview.sqlite make api          # the preview in the UI
 ```
 
