@@ -450,3 +450,13 @@ html {
 .app-compact .summary-outlook {
   padding: 12px 14px;
 }
+
+/* a formula wider than the phone scrolls inside its own box instead of widening the page */
+.app-compact .math-prose .math-inline,
+.app-compact .step-text .math-inline {
+  display: inline-block;
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  vertical-align: bottom;
+}

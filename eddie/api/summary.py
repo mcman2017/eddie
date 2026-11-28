@@ -90,8 +90,9 @@ def register(router: APIRouter, data: ExplorerData) -> None:
             else:
                 inputs = json.loads(written["inputs"] or "[]")
                 stale = False
+                own = data.shown(con, written["source"])  # a summary is compared with its own source's chapters
                 for i in inputs:
-                    now = shown.get(i["slug"])
+                    now = own.get(i["slug"])
                     if i.get("kind") == "proof":
                         stale |= now is None or row_sha(now) != i.get("sha")
                     else:

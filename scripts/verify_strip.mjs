@@ -113,8 +113,12 @@ async function main() {
     const { data } = await send("Page.captureScreenshot", { format: "png", clip: { x, y, width: size, height: size, scale: 1 } });
     return evaluate(`new Promise((done) => { const img = new Image(); img.onload = () => { const c = document.createElement('canvas'); c.width = img.width; c.height = img.height; const g = c.getContext('2d'); g.drawImage(img, 0, 0); const d = g.getImageData(0, 0, c.width, c.height).data; let s = 0; for (let i = 0; i < d.length; i += 4) s += 0.2126 * d[i] + 0.7152 * d[i + 1] + 0.0722 * d[i + 2]; done(s / (d.length / 4) / 255); }; img.src = 'data:image/png;base64,${data}'; })`);
   };
+  // a click lands where the element is drawn: one scrolled out of its panel (a long chapter, a tall summary) is
+  // brought into view first, and an element already in view is clicked where it is
   const click = async (selector) => {
-    const box = await evaluate(`(() => { const r = document.querySelector(${JSON.stringify(selector)})?.getBoundingClientRect(); return r ? [r.left + r.width / 2, r.top + r.height / 2] : null; })()`);
+    const box = await evaluate(`(() => { const el = document.querySelector(${JSON.stringify(selector)}); if (!el) return null;
+      let r = el.getBoundingClientRect(); if (r.top < 0 || r.bottom > innerHeight) { el.scrollIntoView({ block: 'center' }); r = el.getBoundingClientRect(); }
+      return [r.left + r.width / 2, r.top + r.height / 2]; })()`);
     if (!box) return false;
     for (const type of ["mouseMoved", "mousePressed", "mouseReleased"]) {
       await send("Input.dispatchMouseEvent", { type, x: box[0], y: box[1], button: type === "mouseMoved" ? "none" : "left", clickCount: type === "mouseMoved" ? 0 : 1 });

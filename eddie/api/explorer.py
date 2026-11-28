@@ -81,14 +81,15 @@ class ExplorerData:
         EDDIE_PROOF_DB names one, else the promoted public one; None when there is neither."""
         return "proof" if self.proof_db is not None and self.proof_db.exists() else None
 
-    def shown(self, con: sqlite3.Connection) -> dict[str, dict[str, Any]]:
-        """slug -> the proof chapter version shown (Ember first), cached on the proof database's real
-        path and mtime: choosing rechecks every passing version against today's checks."""
+    def shown(self, con: sqlite3.Connection, source: str | None = None) -> dict[str, dict[str, Any]]:
+        """slug -> the proof chapter version shown (Ember first), or the one a single source would show;
+        cached on the proof database's real path and mtime: choosing rechecks versions against today's checks."""
         from eddie.decompile.store import shown_versions
 
         if self.proof_schema() is None:
             return {}
-        return self.cached("proof_shown", self._mtime(self.proof_db), lambda: shown_versions(con, "proof"))
+        return self.cached(f"proof_shown:{source or '*'}", self._mtime(self.proof_db),
+                           lambda: shown_versions(con, "proof", source=source))
 
     def _mtime(self, *files: Path) -> tuple:
         """Cache key: each file's real path and mtime. In the pod the data sits behind an atomically

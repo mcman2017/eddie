@@ -1886,3 +1886,9 @@ span.lean-ref {
     padding: 9px 14px;
   }
 }
+
+/* a long Lean name in a chip breaks inside the chip rather than pushing the panel wider */
+.lean-ref {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
