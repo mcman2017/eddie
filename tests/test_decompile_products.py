@@ -576,3 +576,14 @@ def test_an_audit_step_may_be_labelled_by_name_and_a_stored_reply_is_read_again_
     stored = {"verdict": "needs_fix", "notes_md": notes, "problems": ["the verdict says needs_fix, but no bullet says what"]}
     assert reread(stored, b) is not None  # failed under yesterday's parser, passes today: shown, nothing sent
     assert reread({**stored, "problems": ["the reply was cut off at the output limit"]}, b) is None
+
+
+def test_citing_a_name_is_not_quoting_a_proof_body():
+    from eddie.decompile.promote import body_lines, verbatim
+
+    bundle = {"decls": [{"text": "theorem allChi : Every :=\n  UpperTheory.FinalTheorems.everyCharacter"},
+                        {"text": "theorem rh : RiemannHypothesis := by\n  exact rh_of_every allChi riemannZeta_two_ne_zero"}]}
+    lines = body_lines(bundle)
+    assert lines == {"exact rh_of_every allChi riemannZeta_two_ne_zero"}
+    assert verbatim("By [[lean:UpperTheory.FinalTheorems.everyCharacter]], applied directly.", lines) == []
+    assert verbatim("The proof is `exact rh_of_every allChi riemannZeta_two_ne_zero`.", lines)

@@ -79,8 +79,12 @@ def public_bundle(bundle: dict[str, Any], index: sqlite3.Connection | None) -> d
     return {**bundle, "decls": decls, "mathlib": mathlib}
 
 
+BODY_TOKENS = 3  # a proof line is text ("exact foo h1 h2"), not a bare name: citing a name quotes nothing
+
+
 def body_lines(bundle: dict[str, Any]) -> set[str]:
-    """Long lines of the proof bodies in a bundle (what follows `:=`), for the verbatim scan."""
+    """Long lines of proof text in a bundle's bodies (what follows `:=`), for the verbatim scan. A line that is
+    only a declaration name (a term-mode proof `:= Name`) is left out: a chapter cites names in its tags."""
     out = set()
     for d in bundle.get("decls", []):
         text = d.get("text") or ""
@@ -88,7 +92,7 @@ def body_lines(bundle: dict[str, Any]) -> set[str]:
             continue
         for line in text.split(":=", 1)[1].splitlines():
             line = line.strip()
-            if len(line) >= BODY_LINE:
+            if len(line) >= BODY_LINE and len(line.split()) >= BODY_TOKENS:
                 out.add(line)
     return out
 
