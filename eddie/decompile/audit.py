@@ -23,8 +23,10 @@ MARKER = "EDDIE-DECOMPILE-AUDIT"
 AUDIT_VERSION = "ra1"
 MAX_WORDS = 400
 VERDICT = re.compile(r"^[ \t]*\**[ \t]*VERDICT[ \t]*:?\**[ \t]*\**[ \t]*(faithful|needs[ _-]?fix|unfaithful)\b", re.I | re.M)
-ITEM = re.compile(r"^[ \t]*[-*][ \t]+(?P<ref>\[\[lean:[^\]\s]+\]\]|Step[ \t]+\d+[a-z]?)[ \t,:—–-]*"
+# "- [[lean:X]] faithful: …", "- Step 3 needs_fix: …", and the labels Ember also writes ("- Step Theorem 11 proof needs_fix: …")
+ITEM = re.compile(r"^[ \t]*[-*][ \t]+(?P<ref>\[\[lean:[^\]\s]+\]\]|Step\b[^\n:]*?)[ \t,:—–-]*"
                   r"\**(?P<verdict>faithful|needs[ _-]?fix|unfaithful)\**[ \t]*[:—–-]?[ \t]*(?P<note>.*)$", re.I | re.M)
+HARD_WORDS = 1_000  # the prompt asks for about MAX_WORDS; a thorough audit of a long chapter may run longer
 
 INSTRUCTIONS = f"""{MARKER} {AUDIT_VERSION} · audit
 
@@ -89,7 +91,8 @@ def parse_audit(text: str) -> AuditDoc:
     for it in ITEM.finditer(body):
         ref = it.group("ref")
         tag = TAG.search(ref)
-        items.append({"ref": f"lean:{tag.group(1)}" if tag else "step:" + ref.split()[-1],
+        step = re.sub(r"^Step\b[ \t]*", "", ref, flags=re.I).strip()
+        items.append({"ref": f"lean:{tag.group(1)}" if tag else f"step:{step or '?'}",
                       "verdict": _verdict(it.group("verdict")), "note": it.group("note").strip()})
     doc = AuditDoc(verdict=verdict, notes_md=body, items=items)
     if verdict is None:
@@ -99,8 +102,8 @@ def parse_audit(text: str) -> AuditDoc:
 
 def check_audit(doc: AuditDoc, bundle: Bundle) -> AuditDoc:
     words = len(prose_text(doc.notes_md).split())
-    if words > MAX_WORDS * 1.25:
-        doc.problems.append(f"{words} words: an audit has at most {MAX_WORDS}")
+    if words > HARD_WORDS:
+        doc.problems.append(f"{words} words: an audit has at most {HARD_WORDS}")
     if not doc.items:
         doc.problems.append("no '- [[lean:Name]] faithful|needs_fix: …' bullets")
     names = bundle.names
@@ -133,3 +136,20 @@ def fix_problems(items: list[dict[str, Any]]) -> list[str]:
         where = f"[[lean:{ref[5:]}]]" if ref.startswith("lean:") else f"proof step {ref[5:]}"
         out.append(f"R3 audit ({i['verdict']}): {where}: {i['note']}")
     return out
+
+
+# what a stored audit reply failed that a later parser cannot revisit
+REPLY_PROBLEMS = re.compile(r"^(?:the reply was cut off|the prompt \(|no VERDICT)")
+
+
+def reread(row: dict[str, Any], bundle: Bundle) -> AuditDoc | None:
+    """A stored failed audit, read again with today's parser and checks: its notes are unchanged (the model's
+    words), only what Eddie derived from them is recomputed. None unless it passes now and failed only on rules."""
+    import json
+
+    problems = json.loads(row["problems"]) if isinstance(row["problems"], str) else row["problems"]
+    if row.get("verdict") is None or any(REPLY_PROBLEMS.match(p) for p in problems):
+        return None
+    doc = parse_audit(f"VERDICT: {row['verdict']}\n\n{row['notes_md']}")
+    check_audit(doc, bundle)
+    return None if doc.problems else doc

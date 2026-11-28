@@ -333,6 +333,16 @@ class ProofStore:
             out = con.execute(f"SELECT * FROM {table} WHERE id = ?", (cur.lastrowid,)).fetchone()
         return dict(out)
 
+    def reread_audit(self, row_id: int, *, items: list[dict[str, Any]], note: str) -> dict[str, Any]:
+        """Mark a stored audit passing after today's parser read its unchanged notes cleanly ($0; the model's
+        words are untouched, only Eddie's reading of them changes, and a warning says so)."""
+        with self._tx() as con:
+            row = con.execute("SELECT warnings FROM proof_audits WHERE id = ?", (row_id,)).fetchone()
+            warnings = json.loads(row["warnings"] or "[]") + [note]
+            con.execute("UPDATE proof_audits SET status = 'passing', items = ?, problems = '[]', warnings = ? WHERE id = ?",
+                        (json.dumps(items, ensure_ascii=False), json.dumps(warnings), row_id))
+            return dict(con.execute("SELECT * FROM proof_audits WHERE id = ?", (row_id,)).fetchone())
+
     def by_step(self, step_key: str, *, source: str | None = None, table: str = "proof_chapters") -> Any:
         """What a finished step stored, but only if the same source wrote it (a mock step never stands in
         for an Ember one, whatever their keys)."""

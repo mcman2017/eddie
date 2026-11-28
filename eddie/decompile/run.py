@@ -349,6 +349,13 @@ class Decompiler:
         step = await self.step(key, "audit", bundle.slug)
         if step["status"] == "done":
             done = await ctx.write(lambda: self.store.by_step(key, source=self.source, table="proof_audits"))
+            if done is not None and done["status"] == "failed":
+                again = audit_mod.reread(done, bundle)  # today's parser may read the same notes cleanly ($0)
+                if again is not None:
+                    done = await ctx.write(lambda d=done, a=again: self.store.reread_audit(
+                        d["id"], items=a.items, note="read again with today's parser: it now passes ($0, notes unchanged)"))
+                    ctx.log(f"chapter {bundle.chapter} audit (round {round_}): the stored reply passes today's parser "
+                            f"({done['verdict']}, {len(again.items)} items); nothing was sent")
             if done is not None:
                 return done
         max_out = AUDIT_MAX_OUTPUT[self.provider]

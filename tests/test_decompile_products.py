@@ -564,3 +564,15 @@ def test_failing_drafts_never_stop_the_chapters_of_a_paid_run(world, tmp_path):
     assert summary.stopped is None, summary
     shown = rows(db, "SELECT COUNT(DISTINCT pillar_slug) FROM proof_chapters WHERE status = 'passing'")[0][0]
     assert shown == 2 and len(fake.bodies) == 4  # two drafts failed in a row, and both chapters still got their refine
+
+
+def test_an_audit_step_may_be_labelled_by_name_and_a_stored_reply_is_read_again_for_free():
+    from eddie.decompile.audit import parse_audit, reread
+
+    notes = "- [[lean:Demo.zero]] faithful: matches.\n- Step Theorem 11 proof needs_fix: Lean passes hReg, not C.reg."
+    doc = parse_audit(f"VERDICT: needs_fix\n\n## Notes\n\n{notes}")
+    assert [i["ref"] for i in doc.findings] == ["step:Theorem 11 proof"]
+    b = _bundle()
+    stored = {"verdict": "needs_fix", "notes_md": notes, "problems": ["the verdict says needs_fix, but no bullet says what"]}
+    assert reread(stored, b) is not None  # failed under yesterday's parser, passes today: shown, nothing sent
+    assert reread({**stored, "problems": ["the reply was cut off at the output limit"]}, b) is None
