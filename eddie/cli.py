@@ -899,14 +899,12 @@ def cmd_decompile_report(args: argparse.Namespace) -> int:
     from eddie.decompile.report import write_reports
 
     settings = load_settings()
-    chapters = _chapter_list(args.chapters)
-    if not chapters:
-        raise ConfigError("--chapters takes chapter numbers, e.g. 20,3,2")
+    chapters = _chapter_list(args.chapters) or tuple(range(1, 21))
     db = Path(args.db).expanduser()
     if not db.exists():
         raise ConfigError(f"no preview database at {db}")
     for path in write_reports(db, list(chapters), Path(args.out).expanduser(),
-                              artifacts_db=settings.data_dir / "state" / "eddie_artifacts.sqlite"):
+                              artifacts_db=settings.data_dir / "state" / "eddie_artifacts.sqlite", ledger=settings.ledger_path):
         _out(f"wrote {path}")
     return 0
 

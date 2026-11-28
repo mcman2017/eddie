@@ -513,3 +513,54 @@ def test_the_summary_may_not_add_a_hypothesis_its_chapter_never_states():
              "character the strip property holds. " + "word " * 40 + "\nUses: none\n\n## Where the reduction leads\n\n" + "word " * 80)
     doc = check_summary(parse_summary(reply), inputs, katex=None, require_katex=False)
     assert any("'primitive'" in p for p in doc.problems)
+
+
+# --- what the first live pass taught (2026-11-28): fixes, each pinned ------------------------------------------
+
+
+@pytest.mark.parametrize("text,flagged", [
+    ("A primitive Dirichlet L-function has no zero in the open strip except possibly on the critical line.", False),
+    ("The input is a statement about Dirichlet L-functions. It is not nonvanishing on the critical line.", False),
+    ("Assuming the half-plane nonvanishing, it deduces that any zero in the strip lies on the line.", False),
+    ("There are no zeros in the open strip other than on the line Re(s) = 1/2.", False),
+    ("So L(s, χ) is non-vanishing on the critical line.", True),
+    ("Hence ζ has no zeros on the critical line.", True),
+    ("Therefore ζ(s) has no zeros in the critical strip.", True),
+    ("L(s,χ) is nonvanishing in the critical strip.", True),
+])
+def test_the_zero_location_checks_read_the_whole_clause(text, flagged):
+    from eddie.decompile.checks import MISSTATEMENTS
+
+    assert any(p.search(text) for p, _ in MISSTATEMENTS) is flagged
+
+
+def test_a_failed_version_is_shown_only_when_its_failure_was_a_check_rule_and_it_passes_today():
+    from eddie.decompile.store import passes_today
+    from tests.test_decompile_units import _round3_bundle, good_text
+
+    b = _round3_bundle()
+    from eddie.decompile.parse import parse_reply
+
+    doc = parse_reply(good_text())
+    assert passes_today("failed", ["'…' puts the non-vanishing on the critical line; …"], doc.headline, doc.markdown, b)
+    assert not passes_today("failed", ["KaTeX cannot render '\\\\foo': …"], doc.headline, doc.markdown, b)
+    assert not passes_today("failed", ["the reply was cut off at the output limit"], doc.headline, doc.markdown, b)
+    assert not passes_today("failed", [], doc.headline, doc.markdown, b)
+
+
+def test_failing_drafts_never_stop_the_chapters_of_a_paid_run(world, tmp_path):
+    data, facts = world
+
+    def weak_drafts(body, _n):  # every first draft fails a check; the refine passes write what the checks want
+        if " · draft" in (body.get("instructions") or ""):
+            return httpx.Response(200, json=ok_payload(body, "HEADLINE: x\n\n## Mathematical goal and intuition\n\ntoo short"))
+        return None
+
+    fake = FakeEmber(weak_drafts)
+    settings, factory = live(fake, EDDIE_DATA_DIR=data)
+    db = tmp_path / "preview.sqlite"
+    picked = tuple(f["chapter"] for f in facts[-2:])
+    summary = ember_run(settings, opts_for(db, "ember", passes=2, chapters=picked, products=("chapters",)), factory)
+    assert summary.stopped is None, summary
+    shown = rows(db, "SELECT COUNT(DISTINCT pillar_slug) FROM proof_chapters WHERE status = 'passing'")[0][0]
+    assert shown == 2 and len(fake.bodies) == 4  # two drafts failed in a row, and both chapters still got their refine

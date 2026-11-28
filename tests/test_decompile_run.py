@@ -311,10 +311,11 @@ def test_the_report_puts_the_proof_beside_the_served_text(world, tmp_path):
     slug = next(f["slug"] for f in facts if f["chapter"] == chapters[0])
     (out / f"after-{slug}-proof.png").write_bytes(b"png")
     written = write_reports(db, [chapters[0], 99], out, artifacts_db=data / "state" / "eddie_artifacts.sqlite")
-    assert [p.name for p in written] == [f"ch{chapters[0]}_before_after.md"]  # chapter 99 has no versions: no file
+    assert [p.name for p in written] == [f"ch{chapters[0]}_report.md"]  # chapter 99 has no versions: no file
     text = written[0].read_text()
-    for needle in ("**Shown:** version 2", "## After: the decompiled proof", "## Before: the chapter as the site serves it today",
-                   "## The Lean source the proof was written from", "review notes", f"after-{slug}-proof.png", "| 1 | 1 | passing |"):
+    for needle in ("**Shown:** version 2", "mock rehearsal text, not written by a model", "## The proof chapter",
+                   "## Before: the chapter as the site serves it today", "## The Lean source the proof was written from",
+                   "review notes", "R3's audit of this version", f"after-{slug}-proof.png", "| 1 | 1 | mock | passing |"):
         assert needle in text, needle
     assert "## Mathematical goal and intuition" in text and "(no stored chapter text)" in text
 

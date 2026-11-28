@@ -1,10 +1,11 @@
 """Before/after reports for decompiled chapters: `decompile report --db … --chapters … --out …`.
 
-One Markdown file per chapter (`ch{N}_before_after.md`), readable on its own: the chapter as the
-site serves it today (the Ember R4 text, read `mode=ro` from the canonical artifacts database), the
-decompiled proof that would be shown (its LaTeX renders in any Markdown preview with math, VS Code's
-included), the refine pass's review notes, every version with its checks and tokens, the Lean source
-it was written from, and the screenshots `verify_strip.mjs --proof-shots` took.
+One Markdown file per chapter (`ch{N}_report.md`), readable on its own: the proof chapter that is shown
+(Ember first, as in the UI; its LaTeX renders in any Markdown preview with math), R3's audit and the
+worked example of exactly that version, the $0 gemma4 draft for comparison, every version with its
+checks, tokens and cost, the chapter as the site serves it today (read `mode=ro` from the canonical
+artifacts database), the Lean source, and the screenshots `verify_strip.mjs --proof-shots` took.
+Also `summary.md` (the shown summary in full) and `spend.md` (each product's cost, from the ledger).
 """
 
 from __future__ import annotations
@@ -15,7 +16,14 @@ import sqlite3
 from pathlib import Path
 from typing import Any
 
-from eddie.decompile.store import recheck
+from eddie.decompile.store import (
+    audit_for,
+    example_for,
+    latest_passing,
+    latest_summary,
+    recheck,
+    row_sha,
+)
 
 
 def _ro(path: Path) -> sqlite3.Connection:
@@ -56,55 +64,81 @@ def _when(ts: float | None) -> str:
     return dt.datetime.fromtimestamp(ts, tz=dt.UTC).strftime("%Y-%m-%d %H:%M UTC") if ts else "?"
 
 
+def _who(v: dict[str, Any]) -> str:
+    src = v.get("source") or ("gemma4" if v.get("provider") == "local" else v.get("provider"))
+    if src == "ember":
+        cost = (v.get("cost_nano") or 0) / 1e9
+        return (f"written by Ember (muse-ember-1.0, R4) for ${cost:.6f}, {v.get('input_tokens') or '?'} in / "
+                f"{v.get('output_tokens') or '?'} out tokens, response `{v.get('response_id')}`")
+    if src == "gemma4":
+        return f"a $0 gemma4 draft (`{v.get('model') or 'gemma4'}`), not Ember"
+    return "mock rehearsal text, not written by a model"
+
+
 def chapter_report(db: Path, chapter: int, *, artifacts_db: Path, shots: Path) -> tuple[str, str] | None:
     versions = _versions(db, chapter)
     if not versions:
         return None
-    stale = {v["version"]: recheck(v["headline"], v["proof_md"], _bundle(db, v["bundle_sha256"]))
-             for v in versions if v["status"] == "passing"}
-    stale = {k: p for k, p in stale.items() if p}
-    shown = next((v for v in reversed(versions) if v["status"] == "passing" and v["version"] not in stale), None)
-    latest = versions[-1]
-    pick = shown or latest
-    slug, title = pick["pillar_slug"], pick["title"]
+    slug, title = versions[-1]["pillar_slug"], versions[-1]["title"]
+    con = _ro(db)
+    try:
+        shown = latest_passing(con, slug)  # what the UI shows: Ember first, then gemma4
+        draft = latest_passing(con, slug, source="gemma4")
+        sha = row_sha(shown) if shown else None
+        audit = audit_for(con, "main", sha) if sha else None
+        example = example_for(con, "main", sha) if sha else None
+    finally:
+        con.close()
+    passing = {v["version"] for v in versions if v["status"] == "passing"}
+    stale = {v["version"] for v in versions if v["version"] in passing and (not shown or v["version"] != shown["version"])
+             and recheck(v["headline"], v["proof_md"], _bundle(db, v["bundle_sha256"]))}
+    pick = shown or versions[-1]
     bundle = _bundle(db, pick["bundle_sha256"])
     before = _before(artifacts_db, slug)
-    lines = [f"# Chapter {chapter}: {title}, before and after", ""]
+    lines = [f"# Chapter {chapter}: {title}", ""]
     if shown:
-        lines.append(f"**Shown:** version {shown['version']} (pass {shown['pass']}), {shown['provider']} model "
-                     f"`{shown['model'] or '?'}`, written {_when(shown['created_at'])}. A local preview, not Ember output.")
+        lines.append(f"**Shown:** version {shown['version']} (pass {shown['pass']}), {_who(shown)}, {_when(shown['created_at'])}.")
     else:
         lines.append("**Nothing is shown for this chapter yet:** no version passed every check (see the table).")
-    lines += ["", "| version | pass | status | words | formulas | tags | problems | warnings | in tokens | out tokens | seconds |",
-              "|---|---|---|---|---|---|---|---|---|---|---|"]
+    if audit:
+        lines.append(f"**R3's audit of this version:** {audit['verdict']}" + (" (after one fix round)" if audit["round"] == 2 else "")
+                     + f", {_who(audit)}.")
+    if example:
+        lines.append(f"**Worked example:** {example['title']}, {_who(example)}.")
+    lines += ["", "| version | pass | source | status | words | formulas | tags | problems | warnings | in tokens | out tokens | cost |",
+              "|---|---|---|---|---|---|---|---|---|---|---|---|"]
     for v in versions:
         st = json.loads(v["stats"] or "{}")
         status = "passed then, fails today's checks" if v["version"] in stale else v["status"]
-        lines.append(f"| {v['version']} | {v['pass']} | {status} | {st.get('words', '')} | {st.get('formulas', '')} | "
-                     f"{st.get('tags', '')} | {len(json.loads(v['problems']))} | {len(json.loads(v['warnings']))} | "
-                     f"{v['input_tokens'] or ''} | {v['output_tokens'] or ''} | "
-                     f"{round(v['latency_ms'] / 1000) if v['latency_ms'] else ''} |")
-    for name, label in (("proof", "the proof view"), ("audit", "the Lean audit view")):
+        lines.append(f"| {v['version']} | {v['pass']} | {v.get('source') or v['provider']} | {status} | {st.get('words', '')} | "
+                     f"{st.get('formulas', '')} | {st.get('tags', '')} | {len(json.loads(v['problems']))} | "
+                     f"{len(json.loads(v['warnings']))} | {v['input_tokens'] or ''} | {v['output_tokens'] or ''} | "
+                     f"{'$%.6f' % ((v.get('cost_nano') or 0) / 1e9) if (v.get('cost_nano') or 0) else '$0'} |")
+    for name, label in (("proof", "the proof view"), ("human", "the human proof"), ("audit", "the Lean audit view")):
         img = shots / f"after-{slug}-{name}.png"
         if img.is_file():
             lines += ["", f"Screenshot of {label}: [{img.name}]({img.name})"]
-    img = shots / f"before-{slug}.png"
-    if img.is_file():
-        lines += ["", f"Screenshot of the chapter as served today: [{img.name}]({img.name})"]
 
-    lines += ["", "---", "", "## After: the decompiled proof", ""]
+    lines += ["", "---", "", "## The proof chapter", ""]
     if pick is not shown:
-        lines += [f"> Version {pick['version']} did not pass the checks; it is reproduced for reading, and is not shown on the site.", ""]
+        lines += [f"> Version {pick['version']} did not pass the checks; it is reproduced for reading, and is not shown.", ""]
     lines += [f"**{pick['headline'] or '(no headline)'}**", "", pick["proof_md"] or "", ""]
-    problems = json.loads(pick["problems"]) + stale.get(pick["version"], [])
+    problems = json.loads(pick["problems"])
     warnings = json.loads(pick["warnings"])
     if problems or warnings:
         lines += ["### Automatic checks on this version", ""]
         lines += [f"- PROBLEM: {p}" for p in problems] + [f"- warning: {w}" for w in warnings] + [""]
-    reviews = [v for v in versions if v["review_md"]]
+    reviews = [v for v in versions if v["review_md"] and v.get("source") == pick.get("source")]
     if reviews:
         r = reviews[-1]
         lines += [f"### The refine pass's review notes (version {r['version']})", "", r["review_md"], ""]
+    if audit:
+        lines += [f"## R3's rigor audit: {audit['verdict']}", "", audit["notes_md"] or "", ""]
+    if example:
+        lines += [f"## Worked example: {example['title']}", "", example["example_md"] or "", ""]
+    if shown and draft and draft["version"] != shown["version"]:
+        lines += ["---", "", f"## For comparison: the $0 gemma4 draft (version {draft['version']})", "",
+                  f"**{draft['headline'] or '(no headline)'}**", "", draft["proof_md"] or "", ""]
 
     lines += ["---", "", "## Before: the chapter as the site serves it today", ""]
     if before:
@@ -122,10 +156,77 @@ def chapter_report(db: Path, chapter: int, *, artifacts_db: Path, shots: Path) -
                          f"{d['path']}:{d['lines'][0]}{' (cut)' if d.get('truncated') else ''} |")
         for m in bundle.get("mathlib", []):
             lines.append(f"| {m['label']} | `{m['name']}` | {m['kind']} | Mathlib | | {m['path']}:{m['line']} |")
-    return f"ch{chapter}_before_after.md", "\n".join(lines).rstrip() + "\n"
+    return f"ch{chapter}_report.md", "\n".join(lines).rstrip() + "\n"
 
 
-def write_reports(db: Path, chapters: list[int], out: Path, *, artifacts_db: Path) -> list[Path]:
+def summary_report(db: Path) -> str | None:
+    """The summary that is shown (Ember first), in full, with the gemma4 draft's for comparison."""
+    con = _ro(db)
+    try:
+        shown = latest_summary(con)
+        draft = latest_summary(con, source="gemma4")
+    finally:
+        con.close()
+    if shown is None:
+        return None
+    lines = [f"# {shown['title'] or 'The proof in 20 steps'}", "", f"*Version {shown['version']}, {_who(shown)}.*", "",
+             "## The arc", "", shown["arc_md"], ""]
+    for st in json.loads(shown["steps"]):
+        uses = ", ".join(f"Chapter {u}" for u in st["uses"]) or "none"
+        lines += [f"## Step {st['step']} · Chapter {st['chapter']}: {st['title']}", "", st["text_md"], "", f"*Uses: {uses}*", ""]
+    lines += ["## Where the reduction leads", "", shown["outlook_md"], ""]
+    inputs = json.loads(shown["inputs"] or "[]")
+    lines += ["---", "", "Written from: " + ", ".join(f"ch {i['chapter']} " + (f"v{i.get('version')} ({i.get('source')})"
+                                                                         if i.get("kind") == "proof" else f"({i.get('kind')})")
+                                               for i in inputs), ""]
+    if draft and draft["id"] != shown["id"]:
+        lines += ["---", "", f"## For comparison: the $0 gemma4 summary (version {draft['version']})", "", draft["arc_md"], ""]
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def spend_report(db: Path, ledger: Path) -> str:
+    """What every product cost, from the ledger itself: each call's tag is one of the run's own call slots."""
+    from eddie.pipeline.calls import step_hash
+
+    con = _ro(db)
+    try:
+        slots = [r["step_key"] for r in con.execute("SELECT step_key FROM pipeline_steps WHERE kind = 'call' AND phase = 'decompile'")]
+    finally:
+        con.close()
+    product = {}
+    for key in slots:
+        kind = {"dc": "chapters", "au": "audit", "ex": "examples", "su": "summary"}.get(key.split(":", 1)[0], "other")
+        if ":fix:" in key:
+            kind = "fix round"
+        product[f"d3:decompile:{step_hash(key)}:a"] = kind
+    led = _ro(ledger)
+    try:
+        rows = [dict(r) for r in led.execute("SELECT * FROM calls WHERE tag LIKE 'd3:decompile:%' AND billable = 1")]
+    finally:
+        led.close()
+    sums: dict[str, list[int]] = {}
+    for r in rows:
+        kind = product.get(r["tag"].rsplit(":a", 1)[0] + ":a", "other")
+        s = sums.setdefault(kind, [0, 0, 0, 0])
+        s[0] += 1
+        s[1] += r["actual_nano"] or 0
+        s[2] += r["input_tokens"] or 0
+        s[3] += r["output_tokens"] or 0
+    lines = ["| product | calls | cost | input tokens | output tokens |", "|---|---|---|---|---|"]
+    for kind in ("chapters", "audit", "fix round", "examples", "summary", "other"):
+        if kind in sums:
+            n, cost, i, o = sums[kind]
+            lines.append(f"| {kind} | {n} | ${cost / 1e9:.6f} | {i:,} | {o:,} |")
+    total = [sum(v[k] for v in sums.values()) for k in range(4)]
+    lines.append(f"| **total** | {total[0]} | **${total[1] / 1e9:.6f}** | {total[2]:,} | {total[3]:,} |")
+    states = {}
+    for r in rows:
+        states[r["state"]] = states.get(r["state"], 0) + 1
+    lines += ["", "Ledger states of these calls: " + ", ".join(f"{k} {v}" for k, v in sorted(states.items()))]
+    return "\n".join(lines) + "\n"
+
+
+def write_reports(db: Path, chapters: list[int], out: Path, *, artifacts_db: Path, ledger: Path | None = None) -> list[Path]:
     out.mkdir(parents=True, exist_ok=True)
     written = []
     for ch in chapters:
@@ -135,4 +236,11 @@ def write_reports(db: Path, chapters: list[int], out: Path, *, artifacts_db: Pat
         name, text = made
         (out / name).write_text(text, encoding="utf-8")
         written.append(out / name)
+    summary = summary_report(db)
+    if summary:
+        (out / "summary.md").write_text(summary, encoding="utf-8")
+        written.append(out / "summary.md")
+    if ledger is not None and ledger.exists():
+        (out / "spend.md").write_text(spend_report(db, ledger), encoding="utf-8")
+        written.append(out / "spend.md")
     return written

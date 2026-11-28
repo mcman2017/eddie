@@ -37,7 +37,14 @@ from eddie.decompile.latex import escape_text_underscores
 from eddie.decompile.mathlib import MathlibIndex
 from eddie.decompile.parse import ProofDoc, parse_reply
 from eddie.decompile.provider import canonical, provider_of, slot_tag, source_of
-from eddie.decompile.store import ProofStore, Version, latest_passing, recheck, row_sha
+from eddie.decompile.store import (
+    ProofStore,
+    Version,
+    latest_passing,
+    passes_today,
+    recheck,
+    row_sha,
+)
 from eddie.decompile.tags import normalize, resolver, untag_unquoted
 from eddie.pipeline.calls import TEXT, text_part
 from eddie.planner.chapters import chapter_facts
@@ -273,7 +280,8 @@ class Decompiler:
             version = await ctx.write(lambda doc=doc, report=report, res=res, cut=cut, source=source, model=model:
                                       self._store_version(bundle, doc, report, res, key=key, pass_=pass_, source=source,
                                                           model=model, cut=cut))
-            self.note_reply("chapters", report.ok)
+            # no product breaker here: a failing draft that a refine fixes is how chapters are written; chapters
+            # stop on their own rule (CHAPTER_BREAKER chapters in a row with nothing passing)
             usage = res.response.usage if res.response is not None else None
             ctx.log(f"chapter {bundle.chapter} pass {pass_}{' (tight retry)' if attempt else ''}: version {version.version} "
                     f"{version.status}, {report.stats.get('words', 0)} words, {report.stats.get('formulas', 0)} formulas, "
@@ -310,8 +318,8 @@ class Decompiler:
                 done = await ctx.write(lambda key=key: self.store.by_step(key, source=self.source))
                 if done is not None:
                     prev = done if done.proof_md.strip() else prev
-                    if done.status == "passing" and not recheck(done.headline, done.proof_md, bundle):
-                        best = done  # resumed: it still passes today's checks
+                    if passes_today(done.status, done.problems, done.headline, done.proof_md, bundle):
+                        best = done  # resumed: it passes today's checks
                     continue
             try:
                 version = await self.write_version(bundle, key=key, pass_=k, prev=prev)

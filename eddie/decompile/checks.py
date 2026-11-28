@@ -169,14 +169,21 @@ def _fact(f: tuple[str, str]) -> str:
 
 
 MALFORMED_TAG = re.compile(r"\[\[(?!lean:)[^\]\n]{1,80}\]\]")
-# the two classic slips about where the zeros are: they lie ON the critical line, inside the strip
+# the two classic slips about where the zeros are: they lie ON the critical line, inside the strip. A clause that
+# says "except (possibly) on the critical line", "off the line" or "not non-vanishing" states it correctly, and a
+# match never crosses a comma or a semicolon into the next clause.
+_CLAUSE = r"(?:(?!\b(?:except|other than|apart from|off|outside|away from|zeros?)\b)[^.,;])"
 MISSTATEMENTS = (
-    (re.compile(r"\bnon-?vanishing\b[^.]{0,60}\bon the critical line\b|\bdoes not vanish\b[^.]{0,40}\bon the critical line\b|"
-                r"\bno zeros?\b[^.]{0,40}\bon the critical line\b", re.I),
+    (re.compile(rf"(?<!\bnot )(?<!n't )\bnon-?vanishing\b{_CLAUSE}{{0,60}}\bon the critical line\b|"
+                rf"\bdoes not vanish\b{_CLAUSE}{{0,40}}\bon the critical line\b|"
+                rf"\bno zeros?\b{_CLAUSE}{{0,40}}\bon the critical line\b", re.I),
      "puts the non-vanishing on the critical line; the zeros lie on it, and the non-vanishing is to its right"),
-    (re.compile(r"\bno zeros?\b[^.]{0,40}\b(?:in|within|inside) (?:the|this) (?:critical )?strip\b|"
-                r"\bcannot vanish\b[^.]{0,30}\b(?:in|within) (?:the|this) (?:critical )?strip\b|"
-                r"\bnon-?vanishing\b[^.]{0,30}\b(?:in|within|on) (?:the|this) (?:critical )?strip\b", re.I),
+    (re.compile(rf"\bno zeros?\b{_CLAUSE}{{0,40}}\b(?:in|within|inside) (?:the|this) (?:open )?(?:critical )?strip\b"
+                r"(?![^.;]{0,50}\b(?:except|other than|apart from|off the|outside the)\b)|"
+                rf"\bcannot vanish\b{_CLAUSE}{{0,30}}\b(?:in|within) (?:the|this) (?:open )?(?:critical )?strip\b"
+                r"(?![^.;]{0,50}\b(?:except|other than|apart from|off the|outside the)\b)|"
+                rf"(?<!\bnot )\bnon-?vanishing\b{_CLAUSE}{{0,30}}\b(?:in|within|on) (?:the|this) (?:open )?(?:critical )?strip\b"
+                r"(?![^.;]{0,50}\b(?:except|other than|apart from|off the|outside the)\b)", re.I),
      "says there are no zeros in the critical strip; the source puts them on the line Re(s) = 1/2 inside it"),
 )
 SAME_AS = re.compile(r"\b(?:the same as|same as the|as above|likewise|analogous(?:ly)? to)\b", re.I)

@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sqlite3
 import time
 from collections.abc import Iterator
@@ -362,6 +363,20 @@ def _version(r: sqlite3.Row) -> Version:
                    r["bundle_sha256"])
 
 
+# what a stored reply failed that no later check can revisit (recheck skips KaTeX, and cannot see a cut-off reply or
+# an overflowing prompt): a version with one of these problems is never shown, whatever today's checks say
+REPLY_PROBLEMS = re.compile(r"^(?:KaTeX cannot render|the KaTeX check did not run|the reply was cut off|the prompt \()")
+
+
+def passes_today(status: str, problems: list[str], headline: str | None, proof_md: str, bundle: Any) -> bool:
+    """Whether a stored version may be shown under today's checks. A passing version must still pass; a failed
+    one may, when every problem it was stored with came from a check rule (since corrected) and nothing about the
+    reply itself, and it passes every check today."""
+    if status == "failed" and (not problems or any(REPLY_PROBLEMS.match(p) for p in problems)):
+        return False
+    return not recheck(headline, proof_md, bundle)
+
+
 def recheck(headline: str | None, proof_md: str, bundle: Any) -> list[str]:
     """Today's problems with a stored version: every check but KaTeX, which it passed when it was stored.
 
@@ -387,8 +402,8 @@ def has_table(con: sqlite3.Connection, schema: str, table: str) -> bool:
 
 def _shown(con: sqlite3.Connection, schema: str, where: str, args: tuple, source: str | None) -> dict[str, dict[str, Any]]:
     """slug -> the version shown: Ember first, then gemma4, then mock; within a source the newest that
-    passes today's checks. A promoted row (statements-only bundle) carries the verdict frozen on the host
-    and is trusted as is: rechecking it against a reduced bundle would decide nothing."""
+    passes today's checks (`passes_today`). A promoted row (statements-only bundle) carries the verdict frozen
+    on the host and is trusted as is: rechecking it against a reduced bundle would decide nothing."""
     if not has_table(con, schema, "proof_chapters"):
         return {}
     cols = _columns_in(con, schema, "proof_chapters")
@@ -400,7 +415,8 @@ def _shown(con: sqlite3.Connection, schema: str, where: str, args: tuple, source
     extra = f" AND {src} = ?" if source else ""
     rows = con.execute(
         f"SELECT c.*{more}, b.bundle_json FROM {schema}.proof_chapters c "
-        f"JOIN {schema}.proof_bundles b ON b.sha256 = c.bundle_sha256 WHERE c.status = 'passing' AND {where}{extra}",
+        f"JOIN {schema}.proof_bundles b ON b.sha256 = c.bundle_sha256 WHERE c.status IN ('passing', 'failed') AND "
+        f"length(c.proof_md) > 0 AND {where}{extra}",
         args + ((source,) if extra else ())).fetchall()
     best: dict[str, dict[str, Any]] = {}
     ordered = sorted(rows, key=lambda r: (r["pillar_slug"], SOURCE_RANK.get(r["source"], 9), -r["version"]))
@@ -408,7 +424,8 @@ def _shown(con: sqlite3.Connection, schema: str, where: str, args: tuple, source
         slug = r["pillar_slug"]
         if slug in best:
             continue
-        if r["checked_verdict"] == "passing" or not recheck(r["headline"], r["proof_md"], json.loads(r["bundle_json"])):
+        if r["checked_verdict"] == "passing" or passes_today(r["status"], json.loads(r["problems"] or "[]"), r["headline"],
+                                                            r["proof_md"], json.loads(r["bundle_json"])):
             best[slug] = dict(r)
     return best
 
