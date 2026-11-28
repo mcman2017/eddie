@@ -21,11 +21,16 @@ export function ProofMap({ overview, selected, reveal, initialNode, onSelect }: 
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const engineRef = useRef<MapEngine | null>(null);
   const drag = useRef<{ x: number; y: number; moved: boolean; id: number } | null>(null);
+  // fingers on the canvas; with two of them the gesture is a pinch (zoom and pan), never a tap
+  const fingers = useRef(new Map<number, { x: number; y: number }>());
+  const pinch = useRef<{ d: number; x: number; y: number } | null>(null);
   const [ready, setReady] = useState(false);
   const [path, setPath] = useState<VNode[]>([]);
   const [hover, setHover] = useState<{ node: VNode; x: number; y: number } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [root, setRoot] = useState<MapPage["node"] | null>(null);
+  const pathRef = useRef<VNode[]>([]);
+  pathRef.current = path;
 
   useEffect(() => {
     let engine: MapEngine | null = null;
@@ -67,6 +72,20 @@ export function ProofMap({ overview, selected, reveal, initialNode, onSelect }: 
     if (ready) engineRef.current?.setSelected(selected);
   }, [selected, ready]);
 
+  // read-only, for the headless checks (scripts/verify_mobile.mjs): where the view is and what is under a point
+  useEffect(() => {
+    const engine = engineRef.current;
+    if (!ready || !engine) return;
+    (window as unknown as { __eddieMap?: unknown }).__eddieMap = {
+      frame: () => engine.frameState(),
+      path: () => pathRef.current.map((node) => node.label),
+      pick: (x: number, y: number) => {
+        const node = engine.pick(x, y);
+        return node ? { kind: node.kind, label: node.label } : null;
+      },
+    };
+  }, [ready]);
+
   useEffect(() => {
     const engine = engineRef.current;
     if (!engine || !ready || !reveal) return;
@@ -107,13 +126,37 @@ export function ProofMap({ overview, selected, reveal, initialNode, onSelect }: 
     return [e.clientX - box.left, e.clientY - box.top] as const;
   };
 
+  const spread = () => {
+    const [a, b] = [...fingers.current.values()];
+    return { d: Math.hypot(a.x - b.x, a.y - b.y), x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+  };
+
   const onPointerDown = (e: PointerEvent<HTMLCanvasElement>) => {
+    if (e.pointerType === "touch") fingers.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (fingers.current.size === 2) {
+      drag.current = null;
+      pinch.current = spread();
+      engineRef.current?.setHover(null);
+      setHover(null);
+      return;
+    }
     if (e.button === 0) drag.current = { x: e.clientX, y: e.clientY, moved: false, id: e.pointerId };
   };
 
   const onPointerMove = (e: PointerEvent<HTMLCanvasElement>) => {
     const engine = engineRef.current;
     if (!engine) return;
+    if (fingers.current.has(e.pointerId)) fingers.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    const p = pinch.current;
+    if (p && fingers.current.size >= 2) {
+      const now = spread();
+      const box = e.currentTarget.getBoundingClientRect();
+      if (p.d > 0 && now.d > 0) engine.zoomAt(now.x - box.left, now.y - box.top, now.d / p.d);
+      engine.panBy(now.x - p.x, now.y - p.y);
+      pinch.current = now;
+      return;
+    }
+    if (p) return; // one finger left after a pinch: nothing until it lifts
     const d = drag.current;
     if (d && e.buttons & 1) {
       const dx = e.clientX - d.x;
@@ -137,7 +180,13 @@ export function ProofMap({ overview, selected, reveal, initialNode, onSelect }: 
     setHover(node ? { node, x: sx, y: sy } : null);
   };
 
+  const lift = (e: PointerEvent<HTMLCanvasElement>) => {
+    fingers.current.delete(e.pointerId);
+    if (!fingers.current.size) pinch.current = null;
+  };
+
   const onPointerUp = (e: PointerEvent<HTMLCanvasElement>) => {
+    lift(e);
     const d = drag.current;
     drag.current = null;
     const engine = engineRef.current;
@@ -174,21 +223,31 @@ export function ProofMap({ overview, selected, reveal, initialNode, onSelect }: 
   const wrapHeight = wrapRef.current?.clientHeight ?? 0;
 
   return (
-    <section className="map" ref={wrapRef} aria-label="Proof map">
-      <canvas
-        ref={canvasRef}
-        tabIndex={0}
-        role="img"
-        aria-label="Dependency wheel: Main at the center, the proof's chapters around it in order, declarations inside"
-        onPointerDown={onPointerDown}
-        onPointerMove={onPointerMove}
-        onPointerUp={onPointerUp}
-        onPointerLeave={() => {
-          engineRef.current?.setHover(null);
-          setHover(null);
-        }}
-        onKeyDown={onKeyDown}
-      />
+    <section className="map" aria-label="Proof map">
+      {/* the canvas's own box (the whole stage on the desktop; a band of the page on a phone) sizes the engine */}
+      <div className="map-canvas" ref={wrapRef}>
+        <canvas
+          ref={canvasRef}
+          tabIndex={0}
+          role="img"
+          aria-label="Dependency wheel: Main at the center, the proof's chapters around it in order, declarations inside"
+          onPointerDown={onPointerDown}
+          onPointerMove={onPointerMove}
+          onPointerUp={onPointerUp}
+          onPointerCancel={(e) => {
+            lift(e);
+            drag.current = null;
+          }}
+          onPointerLeave={() => {
+            engineRef.current?.setHover(null);
+            setHover(null);
+          }}
+          onKeyDown={onKeyDown}
+        />
+        {hover && (
+          <Tooltip node={hover.node} x={hover.x} y={hover.y} flipX={hover.x > wrapWidth - 360} flipY={hover.y > wrapHeight - 150} />
+        )}
+      </div>
       <nav className="crumbs" aria-label="Where you are">
         {path.map((node, i) => (
           <span key={node.key} className="crumb">
@@ -227,10 +286,10 @@ export function ProofMap({ overview, selected, reveal, initialNode, onSelect }: 
           {seedOnly && " Witnesses shown so far are local seed data, not Ember output."}
         </p>
       </div>
-      <p className="map-hint">Scroll to zoom, drag to pan, click a part to enter it, Esc to step out</p>
-      {hover && (
-        <Tooltip node={hover.node} x={hover.x} y={hover.y} flipX={hover.x > wrapWidth - 360} flipY={hover.y > wrapHeight - 150} />
-      )}
+      <p className="map-hint">
+        <span className="hint-mouse">Scroll to zoom, drag to pan, click a part to enter it, Esc to step out</span>
+        <span className="hint-touch">Drag to pan, pinch to zoom, tap a part to enter it, tap outside the parts to step out</span>
+      </p>
       {error && (
         <p className="map-error" role="alert">
           {error.includes("cone not built")

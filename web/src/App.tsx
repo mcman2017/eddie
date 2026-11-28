@@ -1,7 +1,8 @@
-import { Suspense, lazy, useCallback, useEffect, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
 import { api, type ChapterSummary, type Overview } from "./api";
 import { ChapterGuide } from "./ChapterGuide";
 import { Inspector } from "./Inspector";
+import { scrollMotion, useCompactLayout } from "./layout";
 import { ProofMap } from "./ProofMap";
 import { routeFlag, routeNumber, routeText, writeRoute } from "./route";
 import { TopBar } from "./TopBar";
@@ -19,6 +20,11 @@ type Panel = "guide" | "inspector";
  * With #cinema the stage is laid out for capture: the top bar and the view fill the frame, and
  * the right panel is a drawer that stays away until a chapter is opened (by a beacon, or by the
  * visual tour when it reaches the summit).
+ *
+ * On a phone or a tablet (layout.ts) the page is one scroll instead: the view at a bounded height
+ * with its controls below it, then the panel, whose tabs stay at the top while you read. The panel
+ * is then out of sight while you use the view, so a chapter or a declaration opened from the view
+ * raises a pill that says where it went.
  */
 export function App() {
   const [overview, setOverview] = useState<Overview | null>(null);
@@ -33,6 +39,15 @@ export function App() {
   const [initialNode, setInitialNode] = useState<number | null>(null);
   const [cinema, setCinema] = useState(() => routeFlag("cinema"));
   const [drawer, setDrawer] = useState(() => !!routeText("chapter"));
+  const compact = useCompactLayout(cinema);
+  const [hint, setHint] = useState<string | null>(null);
+  const hintAt = useRef(0);
+  const viewsRef = useRef<HTMLDivElement>(null);
+  const sideRef = useRef<HTMLElement>(null);
+  const compactRef = useRef(compact);
+  compactRef.current = compact;
+  const chaptersRef = useRef(chapters);
+  chaptersRef.current = chapters;
 
   useEffect(() => {
     const onHash = () => setCinema(routeFlag("cinema"));
@@ -60,6 +75,27 @@ export function App() {
       .catch(() => setChapters([]));
   }, []);
 
+  /**
+   * The compact page, as the panel's content is about to change: from the view, with the panel below
+   * the screen, a pill says where it went; from inside the panel, scrolled into it, its top comes
+   * back into view, so a new chapter or declaration is read from its head. This runs before React
+   * swaps the content (the panel keeps at least a screen's height meanwhile, so nothing is clamped).
+   */
+  const follow = useCallback((label: string) => {
+    const side = sideRef.current;
+    if (!compactRef.current || !side) return;
+    const top = side.getBoundingClientRect().top;
+    if (top > window.innerHeight - 48) {
+      hintAt.current = performance.now();
+      setHint(label);
+    } else if (top < 0) side.scrollIntoView({ block: "start" });
+  }, []);
+
+  const chapterLabel = (slug: string | null) => {
+    const c = chaptersRef.current.find((x) => x.slug === slug);
+    return c ? `Chapter ${c.chapter}: ${c.title.split(" · ").pop()}` : "All chapters";
+  };
+
   const show = useCallback((next: View) => {
     setView(next);
     setVisited((v) => ({ ...v, [next]: true }));
@@ -71,18 +107,57 @@ export function App() {
     setPanel("inspector");
     writeRoute({ decl: declId });
     if (fly) setReveal({ declId, nonce: performance.now() });
-  }, []);
+    follow("The declaration");
+  }, [follow]);
 
   const openChapter = useCallback((slug: string | null) => {
     setChapter(slug);
     setPanel("guide");
     setDrawer(slug != null);
     writeRoute({ chapter: slug });
-  }, []);
+    follow(chapterLabel(slug));
+  }, [follow]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const showPanel = (next: Panel) => {
+    setPanel(next);
+    follow(next === "guide" ? chapterLabel(chapter) : "The declaration");
+  };
+
+  // a link to a chapter, opened on a phone: the chapter is below the view, so say so once
+  const greeted = useRef(false);
+  useEffect(() => {
+    if (greeted.current || !chapters.length) return;
+    greeted.current = true;
+    const slug = routeText("chapter");
+    if (slug) follow(chapterLabel(slug));
+  }, [chapters, follow]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // the pill goes after a while on its own: it has said where the chapter went, and it covers the view
+  useEffect(() => {
+    if (!hint) return;
+    const timer = window.setTimeout(() => setHint(null), 8000);
+    return () => window.clearTimeout(timer);
+  }, [hint]);
+
+  // the pill goes once the panel is in view (or the page is no longer compact)
+  useEffect(() => {
+    const side = sideRef.current;
+    if (!hint) return;
+    if (!compact || !side) {
+      setHint(null);
+      return;
+    }
+    const observer = new IntersectionObserver(([entry]) => entry.isIntersecting && setHint(null), { rootMargin: "0px 0px -48px 0px" });
+    observer.observe(side);
+    return () => observer.disconnect();
+  }, [compact, hint]);
 
   // a take starts with the drawer away; it comes back when the tour opens the last chapter
   const onTouring = useCallback((running: boolean) => {
-    if (running) setDrawer(false);
+    if (running) {
+      setDrawer(false);
+      setHint(null);
+    }
   }, []);
 
   useEffect(() => {
@@ -106,11 +181,22 @@ export function App() {
     return () => window.removeEventListener("keydown", onKey);
   }, [panel, chapter, chapters, openChapter, cinema, drawer]);
 
+  const tabs = (
+    <div className="side-tabs" role="tablist" aria-label="Panel">
+      <button type="button" role="tab" aria-selected={panel === "guide"} onClick={() => showPanel("guide")}>
+        Chapter guide
+      </button>
+      <button type="button" role="tab" aria-selected={panel === "inspector"} onClick={() => showPanel("inspector")}>
+        Declaration
+      </button>
+    </div>
+  );
+
   return (
-    <div className={`app${cinema ? " app-cinema" : ""}${cinema && drawer ? " drawer-open" : ""}`}>
+    <div className={`app${cinema ? " app-cinema" : ""}${cinema && drawer ? " drawer-open" : ""}${compact ? " app-compact" : ""}`}>
       <TopBar overview={overview} />
       <main className="stage">
-        <div className="views">
+        <div className="views" ref={viewsRef}>
           <div className="view-tabs" role="tablist" aria-label="View">
             <button type="button" role="tab" aria-selected={view === "strip"} onClick={() => show("strip")}>
               3D Critical Strip &amp; Wave
@@ -122,7 +208,7 @@ export function App() {
           <div className={`view ${view === "strip" ? "" : "view-off"}`} inert={view !== "strip"}>
             {visited.strip && (
               <Suspense fallback={<section className="map map-empty"><p>Loading the 3D view…</p></section>}>
-                <StripView active={view === "strip"} chapter={chapter} onChapter={openChapter} cinema={cinema} onTouring={onTouring} />
+                <StripView active={view === "strip"} chapter={chapter} onChapter={openChapter} cinema={cinema} compact={compact} onTouring={onTouring} />
               </Suspense>
             )}
           </div>
@@ -143,15 +229,18 @@ export function App() {
               ))}
           </div>
         </div>
-        <aside className="side" aria-label={panel === "guide" ? "Chapter guide" : "Theorem inspector"} inert={cinema && !drawer}>
-          <div className="side-tabs" role="tablist" aria-label="Panel">
-            <button type="button" role="tab" aria-selected={panel === "guide"} onClick={() => setPanel("guide")}>
-              Chapter guide
-            </button>
-            <button type="button" role="tab" aria-selected={panel === "inspector"} onClick={() => setPanel("inspector")}>
-              Declaration
-            </button>
-          </div>
+        <aside className="side" ref={sideRef} aria-label={panel === "guide" ? "Chapter guide" : "Theorem inspector"} inert={cinema && !drawer}>
+          {compact ? (
+            <div className="side-bar">
+              {tabs}
+              <button type="button" className="side-back" data-testid="back-to-view"
+                onClick={() => viewsRef.current?.scrollIntoView({ block: "start", behavior: scrollMotion() })}>
+                <span aria-hidden="true">↑</span> {view === "strip" ? "3D view" : "Wheel"}
+              </button>
+            </div>
+          ) : (
+            tabs
+          )}
           {panel === "guide" ? (
             <div className="side-body">
               <ChapterGuide slug={chapter} chapters={chapters} onChapter={openChapter} onSelectDecl={(id) => select(id, view === "wheel")} />
@@ -161,6 +250,21 @@ export function App() {
           )}
         </aside>
       </main>
+      {compact && hint && (
+        <button type="button" className="jump-hint" data-testid="jump-hint" aria-label={`${hint}: read it below`}
+          onClick={() => {
+            // A tap that opens a chapter ends before the browser sends its click, and the pill can
+            // appear under that finger: a click in the pill's first moments is the same tap.
+            if (performance.now() - hintAt.current < 450) return;
+            sideRef.current?.scrollIntoView({ block: "start", behavior: scrollMotion() });
+            setHint(null);
+          }}>
+          <span className="jump-text">{hint}</span>
+          <span className="jump-go" aria-hidden="true">
+            Read ↓
+          </span>
+        </button>
+      )}
     </div>
   );
 }

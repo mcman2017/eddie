@@ -352,6 +352,11 @@ export class MapEngine {
     this.flyTo(path.length > 1 ? path[path.length - 2] : this.root);
   }
 
+  /** Where the view is: its scale and the world point at the centre (read by the headless checks). */
+  frameState(): { scale: number; x: number; y: number } {
+    return { scale: this.frame.scale, x: this.frame.x, y: this.frame.y };
+  }
+
   zoomAt(sx: number, sy: number, factor: number): void {
     this.anim = null;
     const [wx, wy] = toWorld(this.frame, this.width, this.height, sx, sy);
