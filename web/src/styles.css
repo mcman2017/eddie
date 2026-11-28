@@ -252,6 +252,12 @@ pre {
   overflow: hidden;
 }
 
+/* the canvas's own box: the whole stage here, a band of the page on the compact page (compact.css) */
+.map-canvas {
+  position: absolute;
+  inset: 0;
+}
+
 .map canvas {
   position: absolute;
   inset: 0;
@@ -971,44 +977,7 @@ pre {
   }
 }
 
-@media (max-width: 1100px) {
-  .app {
-    height: auto;
-    grid-template-rows: auto auto;
-  }
-  .views {
-    min-height: 64vh;
-  }
-  .side {
-    border-left: 0;
-    border-top: 1px solid var(--hair);
-  }
-  .topbar {
-    flex-wrap: wrap;
-    height: auto;
-    padding: 12px 18px;
-    gap: 12px 24px;
-    white-space: normal;
-  }
-  .stage {
-    grid-template-columns: 1fr;
-    grid-template-rows: 64vh auto;
-  }
-  .inspector {
-    border-left: 0;
-    border-top: 1px solid var(--hair);
-  }
-  .search {
-    width: calc(100% - 36px);
-  }
-  .crumbs {
-    top: 64px;
-    right: 18px;
-  }
-  .map-hint {
-    display: none;
-  }
-}
+/* phones, tablets and windows up to 1100px wide get the compact page: compact.css */
 
 @media (prefers-reduced-motion: reduce) {
   * {

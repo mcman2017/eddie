@@ -902,3 +902,237 @@
   padding: 0 8px;
   font-size: 12px;
 }
+
+/* --- the compact page (phones and tablets, web/src/layout.ts) ------------------------------------
+   One column under the view. The canvas keeps --canvas-h at the very top of the section, so the
+   pins, the hover card and the readout keep their canvas coordinates; every control follows in
+   the flow (two columns from 700px). These rules come last in this file, which loads after
+   compact.css, so they also win any tie with the desktop rules above. */
+
+.app-compact .strip {
+  position: relative;
+  inset: auto;
+  overflow: visible;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-areas: "canvas" "hint" "caption" "shots" "console" "card" "film" "legend";
+  gap: 10px;
+  padding: 0 12px 16px;
+}
+
+.app-compact .strip-host {
+  position: relative;
+  inset: auto;
+  grid-area: canvas;
+  height: var(--canvas-h);
+  margin: 0 -12px;
+}
+
+.app-compact .strip-labels,
+.app-compact .strip-empty {
+  inset: auto;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: var(--canvas-h);
+}
+
+.app-compact .strip-hint {
+  grid-area: hint;
+  margin: -2px 0 0;
+  font-size: 13px;
+  line-height: 1.4;
+  color: var(--ink-3);
+}
+
+.app-compact .strip-caption {
+  grid-area: caption;
+  position: static;
+  max-width: none;
+}
+
+.app-compact .strip-shots {
+  grid-area: shots;
+  position: static;
+  width: auto;
+  align-content: start;
+  gap: 8px;
+}
+
+.app-compact .tour-row .tour-play {
+  min-height: 46px;
+  font-size: 15px;
+}
+
+.app-compact .tour-row .tour-sound {
+  min-width: 96px;
+  justify-content: center;
+  font-size: 13.5px;
+}
+
+.app-compact .shot-list button {
+  min-height: 44px;
+  padding: 9px 14px;
+  font-size: 15px;
+  white-space: normal;
+}
+
+.app-compact .shot-extras button {
+  min-height: 44px;
+  font-size: 14px;
+}
+
+.app-compact .strip-console {
+  grid-area: console;
+  position: static;
+  left: auto;
+  bottom: auto;
+  transform: none;
+  justify-items: stretch;
+  align-content: start;
+  gap: 12px;
+  padding: 12px;
+  white-space: normal;
+}
+
+/* the two surfaces side by side, the blend slider across under them */
+.app-compact .strip-mode {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  grid-template-areas: "zeta wave" "blend blend";
+  gap: 8px;
+  border: 0;
+  overflow: visible;
+}
+
+.app-compact .strip-mode button {
+  min-height: 44px;
+  padding: 8px 10px;
+  border: 1px solid var(--hair-strong);
+  border-radius: 8px;
+  font-size: 14.5px;
+  line-height: 1.25;
+}
+
+.app-compact .strip-mode button:first-child {
+  grid-area: zeta;
+}
+
+.app-compact .strip-mode button:last-child {
+  grid-area: wave;
+}
+
+.app-compact .strip-mode input {
+  grid-area: blend;
+  width: 100%;
+  height: 28px;
+  margin: 0;
+}
+
+.app-compact .strip-wave {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 12px;
+}
+
+.app-compact .strip-bands input {
+  width: 100%;
+  height: 28px;
+}
+
+.app-compact .strip-wave .segmented {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  width: 100%;
+}
+
+.app-compact .strip-wave .segmented button {
+  min-height: 44px;
+  padding: 6px 4px;
+  font-size: 13px;
+  line-height: 1.25;
+}
+
+.app-compact .strip-actions {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 8px;
+}
+
+.app-compact .strip-actions .play,
+.app-compact .strip-toggle {
+  min-height: 44px;
+  padding: 8px 10px;
+  font-size: 15px;
+  white-space: nowrap;
+}
+
+.app-compact .strip-hud {
+  min-height: 0;
+}
+
+.app-compact .strip-card {
+  grid-area: card;
+  position: static;
+  width: auto;
+  max-height: none;
+  overflow: visible;
+}
+
+.app-compact .film-card,
+.app-compact .film-pill {
+  grid-area: film;
+  position: static;
+  width: auto;
+  align-self: start;
+}
+
+.app-compact .film-caption {
+  padding: 9px 12px 10px;
+  font-size: 13px;
+}
+
+.app-compact .strip-legend {
+  grid-area: legend;
+  position: static;
+  width: auto;
+  align-self: start;
+  gap: 8px;
+  font-size: 13px;
+}
+
+.app-compact .legend-acts {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 4px 12px;
+}
+
+/* the readout a tap asks for, along the bottom of the canvas */
+.app-compact .strip .tooltip {
+  left: 8px;
+  right: 8px;
+  top: calc(var(--canvas-h) - 8px);
+  max-width: none;
+  transform: translateY(-100%);
+}
+
+/* A finger is wider than a pin's 26px disc, and pins crowd: on a touch screen a tap goes to the
+   canvas, which opens the nearest drawn disc within reach (StripEngine.pinAt), not whichever pin
+   happens to be painted on top. The labels stay buttons for the keyboard and screen readers. */
+@media (pointer: coarse) {
+  .app-compact .beacon-label {
+    pointer-events: none;
+  }
+}
+
+/* the lightbox leaves room for its header, so an upright or a sideways phone shows all of it */
+.app-compact .film-modal {
+  width: min(calc(100vw - 16px), calc((100svh - 96px) * 16 / 9));
+}
+
+@media (min-width: 700px) {
+  .app-compact .strip {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    grid-template-areas: "canvas canvas" "hint hint" "caption caption" "shots console" "card card" "film legend";
+    column-gap: 14px;
+  }
+}
