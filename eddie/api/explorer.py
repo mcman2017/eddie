@@ -44,10 +44,11 @@ class ExplorerData:
         self.artifact_dir = _env_path("EDDIE_ARTIFACT_DIR", data / "artifacts")
         self.plan = _env_path("EDDIE_WORK_PLAN", data / "index" / "work_plan.json")
         self.landscape = _env_path("EDDIE_LANDSCAPE_DIR", data / "index" / "landscape")
-        # decompiled proof chapters: a preview database (EDDIE_PROOF_DB, never shipped) or, once
-        # promoted, the proof_chapters table of the artifacts database
+        # decompiled proof chapters and their summary: a preview database (EDDIE_PROOF_DB, never shipped), else
+        # the public proof database `decompile promote` writes (Ember rows only, statements only). The canonical
+        # artifacts database is never read for proofs.
         proof = os.environ.get("EDDIE_PROOF_DB")
-        self.proof_db = Path(proof) if proof else None
+        self.proof_db = Path(proof) if proof else data / "state" / "proof_public.sqlite"
         self._lock = threading.Lock()
         self._cache: dict[str, tuple[Any, Any]] = {}
 
@@ -76,11 +77,18 @@ class ExplorerData:
         return self.artifacts_db.exists()
 
     def proof_schema(self) -> str | None:
-        """Where proof chapters are read from: the preview database when EDDIE_PROOF_DB names one, else
-        the artifacts database (the table exists there only once chapters are promoted)."""
-        if self.proof_db is not None:
-            return "proof" if self.proof_db.exists() else None
-        return "art" if self.has_artifacts() else None
+        """Where proof chapters are read from (attached as `proof`): the preview database when
+        EDDIE_PROOF_DB names one, else the promoted public one; None when there is neither."""
+        return "proof" if self.proof_db is not None and self.proof_db.exists() else None
+
+    def shown(self, con: sqlite3.Connection) -> dict[str, dict[str, Any]]:
+        """slug -> the proof chapter version shown (Ember first), cached on the proof database's real
+        path and mtime: choosing rechecks every passing version against today's checks."""
+        from eddie.decompile.store import shown_versions
+
+        if self.proof_schema() is None:
+            return {}
+        return self.cached("proof_shown", self._mtime(self.proof_db), lambda: shown_versions(con, "proof"))
 
     def _mtime(self, *files: Path) -> tuple:
         """Cache key: each file's real path and mtime. In the pod the data sits behind an atomically
@@ -148,19 +156,24 @@ class ExplorerData:
 
 
 def has_table(con: sqlite3.Connection, schema: str, table: str) -> bool:
-    return con.execute(f"SELECT 1 FROM {schema}.sqlite_master WHERE type = 'table' AND name = ?", (table,)).fetchone() is not None
+    try:
+        return con.execute(f"SELECT 1 FROM {schema}.sqlite_master WHERE type = 'table' AND name = ?",
+                           (table,)).fetchone() is not None
+    except sqlite3.OperationalError:  # the schema is not attached
+        return False
 
 
-def receipts(con: sqlite3.Connection, call_ids: list[str | None]) -> dict[str, dict[str, Any]]:
-    """call_id -> the display receipt of the model call that produced a row (schema 2 only)."""
+def receipts(con: sqlite3.Connection, call_ids: list[str | None], schema: str = "art") -> dict[str, dict[str, Any]]:
+    """call_id -> the display receipt of the model call that produced a row (schema 2 only). Proof rows
+    keep theirs beside them: the preview's own `ember_calls`, or the public copies rebuilt from the ledger."""
     ids = sorted({c for c in call_ids if c})
-    if not ids or not has_table(con, "art", "ember_calls"):
+    if not ids or not has_table(con, schema, "ember_calls"):
         return {}
     marks = ", ".join("?" for _ in ids)
     out = {}
     for r in con.execute(
         f"SELECT call_id, backend, region, effort, response_id, status, input_tokens, cached_tokens, output_tokens, "
-        f"reasoning_tokens, cost_nano, shadow_nano, latency_ms FROM art.ember_calls WHERE call_id IN ({marks})", ids,
+        f"reasoning_tokens, cost_nano, shadow_nano, latency_ms FROM {schema}.ember_calls WHERE call_id IN ({marks})", ids,
     ):
         row = dict(r)
         row["cost_usd"] = round((row.pop("cost_nano") or 0) / 1e9, 9)
@@ -449,6 +462,9 @@ def create_router() -> APIRouter:
         return dict(row) if row else {"region": None}
 
     register_atlas(router, data)
+    from eddie.api.summary import register as register_summary
+
+    register_summary(router, data)
     register_media(router)
     return router
 

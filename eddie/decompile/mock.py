@@ -70,8 +70,49 @@ def _conditions(entries: dict[str, tuple[str, str]], name: str) -> str:
     return f" Its conditions: {', '.join(parts)}." if parts else ""
 
 
+def _audit(text: str) -> str:
+    names = re.findall(r"^\[L\d+\] \w+ (\S+)", text, re.M)[:3] or ["mock.missing"]
+    bullets = "\n".join(f"- [[lean:{n}]] faithful: [mock] the statement was read against its Lean source." for n in names)
+    return f"VERDICT: faithful\n\n## Notes\n\n{bullets}"
+
+
+def _example(text: str) -> str:
+    names = re.findall(r"^\[L\d+\] \w+ (\S+)", text, re.M) or ["mock.missing"]
+    return (f"EXAMPLE: [mock] the first zero on the critical line\n\n## Setting\n\n[mock] We illustrate "
+            f"[[lean:{names[0]}]] at the first nontrivial zero. {_filler(60)}\n\n## Worked steps\n\n"
+            "1. [mock] Eddie's table gives $\\gamma_1 = 14.134725$, so $\\rho_1 = \\tfrac{1}{2} + 14.134725\\,i$.\n"
+            "2. [mock] Its real part is $\\operatorname{Re}(\\rho_1) = \\tfrac{1}{2}$, and $s = -2(n+1)$ never equals "
+            "$\\rho_1$, so the trivial zeros play no part.\n"
+            f"3. [mock] {_filler(60)}\n\n## What it shows\n\n[mock] An illustration, not part of the formal proof. "
+            f"{_filler(60)}")
+
+
+def _summary(text: str) -> str:
+    chapters = re.findall(r"^CHAPTER (\d+) of (\d+) · [^\n]* · ([^\n]+)\n(?:.*?\n)*?BUILDS ON: ([^\n]*)", text, re.M)
+    names = re.search(r"^NAMES YOU MAY TAG: (.*)$", text, re.M)
+    first = (names.group(1).split(", ")[0] if names and names.group(1).strip() else None)
+    steps = []
+    for c, _n, title, builds in chapters:
+        uses = re.findall(r"Chapter (\d+)", builds)[:1]
+        tag = f" [[lean:{first}]]" if first and int(c) == len(chapters) else ""
+        steps.append(f"## Step {c} · Chapter {c}: {title}\n\n[mock] Chapter {c} stands here.{tag} {_filler(30)}\n"
+                     f"Uses: {', '.join(f'Chapter {u}' for u in uses) or 'none'}")
+    arc = f"[mock] The arc of the proof, from its foundations to the final theorem. {_filler(160)}"
+    outlook = f"[mock] What the final theorems state, and the areas the chapters join on the way. {_filler(90)}"
+    return f"TITLE: [mock] the proof in {len(chapters)} steps\n\n## The arc\n\n{arc}\n\n" + "\n\n".join(steps) + \
+        f"\n\n## Where the reduction leads\n\n{outlook}"
+
+
 def respond(body: dict[str, Any]) -> str:
     text = _user_text(body)
+    marker = (body.get("instructions") or "").split(" ", 1)[0]
+    if marker == "EDDIE-DECOMPILE-AUDIT":
+        return _audit(text)
+    if marker == "EDDIE-DECOMPILE-EXAMPLE":
+        out = _example(text)
+        return ("## Review\n\n- [mock] checked.\n\n" + out) if "· refine" in (body.get("instructions") or "") else out
+    if marker == "EDDIE-DECOMPILE-SUMMARY":
+        return _summary(text)
     names = re.findall(r"^\[L\d+\] \w+ (\S+)", text, re.M) or ["mock.missing"]
     first, second = names[0], names[min(1, len(names) - 1)]
     entries = _entries(text)

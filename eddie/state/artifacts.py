@@ -495,6 +495,12 @@ class ArtifactStore:
                  time.time(), step_key),
             )
 
+    def set_attempts(self, step_key: str, attempts: int, *, con: sqlite3.Connection | None = None) -> None:
+        """Raise a step's attempt counter (never lower it): the ledger knew of attempts this database did not."""
+        with self._use(con) as c:
+            c.execute("UPDATE pipeline_steps SET attempts = MAX(attempts, ?), updated_at = ? WHERE step_key = ?",
+                      (attempts, time.time(), step_key))
+
     def add_attempt(self, *, decl_full_name: str, attempt: int, origin: str, outcome: str, source: str,
                     effort: str | None = None, title: str | None = None, caption: str | None = None,
                     relation: str | None = None, python_source: str | None = None, stderr_tail: str | None = None,

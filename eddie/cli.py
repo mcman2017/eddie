@@ -7,7 +7,7 @@
     python -m eddie.cli cone build|stats, plan-budget, build-landscape, seed-demo
     python -m eddie.cli [--run-cap-usd X] run-ember --phase calibrate|full-atlas [--dry-run]
     python -m eddie.cli run-ember status|audit
-    python -m eddie.cli decompile bundle|run|show|report|estimate|mathlib-fetch
+    python -m eddie.cli decompile bundle|run|show|products|report|estimate|promote|mathlib-fetch
 """
 
 from __future__ import annotations
@@ -692,12 +692,59 @@ def cmd_decompile_bundle(args: argparse.Namespace) -> int:
     return 0
 
 
+def _products(raw: str | None) -> tuple[str, ...] | None:
+    from eddie.decompile.run import PRODUCTS
+
+    if not raw or raw.strip().lower() == "all":
+        return None
+    picked = tuple(dict.fromkeys(x.strip().lower() for x in raw.split(",") if x.strip()))
+    bad = [x for x in picked if x not in PRODUCTS]
+    if bad:
+        raise ConfigError(f"--products takes {', '.join(PRODUCTS)} (or all), not {bad[0]!r}")
+    return tuple(x for x in PRODUCTS if x in picked)
+
+
+def _decompile_dry_run(args: argparse.Namespace, provider: str, db: Path, opts: Any) -> int:
+    """$0: the per-product forecast. No gateway, no governor (a billable one registers a run in the real
+    ledger), no key, and the preview database is opened read-only."""
+    from dataclasses import replace as _replace
+
+    from eddie.config import DEFAULT_RUN_CAP_USD
+    from eddie.decompile.estimate import forecast_products, render_products
+    from eddie.decompile.provider import BACKEND_FOR
+    from eddie.decompile.run import products_for
+
+    settings = load_settings()
+    settings = _replace(settings, backend=BACKEND_FOR[provider], allow_live_ember=False)
+    cap = parse_usd(args.max_spend_usd, name="--max-spend-usd") if args.max_spend_usd else DEFAULT_RUN_CAP_USD
+    fc = forecast_products(settings, provider=provider, chapters=opts.chapters, passes=opts.passes,
+                           products=products_for(opts), r3_fix=opts.r3_fix, db=db, cap_nano=usd_to_nano(cap),
+                           profile=opts.profile)
+    for line in render_products(fc):
+        _out(line)
+    return 0 if (provider != "ember" or fc.fits) else 3
+
+
 def cmd_decompile_run(args: argparse.Namespace) -> int:
     from eddie.decompile.provider import check_lock, ledger_snapshot, resolve_provider, settings_for
     from eddie.llm.transport import key_is_held
     from eddie.pipeline.orchestrator import RunOptions, StopRun, run
 
     provider = resolve_provider(args.provider, os.environ)
+    if args.provider and args.provider.strip().lower() == "local":
+        _out("note: --provider local is now called gemma4")
+    db = Path(args.db).expanduser()
+    if not 1 <= args.passes <= 6:
+        raise ConfigError("--passes must be within 1..6")
+    if args.max_minutes is not None and not 0 < args.max_minutes <= 240:
+        raise ConfigError("--max-minutes must be within (0, 240]")
+    if args.r3_fix not in (0, 1):
+        raise ConfigError("--r3-fix must be 0 or 1 (a fix round is never repeated)")
+    opts = RunOptions(phase="decompile", concurrency=1, db=db, chapters=_chapter_list(args.chapters), passes=args.passes,
+                      provider=provider, profile=args.profile, katex=not args.no_katex, max_calls=args.max_calls,
+                      max_minutes=args.max_minutes, products=_products(args.products), r3_fix=args.r3_fix)
+    if args.dry_run:
+        return _decompile_dry_run(args, provider, db, opts)
     check_lock(provider, os.environ, key_held=key_is_held())
     if provider == "ember":
         if args.max_spend_usd is None:
@@ -707,30 +754,25 @@ def cmd_decompile_run(args: argparse.Namespace) -> int:
     elif args.max_spend_usd is not None:
         _out("note: --max-spend-usd applies to --provider ember only; this run costs $0")
     settings = settings_for(_settings(args), provider)
-    db = Path(args.db).expanduser()
     canonical = settings.data_dir / "state" / "eddie_artifacts.sqlite"
     if db.resolve() == canonical.resolve():
         raise ConfigError("refusing to write proof chapters into the canonical eddie_artifacts.sqlite: use a preview "
                           "database such as data/state/proof_preview.sqlite")
-    if not 1 <= args.passes <= 6:
-        raise ConfigError("--passes must be within 1..6")
     if args.no_katex and provider != "mock":
         raise ConfigError("--no-katex is for mock rehearsals only: real chapters must pass the KaTeX check")
-    if args.max_minutes is not None and not 0 < args.max_minutes <= 240:
-        raise ConfigError("--max-minutes must be within (0, 240]")
-    opts = RunOptions(phase="decompile", concurrency=1, db=db, chapters=_chapter_list(args.chapters), passes=args.passes,
-                      provider=provider, profile=args.profile, katex=not args.no_katex, max_calls=args.max_calls,
-                      max_minutes=args.max_minutes)
     if provider == "ember":
-        from eddie.decompile.estimate import estimate, render, scenarios
+        from eddie.decompile.estimate import forecast_products, render_products
+        from eddie.decompile.run import products_for
 
-        est = estimate(settings, chapters=opts.chapters, max_passes=opts.passes, local_db=db)
-        for line in render(est, opts.passes):
+        fc = forecast_products(settings, provider=provider, chapters=opts.chapters, passes=opts.passes,
+                               products=products_for(opts), r3_fix=opts.r3_fix, db=db, cap_nano=settings.run_cap_nano,
+                               profile=opts.profile)
+        for line in render_products(fc):
             _out(line)
-        expected = scenarios(est, opts.passes)[opts.passes - 1]["expected_with_retries_nano"]
-        if expected > settings.run_cap_nano:
-            raise ConfigError(f"the expected cost {format_usd(expected)} exceeds --max-spend-usd "
-                              f"{format_usd(settings.run_cap_nano)}; raise it or run fewer chapters or passes")
+        if not fc.fits:
+            raise ConfigError(f"the expected cost {format_usd(fc.expected_with_retries_nano)} (with the retry allowance) "
+                              f"exceeds what the decompile phase has left ({format_usd(fc.remaining_nano)}); raise "
+                              "--max-spend-usd (it counts the phase's earlier spend) or run fewer chapters or products")
     before = ledger_snapshot(settings)
     try:
         summary = run(settings, opts, log=_out)
@@ -740,6 +782,9 @@ def cmd_decompile_run(args: argparse.Namespace) -> int:
     after = ledger_snapshot(settings)
     cost = format_usd(summary.cost_nano) if provider == "ember" else "$0 (shadow-priced only)"
     _out(f"decompile ({provider}): {summary.calls} calls, {cost}; preview database {db}")
+    for kind, counts in sorted(summary.steps.items()):
+        if kind != "call":
+            _out(f"  {kind:<10} " + ", ".join(f"{n} {st}" for st, n in sorted(counts.items())))
     for note in summary.notes:
         _out(f"  {note}")
     if summary.stopped:
@@ -863,6 +908,61 @@ def cmd_decompile_report(args: argparse.Namespace) -> int:
     for path in write_reports(db, list(chapters), Path(args.out).expanduser(),
                               artifacts_db=settings.data_dir / "state" / "eddie_artifacts.sqlite"):
         _out(f"wrote {path}")
+    return 0
+
+
+def cmd_decompile_promote(args: argparse.Namespace) -> int:
+    from eddie.decompile.promote import PromoteError, promote
+
+    settings = load_settings()
+    preview = Path(args.src).expanduser()
+    try:
+        info = promote(settings, preview, out=Path(args.out).expanduser() if args.out else None, log=_out)
+    except PromoteError as exc:
+        raise ConfigError(str(exc)) from exc
+    _out(f"promoted {info['chapters']} Ember chapters, {info['audits']} R3 audits, {info['examples']} worked examples"
+         + (f" and summary version {info['summary']}" if info["summary"] else " (no summary)") + f" -> {info['path']}")
+    _out("  statements only; receipts rebuilt from the ledger; the next `release build` ships it")
+    return 0
+
+
+def cmd_decompile_products(args: argparse.Namespace) -> int:
+    """The audits, worked examples and summaries in a preview database."""
+    import sqlite3
+
+    db = Path(args.db).expanduser()
+    if not db.exists():
+        raise ConfigError(f"no preview database at {db}")
+    con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+    con.row_factory = sqlite3.Row
+    try:
+        tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        if "proof_audits" in tables:
+            _out("R3 audits")
+            for r in con.execute("SELECT * FROM proof_audits ORDER BY chapter, id"):
+                _out(f"  ch {r['chapter']:>2} v{r['chapter_version']:<3} round {r['round']} {r['status']:<8} {r['source']:<7} "
+                     f"{r['verdict'] or '-':<11} {len(json.loads(r['items']))} items, {len(json.loads(r['problems']))} problems")
+                if args.text and r["status"] == "passing":
+                    for line in (r["notes_md"] or "").splitlines():
+                        _out(f"      {line}")
+        if "proof_examples" in tables:
+            _out("worked examples")
+            for r in con.execute("SELECT * FROM proof_examples ORDER BY chapter, id"):
+                _out(f"  ch {r['chapter']:>2} v{r['chapter_version']:<3} {r['status']:<8} {r['source']:<7} {r['title'] or ''}")
+                for p_ in json.loads(r["problems"])[:4]:
+                    _out(f"      PROBLEM  {p_}")
+                if args.text and r["status"] == "passing":
+                    for line in (r["example_md"] or "").splitlines():
+                        _out(f"      {line}")
+        if "proof_summaries" in tables:
+            _out("summaries")
+            for r in con.execute("SELECT * FROM proof_summaries ORDER BY version"):
+                _out(f"  v{r['version']:<3} {r['status']:<8} {r['source']:<7} {r['title'] or ''} "
+                     f"({len(json.loads(r['steps']))} steps)")
+                for p_ in json.loads(r["problems"])[:6]:
+                    _out(f"      PROBLEM  {p_}")
+    finally:
+        con.close()
     return 0
 
 
@@ -1081,9 +1181,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--profile", choices=["local", "ember"], default="local")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_decompile_bundle)
-    p = dc.add_parser("run", help="draft and refine proof chapters into a preview database")
-    p.add_argument("--provider", choices=["mock", "local", "ember"],
-                   help="default: EDDIE_PROVIDER or local; ember only when named here")
+    p = dc.add_parser("run", help="proof chapters, R3 audits, worked examples and the summary, into a preview database")
+    p.add_argument("--provider", choices=["mock", "gemma4", "local", "ember"],
+                   help="default: EDDIE_PROVIDER or gemma4 (local is its old name); ember only when named here")
     p.add_argument("--chapters", required=True, help="chapter numbers, e.g. 20,3 (or all)")
     p.add_argument("--passes", type=int, default=2, help="1 draft + (N-1) critique-and-refine passes (1..6)")
     p.add_argument("--db", required=True, help="the preview database (never the canonical eddie_artifacts.sqlite)")
@@ -1093,6 +1193,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-calls", type=int)
     p.add_argument("--max-minutes", type=float)
     p.add_argument("--no-katex", action="store_true", help="mock rehearsals only: skip the KaTeX render check")
+    p.add_argument("--products", help="chapters,audit,examples,summary (default all; the summary only with --chapters all)")
+    p.add_argument("--r3-fix", type=int, default=1, help="fix rounds after an R3 audit that is not faithful (0 or 1)")
+    p.add_argument("--dry-run", action="store_true",
+                   help="$0: what each product would send and cost; builds no gateway and reads no key")
     p.set_defaults(func=cmd_decompile_run)
     p = dc.add_parser("show", help="list proof-chapter versions, or print one with --text")
     p.add_argument("--db", required=True)
@@ -1113,6 +1217,16 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--chapters", required=True)
     p.add_argument("--out", default="data/verify/decompile")
     p.set_defaults(func=cmd_decompile_report)
+    p = dc.add_parser("products", help="list the R3 audits, worked examples and summaries in a preview database")
+    p.add_argument("--db", required=True)
+    p.add_argument("--text", action="store_true", help="also print the passing ones in full")
+    p.set_defaults(func=cmd_decompile_products)
+
+    p = dc.add_parser("promote", help="write data/state/proof_public.sqlite: audit-clean Ember rows only, statements only")
+    p.add_argument("--from", dest="src", required=True, help="the preview database")
+    p.add_argument("--out", help="default: data/state/proof_public.sqlite")
+    p.set_defaults(func=cmd_decompile_promote)
+
     p = dc.add_parser("mathlib-fetch", help="download the pinned Mathlib folders the bundles quote (data/raw/mathlib-refs)")
     p.add_argument("--rev", help="default: the revision the archive's lake-manifest.json pins")
     p.add_argument("--force", action="store_true")

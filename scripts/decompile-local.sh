@@ -5,7 +5,7 @@
 #   scripts/decompile-local.sh check
 #       list the models the gateway offers this tenant (a $0 GET, no inference)
 #   scripts/decompile-local.sh run --chapters 20,3 --passes 2 --db data/state/proof_preview.sqlite
-#       python -m eddie.cli decompile run --provider local ... (all other flags pass through)
+#       python -m eddie.cli decompile run --provider gemma4 ... (all other flags pass through)
 #
 # The gateway address and the token file live outside the repo, in a git-ignored env file
 # (default ~/.config/eddie/local-llm.env, mode 600; EDDIE_LOCAL_LLM_ENV overrides the path):
@@ -33,7 +33,7 @@ set +a
 [[ -n "${DGX_TEXT_BASE_URL:-}" ]] || die "DGX_TEXT_BASE_URL is empty in $CONF"
 [[ -n "${DGX_API_KEY_FILE:-}" && -r "${DGX_API_KEY_FILE/#\~/$HOME}" ]] || die "DGX_API_KEY_FILE is missing or unreadable"
 case "$DGX_TEXT_BASE_URL" in *meta.ai*) die "DGX_TEXT_BASE_URL may never name a Meta host" ;; esac
-export EDDIE_PROVIDER=local EDDIE_BACKEND=dgx
+export EDDIE_PROVIDER=gemma4 EDDIE_BACKEND=dgx
 unset EDDIE_ALLOW_LIVE_EMBER
 
 case "${1:-}" in
@@ -47,9 +47,9 @@ case "${1:-}" in
   run)
     shift
     for a in "$@"; do
-      [[ "$a" != "ember" && "$a" != --provider* ]] || die "the provider is fixed to local here"
+      [[ "$a" != "ember" && "$a" != --provider* ]] || die "the provider is fixed to gemma4 here"
     done
-    exec "$ROOT/.venv/bin/python" -m eddie.cli decompile run --provider local "$@"
+    exec "$ROOT/.venv/bin/python" -m eddie.cli decompile run --provider gemma4 "$@"
     ;;
   *)
     sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'

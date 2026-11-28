@@ -230,7 +230,8 @@ def test_instructions_carry_the_rules_and_the_review_limit():
 
 
 def test_only_the_command_line_can_choose_ember():
-    assert resolve_provider(None, {}) == "local"
+    assert resolve_provider(None, {}) == "gemma4"
+    assert resolve_provider("local", {}) == resolve_provider(None, {"EDDIE_PROVIDER": "local"}) == "gemma4"  # its old name
     assert resolve_provider(None, {"EDDIE_PROVIDER": "mock"}) == "mock"
     assert resolve_provider("ember", {}) == "ember"
     with pytest.raises(ConfigError, match="only with --provider ember"):
@@ -256,6 +257,9 @@ def test_local_maps_to_the_dgx_backend_and_never_allows_live_ember():
     with pytest.raises(ConfigError, match="DGX_TEXT_BASE_URL"):
         settings_for(load_settings({**os.environ}), "local")
     assert settings_for(load_settings({**os.environ}), "mock").backend == "mock"
+    # the gemma4 label is a fact: another local model is refused before anything runs
+    with pytest.raises(ConfigError, match="needs a gemma4 model"):
+        settings_for(load_settings({**env, "DGX_TEXT_MODEL": "qwen3.6:27b"}), "gemma4")
 
 
 def test_the_cli_refuses_the_canonical_database_and_a_waived_katex_outside_mock(tmp_path, monkeypatch):
@@ -429,7 +433,7 @@ def test_a_version_that_fails_todays_checks_is_never_shown(tmp_path):
 
     def add(text: str) -> None:
         doc = parse_reply(text)
-        store.add_version(slug=b.slug, chapter=b.chapter, title=b.title, pass_=1, status="passing", provider="mock",
+        store.add_version(slug=b.slug, chapter=b.chapter, title=b.title, pass_=1, status="passing", source="mock", provider="mock",
                           backend="mock", model="mock", headline=doc.headline, proof_md=doc.markdown, review_md=None,
                           problems=[], warnings=[], stats={}, bundle_sha256=b.sha256, step_key=None, call_id=None,
                           response_id=None, finish="completed", input_tokens=1, output_tokens=1, reasoning_tokens=0,

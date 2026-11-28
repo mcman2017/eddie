@@ -77,6 +77,7 @@ ARBITER_MAX = 8_192
 R4_MAX = 16_384
 PROBE_MAX = 128
 STRIKES_TO_ABORT = 3
+MAX_SLOT_ATTEMPTS = 3  # decompile: a slot is paid for at most this many times, counted across every run
 CONCURRENCY_RETRIES = 30
 EXTRA_WITNESSES = 3
 DEFAULT_SANDBOX_IMAGE = "eddie-sandbox:local"
@@ -115,9 +116,11 @@ class RunOptions:
     # decompile (eddie/decompile/): which chapters, how many passes, who wrote it, which source budget
     chapters: tuple[int, ...] | None = None
     passes: int = 2
-    provider: str | None = None  # mock | local | ember (a label for the preview rows)
+    provider: str | None = None  # mock | gemma4 | ember; must match the gateway (rows are labelled from the reply)
     profile: str | None = None  # local | ember (the bundle's size)
     katex: bool = True  # the KaTeX render check is required (a test may switch it off)
+    products: tuple[str, ...] | None = None  # chapters, audit, examples, summary (None: all; summary only on all chapters)
+    r3_fix: int = 1  # fix rounds after an R3 audit that is not faithful (0 or 1)
 
 
 @dataclass
@@ -276,13 +279,46 @@ class RunContext:
 
     # --- the paid call, idempotent per slot -----------------------------------------------------
 
+    def _slot_calls(self, slot_key: str) -> list[sqlite3.Row]:
+        """Every ledger call this slot ever made, whichever database ran it: its tags are content-derived."""
+        prefix = make_tag(self.opts.phase, slot_key, 0)[:-1]  # d3:<phase>:<hash>:a
+        with self.gateway.governor.ledger.read() as con:
+            return con.execute("SELECT * FROM calls WHERE substr(tag, 1, ?) = ? ORDER BY created_at",
+                               (len(prefix), prefix)).fetchall()
+
+    async def _from_ledger(self, slot_key: str, schema: str) -> tuple[int, CallResult | None]:
+        """A slot this database has never tried may still be known to the ledger (another --db, a restored
+        backup). Its answer is reused when journaled; a paid call without one stops the run instead of
+        paying again, and so does a call still in flight. Returns the next attempt number and the answer."""
+        prior = await asyncio.to_thread(self._slot_calls, slot_key)
+        prior = [r for r in prior if r["backend"] == self.gateway.backend]
+        if not prior:
+            return 0, None
+        if any(r["state"] in ("reserved", "dispatched") for r in prior):
+            self.stop(f"slot {slot_key} has a call still in flight in the ledger; wait for it to settle (or for the "
+                      "ledger's sweep), then resume", hard=True)
+            raise StopRun(self.stopping or "", hard=True)
+        nxt = max(int(r["tag"].rsplit(":a", 1)[1]) for r in prior) + 1
+        await self.write(lambda: self.store.set_attempts(slot_key, nxt))
+        paid = [r for r in prior if r["state"] in ("settled", "orphan_charged")]
+        if not paid:
+            return nxt, None
+        recovered = await asyncio.to_thread(self._recover, paid[-1]["tag"], schema)
+        if recovered is None:
+            self.stop(f"the ledger shows slot {slot_key} already paid for (call {paid[-1]['id']}), but its answer is not "
+                      "journaled here: refusing to pay for it again", hard=True)
+            raise StopRun(self.stopping or "", hard=True)
+        self.log(f"reused {slot_key} from the ledger (paid in an earlier run, recorded in another database)")
+        return nxt, recovered
+
     def _ledger_row(self, tag: str) -> sqlite3.Row | None:
         with self.gateway.governor.ledger.read() as con:
             return con.execute("SELECT * FROM calls WHERE tag = ? ORDER BY created_at DESC LIMIT 1", (tag,)).fetchone()
 
     def _recover(self, tag: str, schema: str) -> CallResult | None:
         row = self._ledger_row(tag)
-        if row is None or row["state"] != "settled":
+        # a paid answer is reused: settled, or orphan-charged after a crash once its payload was journaled
+        if row is None or row["state"] not in ("settled", "orphan_charged") or row["backend"] != self.gateway.backend:
             return None
         entry = self.journal.read(row["id"])
         if entry is None or not isinstance(entry.get("payload"), dict):
@@ -320,7 +356,12 @@ class RunContext:
             phase=self.opts.phase, step_key=slot_key, tag=make_tag(self.opts.phase, slot_key, 0), kind="call",
             source=self.source))
         k = int(slot["attempts"])
-        if k > 0 and slot["status"] != "failed" and slot_key not in self._reused:
+        if k == 0 and self.opts.phase == "decompile" and slot_key not in self._reused:
+            k, recovered = await self._from_ledger(slot_key, schema)
+            if recovered is not None:
+                self._reused.add(slot_key)
+                return recovered
+        elif k > 0 and slot["status"] != "failed" and slot_key not in self._reused:
             # A settled, journaled answer from an earlier run (or from before a crash) is reused, never
             # paid for again. A slot is read back at most once per run, and never once this run has
             # called it: a retry after an unusable answer is a fresh call, not the same answer again.
@@ -330,6 +371,8 @@ class RunContext:
                 return recovered
         if self.stopping:
             raise StopRun(self.stopping, hard=self.hard)
+        if self.opts.phase == "decompile" and k >= MAX_SLOT_ATTEMPTS:
+            raise StepFailed(f"slot {slot_key} was already tried {k} times across runs; it is not paid for again")
         if self.opts.max_calls is not None and self.calls >= self.opts.max_calls:
             self.stop(f"--max-calls {self.opts.max_calls} reached", hard=False)
             raise StopRun(self.stopping or "", hard=False)
@@ -1031,7 +1074,10 @@ async def run_phase(settings: Settings, opts: RunOptions, *, sandbox: Any = None
     for need in (paths_.cone, paths_.index):
         if not need.exists():
             raise StopRun(f"missing {need}: build the index and the cone first (make cone)", hard=True)
-    with run_lock(paths_.lock):
+    # a live run also holds a lock beside the ledger: two checkouts (two data directories) of this repo must
+    # never spend one phase budget twice over, each from its own idea of what is left
+    live_lock = run_lock(settings.ledger_path.parent / "run-ember.lock") if live else contextlib.nullcontext()
+    with run_lock(paths_.lock), live_lock:
         store = ArtifactStore(paths_.db)
         selection = select(paths_.cone, paths_.index, per_pillar=triage_depth(opts), plan_path=paths_.plan)
         if opts.phase == "full-atlas" and not opts.force:
@@ -1161,26 +1207,92 @@ def status_report(settings: Settings, *, db: Path | None = None) -> dict[str, An
 
 AUDITED = (("triage", "decl_full_name"), ("intuitions", "decl_full_name"), ("witnesses", "id"), ("reviews", "id"),
            ("chapters", "pillar_slug"), ("witness_attempts", "id"))
+# the decompiler's tables (eddie/decompile/store.py), with the region every one of their calls must carry
+PROOF_AUDITED = (("proof_chapters", ("R4.consolidator",)), ("proof_audits", ("R3.arbiter",)),
+                 ("proof_examples", ("R4.consolidator",)), ("proof_summaries", ("R4.consolidator",)))
+SLOT_SUFFIXES = 4  # a decompile step's calls are its slots `<step>:call0` .. `<step>:call3`
+
+
+def _own_tag(tag: str | None, phase: str, step_key: str | None) -> bool:
+    """Whether a ledger tag is one of this row's own call slots (not merely some pipeline call)."""
+    if not tag or not step_key:
+        return False
+    from eddie.pipeline.calls import step_hash
+
+    return any(tag.startswith(f"d3:{phase}:{step_hash(f'{step_key}:call{n}')}:a") for n in range(SLOT_SUFFIXES))
+
+
+def _audit_proofs(art: sqlite3.Connection, led: sqlite3.Connection | None, problems: list[str]) -> None:
+    tables = {r[0] for r in art.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    seen: dict[str, str] = {}
+    for table, regions in PROOF_AUDITED:
+        if table not in tables:
+            continue
+        cols = {r[1] for r in art.execute(f"PRAGMA table_info({table})")}
+        if "source" not in cols:
+            problems.append(f"{table}: no source column (open the database once with this version to migrate it)")
+            continue
+        for row in art.execute(f"SELECT * FROM {table} WHERE source IN ('ember', 'gemma4') ORDER BY id"):
+            where = f"{table}[{row['id']}]"
+            call_id = row["call_id"]
+            if call_id and call_id in seen:
+                problems.append(f"{where}: call {call_id} is already the receipt of {seen[call_id]}")
+            if call_id:
+                seen[call_id] = where
+            billed = led.execute("SELECT * FROM calls WHERE id = ?", (call_id,)).fetchone() if led and call_id else None
+            if row["source"] == "gemma4":
+                if billed is not None:
+                    problems.append(f"{where}: a gemma4 row whose call {call_id} is in the billable Ember ledger")
+                continue
+            if led is None:
+                problems.append(f"{where}: an Ember row, but there is no ledger to check it against")
+            elif billed is None:
+                problems.append(f"{where}: call {call_id} is not in the ledger")
+            elif billed["billable"] != 1 or billed["state"] != "settled":
+                problems.append(f"{where}: call {call_id} is {billed['state']} (billable={billed['billable']})")
+            elif billed["response_id"] != row["response_id"]:
+                problems.append(f"{where}: response id differs from the ledger's")
+            elif not _own_tag(billed["tag"], "decompile", row["step_key"]):
+                problems.append(f"{where}: call {call_id}'s tag {billed['tag']} is not one of this row's own call slots")
+            elif billed["region"] not in regions:
+                problems.append(f"{where}: call {call_id} ran in {billed['region']}, not {' or '.join(regions)}")
+            elif (billed["actual_nano"] or 0) != (row["cost_nano"] or 0):
+                problems.append(f"{where}: cost {row['cost_nano']} nUSD differs from the ledger's {billed['actual_nano']}")
+    if "ember_calls" in tables and led is not None:
+        for rc in art.execute("SELECT * FROM ember_calls WHERE backend = 'ember'"):
+            billed = led.execute("SELECT * FROM calls WHERE id = ?", (rc["call_id"],)).fetchone()
+            if billed is None:
+                problems.append(f"ember_calls[{rc['call_id']}]: a receipt for a call the ledger does not have")
+            elif (billed["actual_nano"] or 0) != (rc["cost_nano"] or 0) or billed["response_id"] != rc["response_id"]:
+                problems.append(f"ember_calls[{rc['call_id']}]: the receipt differs from the ledger")
 
 
 def audit(settings: Settings, *, db: Path | None = None) -> list[str]:
-    """Every Ember row must point at a settled, billable ledger call with the same response id."""
+    """Every Ember row must point at a settled, billable ledger call with the same response id; in the
+    decompiler's tables also its own call slot, its region and its cost; no gemma4 row may name a billable
+    call. A database that is not there is a problem, not a clean audit."""
     paths_ = RunPaths.for_settings(settings, live=True, db=db)
-    if not paths_.db.exists() or not settings.ledger_path.exists():
-        return []
+    if not paths_.db.exists():
+        return [f"no database at {paths_.db}: nothing was audited"]
     problems: list[str] = []
-    led = sqlite3.connect(f"file:{settings.ledger_path}?mode=ro", uri=True)
-    led.row_factory = sqlite3.Row
+    led = None
+    if settings.ledger_path.exists():
+        led = sqlite3.connect(f"file:{settings.ledger_path}?mode=ro", uri=True)
+        led.row_factory = sqlite3.Row
     art = sqlite3.connect(f"file:{paths_.db}?mode=ro", uri=True)
     art.row_factory = sqlite3.Row
     try:
+        tables = {r[0] for r in art.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
         for table, key in AUDITED:
+            if table not in tables:
+                continue
             cols = {r[1] for r in art.execute(f"PRAGMA table_info({table})")}
             if "response_id" not in cols:
                 continue
             for row in art.execute(f"SELECT {key} AS k, call_id, response_id FROM {table} WHERE source = 'ember'"):
-                call = led.execute("SELECT state, billable, response_id, tag FROM calls WHERE id = ?", (row["call_id"],)).fetchone()
                 where = f"{table}[{row['k']}]"
+                call = led.execute("SELECT state, billable, response_id, tag FROM calls WHERE id = ?",
+                                   (row["call_id"],)).fetchone() if led else None
                 if call is None:
                     problems.append(f"{where}: call {row['call_id']} is not in the ledger")
                 elif call["billable"] != 1 or call["state"] != "settled":
@@ -1189,8 +1301,10 @@ def audit(settings: Settings, *, db: Path | None = None) -> list[str]:
                     problems.append(f"{where}: response id differs from the ledger's")
                 elif not (call["tag"] or "").startswith("d3:"):
                     problems.append(f"{where}: call {row['call_id']} carries no pipeline tag")
+        _audit_proofs(art, led, problems)
     finally:
-        led.close()
+        if led is not None:
+            led.close()
         art.close()
     return problems
 

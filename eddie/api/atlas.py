@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Any
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import FileResponse, Response
 
-from eddie.decompile.store import latest_passing, passing_slugs
+from eddie.decompile.store import audit_for, example_for, row_sha
 from eddie.planner import chapters as ch
 
 if TYPE_CHECKING:
@@ -40,9 +40,29 @@ def witness_json(w: sqlite3.Row) -> dict[str, Any]:
 _H2 = re.compile(r"^##[ \t]+(.+?)[ \t]*$", re.M)
 
 
-def proof_json(row: dict[str, Any]) -> dict[str, Any]:
+_STATEMENT_KINDS = ("def", "abbrev", "structure", "class", "inductive", "instance")
+
+
+def _statement(kind: str | None, text: str) -> str:
+    """What a declaration states: a definition's whole text, a theorem's text before `:=`."""
+    return text if kind in _STATEMENT_KINDS else text.split(":=", 1)[0].rstrip()
+
+
+def written_by(row: dict[str, Any] | None, found: dict[str, dict[str, Any]]) -> dict[str, Any] | None:
+    """Who wrote a proof-side row, with its ledger ids and receipt (the API never opens the ledger)."""
+    if row is None:
+        return None
+    return {"source": row.get("source"), "model": row.get("model"), "call_id": row.get("call_id"),
+            "response_id": row.get("response_id"), "created_at": row.get("created_at"),
+            "receipt": found.get(row.get("call_id") or "")}
+
+
+def proof_json(row: dict[str, Any], *, audit: dict[str, Any] | None = None, example: dict[str, Any] | None = None,
+               found: dict[str, dict[str, Any]] | None = None) -> dict[str, Any]:
     """A decompiled proof chapter as the chapter guide reads it: the sections, the Lean source it
-    was written from (labels, text, decl ids for the inspector) and an honest provenance."""
+    was written from (labels, text, decl ids for the inspector), the statements its tags name, its R3
+    audit and worked example (for exactly this version), and an honest provenance."""
+    found = found or {}
     md = row["proof_md"] or ""
     heads = list(_H2.finditer(md))
     sections = [{"title": h.group(1).strip(), "md": md[h.end():heads[i + 1].start() if i + 1 < len(heads) else len(md)].strip()}
@@ -54,12 +74,32 @@ def proof_json(row: dict[str, Any]) -> dict[str, Any]:
     refs = {d["name"]: {"decl_id": d["id"], "label": d["label"], "chapter": d["chapter"], "kind": d["kind"]} for d in source}
     refs.update({m["name"]: {"decl_id": None, "label": m["label"], "chapter": None, "kind": m["kind"], "mathlib": True}
                  for m in mathlib})
-    return {
+    statements = {d["name"]: _statement(d["kind"], d["text"] or "") for d in source}
+    statements.update({m["name"]: _statement(m["kind"], m["text"] or "") for m in mathlib})
+    out = {
         "version": row["version"], "pass": row["pass"], "provider": row["provider"], "model": row["model"],
         "created_at": row["created_at"], "headline": row["headline"], "sections": sections, "refs": refs,
-        "source": source, "mathlib": mathlib, "mathlib_rev": bundle.get("mathlib_rev"),
+        "source": source, "mathlib": mathlib, "mathlib_rev": bundle.get("mathlib_rev"), "statements": statements,
         "stats": json.loads(row.get("stats") or "{}"), "warnings": json.loads(row.get("warnings") or "[]"),
+        "written_by": written_by(row, found), "audit": None, "example": None,
     }
+    if audit is not None:
+        out["audit"] = {"verdict": audit["verdict"], "round": audit["round"], "notes_md": audit["notes_md"],
+                        "items": json.loads(audit["items"] or "[]"), "chapter_version": audit["chapter_version"],
+                        "written_by": written_by(audit, found)}
+    if example is not None:
+        out["example"] = {"title": example["title"], "md": example["example_md"],
+                          "stats": json.loads(example.get("stats") or "{}"), "written_by": written_by(example, found)}
+    return out
+
+
+def r3_gate_verdicts(con: sqlite3.Connection, data: ExplorerData) -> dict[str, str]:
+    """decl full name -> the newest Day-3 R3 verdict on it (the atlas run's audits of gate theorems)."""
+    if not data.has_artifacts():
+        return {}
+    return {r[0]: r[1] for r in con.execute(
+        "SELECT decl_full_name, verdict FROM art.reviews WHERE region = 'R3.arbiter' AND decl_full_name IS NOT NULL "
+        "ORDER BY id")}
 
 
 def register(router: APIRouter, data: ExplorerData) -> None:
@@ -81,8 +121,12 @@ def register(router: APIRouter, data: ExplorerData) -> None:
             written = texts(con)
             node = {r[0]: r[1] for r in con.execute("SELECT pillar_id, id FROM tree_nodes WHERE kind = 'pillar'")}
             meta = dict(con.execute("SELECT key, value FROM cone_meta WHERE key IN ('flow_forward_pct', 'flow_method')").fetchall())
-            schema = data.proof_schema()
-            proofs = passing_slugs(con, schema) if schema else set()
+            shown = data.shown(con)
+            extras: dict[str, tuple[str | None, bool]] = {}
+            for slug, r in shown.items():
+                sha = row_sha(r)
+                a = audit_for(con, "proof", sha)
+                extras[slug] = (a["verdict"] if a else None, example_for(con, "proof", sha) is not None)
             witnessed: dict[int, int] = {}
             if data.has_artifacts():
                 witnessed = dict(con.execute(
@@ -93,7 +137,10 @@ def register(router: APIRouter, data: ExplorerData) -> None:
             text = written.get(f["slug"])
             out.append({**{k: f[k] for k in LIST_KEYS}, "source": text["source"] if text else None, "badge": badge(text),
                         "node_id": node.get(f["pillar_id"]), "verified_witnesses": witnessed.get(f["pillar_id"], 0),
-                        "has_proof": f["slug"] in proofs})
+                        "has_proof": f["slug"] in shown,
+                        "proof_source": shown[f["slug"]]["source"] if f["slug"] in shown else None,
+                        "audit_verdict": extras.get(f["slug"], (None, False))[0],
+                        "has_example": extras.get(f["slug"], (None, False))[1]})
         return {"chapters": out, "stub_badge": ch.STUB_BADGE,
                 "flow": {"forward_pct": float(meta.get("flow_forward_pct") or 0.0), "method": meta.get("flow_method")}}
 
@@ -109,9 +156,16 @@ def register(router: APIRouter, data: ExplorerData) -> None:
             out["badge"] = badge(text)
             out["synthesis_md"] = text["synthesis_md"] if text else None
             out["headline"] = text.get("headline") if text else None
-            schema = data.proof_schema()
-            found = latest_passing(con, slug, schema) if schema else None
-            out["proof"] = proof_json(found) if found else None
+            found = data.shown(con).get(slug)
+            out["proof"] = None
+            if found is not None:
+                from eddie.api.explorer import receipts as proof_receipts
+
+                sha = row_sha(found)
+                a = audit_for(con, "proof", sha)
+                e = example_for(con, "proof", sha)
+                calls = [found.get("call_id"), a.get("call_id") if a else None, e.get("call_id") if e else None]
+                out["proof"] = proof_json(found, audit=a, example=e, found=proof_receipts(con, calls, "proof"))
             out["receipt"] = None
             out["pipeline"] = None
             row = con.execute("SELECT id FROM tree_nodes WHERE kind = 'pillar' AND pillar_id = ?", (f["pillar_id"],)).fetchone()

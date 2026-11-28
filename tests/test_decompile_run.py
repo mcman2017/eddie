@@ -107,11 +107,13 @@ def test_a_mock_run_writes_versions_to_the_preview_only_and_resumes_for_free(wor
     data, facts, chapters = world
     settings = settings_for(load_settings(), "mock")
     db = tmp_path / "preview.sqlite"
-    opts = RunOptions(phase="decompile", concurrency=1, db=db, chapters=chapters, passes=2, provider="mock", katex=KATEX)
+    opts = RunOptions(phase="decompile", concurrency=1, db=db, chapters=chapters, passes=2, provider="mock", katex=KATEX,
+                      products=("chapters",))
     summary = run(settings, opts, log=lambda *_: None)
     assert summary.calls == 4 and not summary.stopped
-    got = rows(db, "SELECT chapter, version, pass, status, provider, model FROM proof_chapters ORDER BY chapter, version")
+    got = rows(db, "SELECT chapter, version, pass, status, provider, model, source FROM proof_chapters ORDER BY chapter, version")
     assert len(got) == 4 and {r[3] for r in got} == {"passing"} and {r[4] for r in got} == {"mock"} and {r[5] for r in got} == {"mock"}
+    assert {r[6] for r in got} == {"mock"}  # labelled by the backend that answered
     assert rows(db, "SELECT COUNT(*) FROM proof_bundles")[0][0] == 2
     review = rows(db, "SELECT review_md, proof_md FROM proof_chapters WHERE pass = 2")
     assert all(r[0] and "## Review" not in r[1] for r in review)  # notes kept apart from the chapter
@@ -174,21 +176,23 @@ def test_a_local_run_streams_through_the_gateway_waits_out_its_503s_and_never_bu
         return EddieLLMGateway(s, dgx_transport=httpx.MockTransport(handler), sleep=fake_sleep)
 
     db = tmp_path / "preview.sqlite"
-    opts = RunOptions(phase="decompile", concurrency=1, db=db, chapters=chapters[:1], passes=2, provider="local", katex=KATEX)
+    opts = RunOptions(phase="decompile", concurrency=1, db=db, chapters=chapters[:1], passes=2, provider="local", katex=KATEX,
+                      products=("chapters",))
     asyncio.run(_run(settings, opts, factory))
     assert waits[:2] == [3.0, 5.0]  # Retry-After honoured, then the preempted frame's own wait
     assert all(p["max_tokens"] == 8_192 and p["reasoning_effort"] == "medium" for p in seen)
-    got = rows(db, "SELECT pass, status, provider, model, input_tokens, output_tokens, cost_nano FROM proof_chapters ORDER BY version")
+    got = rows(db, "SELECT pass, status, provider, model, input_tokens, output_tokens, cost_nano, source FROM proof_chapters "
+                   "ORDER BY version")
     assert [r[:4] for r in got] == [(1, "passing", "local", "gemma4-prod:20260910"), (2, "passing", "local", "gemma4-prod:20260910")]
-    assert all(r[4] == 900 and r[5] == 700 and r[6] == 0 for r in got)  # real usage recorded, nothing charged
+    assert all(r[4] == 900 and r[5] == 700 and r[6] == 0 and r[7] == "gemma4" for r in got)  # real usage, nothing charged
     assert not settings.ledger_path.exists()
-    assert all(":r=medium:p" in r[0] for r in rows(db, "SELECT step_key FROM proof_chapters"))
+    assert all(r[0].endswith(":gemma4=gemma4-prod:20260910:r=medium") for r in rows(db, "SELECT step_key FROM proof_chapters"))
     # another reasoning setting is another computation: fresh steps, and thinking switched off on the wire
     seen.clear()
     off = settings_for(load_settings({**env, "DGX_REASONING_EFFORT": "none"}), "local")
     asyncio.run(_run(off, opts, factory))
     assert seen and all(p["reasoning_effort"] == "none" for p in seen)
-    assert len(rows(db, "SELECT id FROM proof_chapters WHERE step_key LIKE '%:r=none:p%'")) == 2
+    assert len(rows(db, "SELECT id FROM proof_chapters WHERE step_key LIKE '%:r=none'")) == 2
 
 
 async def _run(settings, opts, factory):
@@ -336,7 +340,8 @@ def test_a_resumed_refine_is_told_the_problems_todays_checks_find(world, tmp_pat
     data, facts, chapters = world
     settings = settings_for(load_settings(), "mock")
     db = tmp_path / "preview.sqlite"
-    opts = RunOptions(phase="decompile", concurrency=1, db=db, chapters=chapters[:1], passes=1, provider="mock", katex=KATEX)
+    opts = RunOptions(phase="decompile", concurrency=1, db=db, chapters=chapters[:1], passes=1, provider="mock", katex=KATEX,
+                      products=("chapters",))
     assert run(settings, opts, log=lambda *_: None).calls == 1  # pass 1 is stored as passing
     told: list[list[str]] = []
     real_input = run_mod.prompts.refine_input

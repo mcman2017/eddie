@@ -1,0 +1,135 @@
+"""R3's rigor audit of one proof chapter version: every tagged statement and every proof step, read
+against the Lean the author had. The audit rewrites nothing; its notes are shown beside the human
+proof, and a version it does not find faithful gets one fix round (eddie/decompile/run.py).
+
+The reply is plain Markdown (never JSON): a `VERDICT:` line, then one bullet per item checked.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import re
+from dataclasses import dataclass, field
+from typing import Any
+
+from eddie.decompile.bundle import Bundle
+from eddie.decompile.checks import BANNED, TELEMETRY
+from eddie.decompile.latex import prose_text
+from eddie.decompile.parse import strip_reasoning
+from eddie.decompile.prompts import chapter_line
+from eddie.decompile.tags import TAG
+
+MARKER = "EDDIE-DECOMPILE-AUDIT"
+AUDIT_VERSION = "ra1"
+MAX_WORDS = 400
+VERDICT = re.compile(r"^[ \t]*\**[ \t]*VERDICT[ \t]*:?\**[ \t]*\**[ \t]*(faithful|needs[ _-]?fix|unfaithful)\b", re.I | re.M)
+ITEM = re.compile(r"^[ \t]*[-*][ \t]+(?P<ref>\[\[lean:[^\]\s]+\]\]|Step[ \t]+\d+[a-z]?)[ \t,:—–-]*"
+                  r"\**(?P<verdict>faithful|needs[ _-]?fix|unfaithful)\**[ \t]*[:—–-]?[ \t]*(?P<note>.*)$", re.I | re.M)
+
+INSTRUCTIONS = f"""{MARKER} {AUDIT_VERSION} · audit
+
+You are the referee of one chapter of a book that explains a formally verified Lean 4 proof. You get the MATHEMATICAL SOURCE (the Lean the author had) and the CHAPTER. Check the chapter against the Lean, item by item:
+- every statement tagged [[lean:Name]]: what is quantified and in which order, every hypothesis (none missing, none added: for example never "primitive" unless the Lean says IsPrimitive), every exception or side condition (such as χ ≠ 1 or s ≠ 1, or the trivial zeros −2(n+1) for n ∈ ℕ), and the conclusion;
+- every numbered proof step: whether the Lean proof takes that step, and whether each lemma is applied to the arguments the Lean applies it to;
+- whether an implication is presented as an equivalence, or a result imported from another chapter is presented as proved here.
+
+Do not rewrite the chapter. Think briefly: the findings belong in the notes. Output exactly this, with nothing before or after:
+VERDICT: faithful | needs_fix | unfaithful
+
+## Notes
+- [[lean:FullName]] faithful: <one line saying what you checked>
+- [[lean:FullName]] needs_fix: <exactly what differs from the Lean, and what the Lean says instead>
+- Step 3 needs_fix: <what the step claims that the Lean proof does not do>
+
+Rules:
+- faithful: every tagged statement and every step agrees with the Lean; needs_fix: one or more local discrepancies; unfaithful: a statement or a step contradicts the Lean.
+- One bullet for each declaration the chapter states with a tag, and one for each proof step you flag. The verdict must agree with the bullets.
+- At most {MAX_WORDS} words. Write mathematics in plain words or in $…$ LaTeX; tag only names that appear in the source.
+- Never mention counts of declarations or modules, percentages or other graph statistics, the software, any model or company."""
+
+
+def instructions() -> str:
+    return INSTRUCTIONS
+
+
+def fingerprint() -> str:
+    return hashlib.sha256(f"{AUDIT_VERSION}\0{INSTRUCTIONS}".encode()).hexdigest()[:10]
+
+
+def audit_input(bundle: Bundle, *, version: int, headline: str | None, proof_md: str) -> str:
+    return (f"{chapter_line(bundle)}\n\n{bundle.render()}\n\nCHAPTER TO AUDIT (version {version})\n"
+            f"HEADLINE: {headline or '(none)'}\n\n{proof_md}\n\nWrite the audit now.")
+
+
+@dataclass
+class AuditDoc:
+    verdict: str | None
+    notes_md: str
+    items: list[dict[str, str]] = field(default_factory=list)
+    problems: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+
+    @property
+    def findings(self) -> list[dict[str, str]]:
+        return [i for i in self.items if i["verdict"] != "faithful"]
+
+
+def _verdict(raw: str) -> str:
+    v = raw.lower().replace(" ", "_").replace("-", "_")
+    return "needs_fix" if v.startswith("needs") else v
+
+
+def parse_audit(text: str) -> AuditDoc:
+    raw = strip_reasoning(text or "").strip()
+    m = VERDICT.search(raw)
+    verdict = _verdict(m.group(1)) if m else None
+    body = raw[m.end():] if m else raw
+    body = re.sub(r"^[ \t]*##[ \t]+Notes[ \t]*$", "", body, count=1, flags=re.I | re.M).strip()
+    items = []
+    for it in ITEM.finditer(body):
+        ref = it.group("ref")
+        tag = TAG.search(ref)
+        items.append({"ref": f"lean:{tag.group(1)}" if tag else "step:" + ref.split()[-1],
+                      "verdict": _verdict(it.group("verdict")), "note": it.group("note").strip()})
+    doc = AuditDoc(verdict=verdict, notes_md=body, items=items)
+    if verdict is None:
+        doc.problems.append("no VERDICT: line")
+    return doc
+
+
+def check_audit(doc: AuditDoc, bundle: Bundle) -> AuditDoc:
+    words = len(prose_text(doc.notes_md).split())
+    if words > MAX_WORDS * 1.25:
+        doc.problems.append(f"{words} words: an audit has at most {MAX_WORDS}")
+    if not doc.items:
+        doc.problems.append("no '- [[lean:Name]] faithful|needs_fix: …' bullets")
+    names = bundle.names
+    for t in sorted(set(TAG.findall(doc.notes_md))):
+        if t not in names:
+            doc.problems.append(f"[[lean:{t}]] is not a declaration in this chapter's source")
+    if doc.verdict == "faithful" and doc.findings:
+        doc.problems.append("the verdict says faithful, but a bullet says something needs a fix")
+    if doc.verdict in ("needs_fix", "unfaithful") and not doc.findings:
+        doc.problems.append(f"the verdict says {doc.verdict}, but no bullet says what")
+    prose = prose_text(doc.notes_md)
+    for pattern, what in TELEMETRY:
+        hit = pattern.search(prose)
+        if hit:
+            doc.problems.append(f"graph statistics in the notes ({what}: {hit.group(0)!r})")
+    hit = BANNED.search(doc.notes_md)
+    if hit:
+        doc.problems.append(f"the word {hit.group(0)!r} may not appear")
+    doc.problems = list(dict.fromkeys(doc.problems))
+    return doc
+
+
+def fix_problems(items: list[dict[str, Any]]) -> list[str]:
+    """R3's findings as PROBLEMS for the chapter's fix round (the existing refine pass)."""
+    out = []
+    for i in items:
+        if i["verdict"] == "faithful":
+            continue
+        ref = i["ref"]
+        where = f"[[lean:{ref[5:]}]]" if ref.startswith("lean:") else f"proof step {ref[5:]}"
+        out.append(f"R3 audit ({i['verdict']}): {where}: {i['note']}")
+    return out

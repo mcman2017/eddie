@@ -371,3 +371,232 @@ def as_json(est: Estimate, max_passes: int = 3) -> dict[str, Any]:
     return {"chapters": est.chapters, "ratio": est.ratio, "ratio_source": est.ratio_source,
             "visible_tokens": est.visible_tokens, "reasoning": list(est.reasoning), "committed_nano": est.committed_nano,
             "lifetime_headroom_nano": est.lifetime_headroom_nano, "scenarios": scenarios(est, max_passes)}
+
+
+# --- the per-product forecast behind `decompile run --dry-run` and the live pre-check ---------------------
+
+FLAG_RATE = (0.4, 0.7, 1.0)  # share of chapters R3 flags for a fix round: expected, high, worst (Day 3: 9 of 21)
+AUDIT_VISIBLE = 900  # visible tokens of one audit
+EXAMPLE_VISIBLE = 1_200
+SUMMARY_VISIBLE = 3_500
+AUDIT_REASONING = (1_640, 3_515)  # Day 3's R3 reasoning (median, max) when the ledger has none
+
+
+@dataclass
+class ProductRow:
+    product: str
+    calls: int = 0
+    reusable: int = 0
+    expected_nano: int = 0
+    high_nano: int = 0
+    worst_nano: int = 0
+    note: str = ""
+
+    def add(self, c: CallCost, share: tuple[float, float, float] = (1.0, 1.0, 1.0)) -> None:
+        self.calls += 1
+        self.expected_nano += int(c.expected_nano * share[0])
+        self.high_nano += int(c.high_nano * share[1])
+        self.worst_nano += int(c.worst_nano * share[2])
+
+
+@dataclass
+class ProductForecast:
+    provider: str
+    rows: list[ProductRow]
+    phase_spent_nano: int
+    cap_nano: int
+    committed_nano: int | None
+    lifetime_headroom_nano: int | None
+    daily_headroom_nano: int | None
+
+    @property
+    def expected_nano(self) -> int:
+        return sum(r.expected_nano for r in self.rows)
+
+    @property
+    def expected_with_retries_nano(self) -> int:
+        return int(self.expected_nano * (1 + RETRY_ALLOWANCE))
+
+    @property
+    def high_nano(self) -> int:
+        return sum(r.high_nano for r in self.rows)
+
+    @property
+    def worst_nano(self) -> int:
+        return sum(r.worst_nano for r in self.rows)
+
+    @property
+    def remaining_nano(self) -> int:
+        return self.cap_nano - self.phase_spent_nano
+
+    @property
+    def fits(self) -> bool:
+        return self.expected_with_retries_nano <= self.remaining_nano
+
+
+def _r3_reasoning(settings: Settings) -> tuple[int, int]:
+    path = settings.ledger_path
+    if not path.exists():
+        return AUDIT_REASONING
+    con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    try:
+        rows = [r[0] for r in con.execute("SELECT reasoning_tokens FROM calls WHERE state = 'settled' AND billable = 1 "
+                                          "AND region = 'R3.arbiter' AND max_output > 128 AND reasoning_tokens IS NOT NULL")]
+    except sqlite3.OperationalError:
+        rows = []
+    finally:
+        con.close()
+    return (int(statistics.median(rows)), int(max(rows))) if rows else AUDIT_REASONING
+
+
+def _done_steps(db: Path | None, source: str) -> tuple[set[str], set[str]]:
+    """(chapter pass keys done by this source, chapter shas with a passing audit/example of this source)."""
+    if db is None or not db.exists():
+        return set(), set()
+    con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+    try:
+        cols = {r[1] for r in con.execute("PRAGMA table_info(proof_chapters)")}
+        if "source" not in cols:
+            return set(), set()
+        done = {r[0] for r in con.execute(
+            "SELECT s.step_key FROM pipeline_steps s JOIN proof_chapters c ON c.step_key = s.step_key AND c.source = ? "
+            "WHERE s.status = 'done'", (source,))}
+        products = set()
+        for table in ("proof_audits", "proof_examples"):
+            try:
+                products |= {f"{table}:{r[0]}" for r in con.execute(
+                    f"SELECT chapter_sha FROM {table} WHERE source = ? AND status = 'passing'", (source,))}
+            except sqlite3.OperationalError:
+                pass
+        return done, products
+    except sqlite3.OperationalError:
+        return set(), set()
+    finally:
+        con.close()
+
+
+def forecast_products(settings: Settings, *, provider: str, chapters: tuple[int, ...] | None, passes: int,
+                      products: tuple[str, ...], r3_fix: int, db: Path | None, cap_nano: int,
+                      profile: str | None = None) -> ProductForecast:
+    """What a decompile run would send and cost, product by product, computed before any call ($0)."""
+    from eddie.decompile import audit as audit_mod
+    from eddie.decompile import example as example_mod
+    from eddie.decompile import summary as summary_mod
+    from eddie.decompile.provider import slot_tag
+    from eddie.decompile.run import AUDIT_EFFORT, AUDIT_MAX_OUTPUT, AUDIT_REGION, EFFORT, MAX_OUTPUT
+    from eddie.decompile.store import latest_passing, row_sha
+    from eddie.pipeline.orchestrator import phase_spend_nano
+
+    est = estimate(settings, chapters=chapters, max_passes=max(1, passes), local_db=db, deep_dive_lemmas=0)
+    out_e, out_h = est.visible_tokens + est.reasoning[0], est.visible_tokens + est.reasoning[1]
+    r3 = _r3_reasoning(settings)
+    max_out = MAX_OUTPUT[provider]
+    profile = profile or ("ember" if provider == "ember" else "local")
+    who = slot_tag(provider, settings, EFFORT[provider])
+    done, shas = _done_steps(db, provider)
+    rows = {p: ProductRow(p) for p in ("chapters", "audit", "fix round", "examples", "summary")}
+    data = settings.data_dir
+    con = open_cone(data / "index" / "eddie_cone.sqlite", settings.index_path)
+    shown_con = sqlite3.connect(f"file:{db}?mode=ro", uri=True) if db is not None and db.exists() else None
+    if shown_con is not None:
+        shown_con.row_factory = sqlite3.Row
+    try:
+        facts = chapter_facts(con)
+        wanted = set(chapters) if chapters else {f["chapter"] for f in facts}
+        mathlib = MathlibIndex.load(data)
+        main = next(x for x in facts if x["chapter"] == x["chapters"])
+        consumers = key_consumers(con, main["pillar_id"])
+        chapter_chars = est.visible_tokens * 3
+        for f in facts:
+            if f["chapter"] not in wanted:
+                continue
+            b = build_bundle(con, f["slug"], profile=profile, mathlib=mathlib, facts=facts, consumers=consumers)
+            bounds = next(c for c in est.chapters if c["slug"] == f["slug"])
+            fp = prompts.fingerprint()
+            if "chapters" in products:
+                for k in range(1, passes + 1):
+                    key = f"dc:{b.slug}:{b.sha256[:12]}:{fp}:p{k}:{who}"
+                    if key in done:
+                        rows["chapters"].reusable += 1
+                        continue
+                    bound = bounds["draft_bound"] if k == 1 else bounds["refine_bound"]
+                    rows["chapters"].add(_call(b.chapter, "chapter", bound, max_out, est.ratio, out_e, out_h))
+            shown = latest_passing(shown_con, b.slug, source=provider) if shown_con is not None else None
+            sha = row_sha(shown) if shown else None
+            if "audit" in products:
+                text = audit_mod.audit_input(b, version=1, headline="x" * 80, proof_md=_placeholder(chapter_chars))
+                bound = _bound(audit_mod.instructions(), text, max_out=AUDIT_MAX_OUTPUT[provider], effort=AUDIT_EFFORT,
+                               region=AUDIT_REGION)
+                audit_call = _call(b.chapter, "audit", bound, AUDIT_MAX_OUTPUT[provider], est.ratio,
+                                   AUDIT_VISIBLE + r3[0], AUDIT_VISIBLE + r3[1])
+                if sha and f"proof_audits:{sha}" in shas and "chapters" not in products:
+                    rows["audit"].reusable += 1
+                else:
+                    rows["audit"].add(audit_call)
+                    if r3_fix:
+                        rows["fix round"].add(_call(b.chapter, "fix", bounds["refine_bound"], max_out, est.ratio, out_e,
+                                                    out_h), FLAG_RATE)
+                        rows["fix round"].add(audit_call, FLAG_RATE)
+            if "examples" in products and example_mod.applies(b):
+                text = example_mod.example_input(b, version=1, headline="x" * 80, proof_md=_placeholder(chapter_chars),
+                                                 facts=_facts_stub())
+                bound = _bound(example_mod.instructions(), text, max_out=max_out)
+                if sha and f"proof_examples:{sha}" in shas and "chapters" not in products:
+                    rows["examples"].reusable += 1
+                else:
+                    call = _call(b.chapter, "example", bound, max_out, est.ratio, EXAMPLE_VISIBLE + est.reasoning[0],
+                                 EXAMPLE_VISIBLE + est.reasoning[1])
+                    rows["examples"].add(call)
+                    rows["examples"].add(call, (0.0, 0.5, 1.0))  # its retry, when the first reply fails a check
+        if "summary" in products:
+            n = len(facts)
+            text = "x" * (n * 2_900 + 2_000)
+            bound = _bound(summary_mod.instructions(n), text, max_out=max_out)
+            call = _call(0, "summary", bound, max_out, est.ratio, SUMMARY_VISIBLE + est.reasoning[0],
+                         SUMMARY_VISIBLE + est.reasoning[1])
+            rows["summary"].add(call)
+            rows["summary"].add(call, (0.0, 0.5, 1.0))
+    finally:
+        con.close()
+        if shown_con is not None:
+            shown_con.close()
+    if provider != "ember":  # a $0 provider: shadow prices only
+        for r in rows.values():
+            r.note = "$0 (shadow price shown)"
+    spent = phase_spend_nano(settings.ledger_path, "decompile") if provider == "ember" else 0
+    daily, lifetime = headroom(settings)
+    return ProductForecast(provider=provider, rows=[r for r in rows.values() if r.calls or r.reusable],
+                           phase_spent_nano=spent, cap_nano=cap_nano, committed_nano=est.committed_nano,
+                           lifetime_headroom_nano=lifetime, daily_headroom_nano=daily)
+
+
+def _facts_stub() -> Any:
+    from eddie.decompile.facts import compute
+
+    return compute()
+
+
+def render_products(fc: ProductForecast) -> list[str]:
+    paid = fc.provider == "ember"
+    lines = [f"decompile forecast ({fc.provider}; nothing is sent and no key is read)",
+             f"  {'product':<12} {'calls':>5} {'reused':>6} {'expected':>10} {'+15%':>10} {'high':>10} {'worst':>10}"]
+    for r in fc.rows:
+        lines.append(f"  {r.product:<12} {r.calls:>5} {r.reusable:>6} {usd(r.expected_nano):>10} "
+                     f"{usd(int(r.expected_nano * (1 + RETRY_ALLOWANCE))):>10} {usd(r.high_nano):>10} {usd(r.worst_nano):>10}")
+    lines.append(f"  {'total':<12} {sum(r.calls for r in fc.rows):>5} {sum(r.reusable for r in fc.rows):>6} "
+                 f"{usd(fc.expected_nano):>10} {usd(fc.expected_with_retries_nano):>10} {usd(fc.high_nano):>10} "
+                 f"{usd(fc.worst_nano):>10}")
+    lines.append("  fix-round rows assume R3 flags 40% (expected), 70% (high) or every chapter (worst); worst = every call at "
+                 "max_output with the input upper bound")
+    if not paid:
+        lines.append("  this provider costs $0: the figures are what Ember would have charged")
+        return lines
+    lines.append(f"  phase decompile: spent {usd(fc.phase_spent_nano)} so far; cap {usd(fc.cap_nano)}; "
+                 f"left {usd(fc.remaining_nano)}")
+    if fc.committed_nano is not None:
+        lines.append(f"  ledger {usd(fc.committed_nano)} committed; lifetime headroom {usd(fc.lifetime_headroom_nano or 0)}; "
+                     f"rolling 24 h headroom {usd(fc.daily_headroom_nano or 0)}")
+    verdict = "FITS" if fc.fits else "REFUSED"
+    lines.append(f"  {verdict}: expected + 15% = {usd(fc.expected_with_retries_nano)} against {usd(fc.remaining_nano)} left "
+                 f"(high {usd(fc.high_nano)}); the cap stops scheduling long before the worst case")
+    return lines

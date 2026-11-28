@@ -1,13 +1,25 @@
-"""Proof chapters in a preview database: every version kept, nothing overwritten, nothing shipped.
+"""Proof chapters and their companions in a preview database: every version kept, nothing overwritten.
 
-The table lives in the run's own `--db` (default `data/state/proof_preview.sqlite`), never in
-the canonical `eddie_artifacts.sqlite`: `release.py` ships only the canonical file, so a preview
-cannot reach the cluster by accident. Versions are append-only; the API shows the newest
-`passing` one that still passes today's checks, when `EDDIE_PROOF_DB` points at this file.
+The tables live in the run's own `--db` (default `data/state/proof_preview.sqlite`), never in the
+canonical `eddie_artifacts.sqlite`. Nothing here is shipped: `decompile promote` copies the Ember
+rows a release may carry into a separate `proof_public.sqlite` (statements only, see promote.py).
+
+Four kinds of row, each append-only and each labelled with the `source` that wrote it (mock,
+gemma4 or ember, derived from the backend that answered):
+
+* `proof_chapters`: the chapter versions (the API shows one per chapter: the newest passing Ember
+  version that still passes today's checks, else in a preview the newest gemma4 one);
+* `proof_audits`: R3's rigor audit of one exact chapter version (joined by the version's content sha);
+* `proof_examples`: a worked example written for one exact chapter version;
+* `proof_summaries`: the 20-step summary, with the chapter versions it read.
+
+Triggers refuse a row whose source does not match its backend, ids and cost: an Ember row needs a
+real (non-mock) response id, a call id and a cost; a gemma4 row comes from the dgx lane at $0.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 import time
@@ -17,9 +29,31 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-PROVIDERS = ("mock", "local", "ember")
+PROVIDERS = ("mock", "local", "ember")  # the lane column (local = the gateway's gemma4)
+SOURCES = ("mock", "gemma4", "ember")
+SOURCE_RANK = {"ember": 0, "gemma4": 1, "mock": 2}
+PRODUCT_TABLES = ("proof_chapters", "proof_audits", "proof_examples", "proof_summaries")
+VERDICTS = ("faithful", "needs_fix", "unfaithful")
 
-SCHEMA = """
+_CALL_COLUMNS = """
+    source TEXT NOT NULL CHECK (source IN ('mock', 'gemma4', 'ember')),
+    provider TEXT NOT NULL CHECK (provider IN ('mock', 'local', 'ember')),
+    backend TEXT NOT NULL,
+    model TEXT,
+    step_key TEXT,
+    call_id TEXT,
+    response_id TEXT,
+    finish TEXT,
+    input_tokens INTEGER,
+    output_tokens INTEGER,
+    reasoning_tokens INTEGER,
+    cost_nano INTEGER NOT NULL DEFAULT 0,
+    shadow_nano INTEGER NOT NULL DEFAULT 0,
+    latency_ms INTEGER,
+    prompt_version TEXT NOT NULL,
+    created_at REAL NOT NULL"""
+
+SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS proof_bundles (
     sha256 TEXT PRIMARY KEY,
     pillar_slug TEXT NOT NULL,
@@ -43,7 +77,7 @@ CREATE TABLE IF NOT EXISTS proof_chapters (
     review_md TEXT,
     problems TEXT NOT NULL DEFAULT '[]',
     warnings TEXT NOT NULL DEFAULT '[]',
-    stats TEXT NOT NULL DEFAULT '{}',
+    stats TEXT NOT NULL DEFAULT '{{}}',
     bundle_sha256 TEXT NOT NULL REFERENCES proof_bundles(sha256),
     step_key TEXT,
     call_id TEXT,
@@ -60,7 +94,64 @@ CREATE TABLE IF NOT EXISTS proof_chapters (
     UNIQUE (pillar_slug, version)
 );
 CREATE INDEX IF NOT EXISTS proof_chapters_slug ON proof_chapters(pillar_slug, status, version);
+CREATE TABLE IF NOT EXISTS proof_audits (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    pillar_slug TEXT NOT NULL,
+    chapter INTEGER NOT NULL,
+    chapter_version INTEGER NOT NULL,
+    chapter_sha TEXT NOT NULL,
+    round INTEGER NOT NULL CHECK (round IN (1, 2)),
+    status TEXT NOT NULL CHECK (status IN ('passing', 'failed')),
+    verdict TEXT CHECK (verdict IS NULL OR verdict IN ('faithful', 'needs_fix', 'unfaithful')),
+    notes_md TEXT NOT NULL,
+    items TEXT NOT NULL DEFAULT '[]',
+    problems TEXT NOT NULL DEFAULT '[]',
+    warnings TEXT NOT NULL DEFAULT '[]',{_CALL_COLUMNS}
+);
+CREATE INDEX IF NOT EXISTS proof_audits_sha ON proof_audits(chapter_sha, round, status);
+CREATE TABLE IF NOT EXISTS proof_examples (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    pillar_slug TEXT NOT NULL,
+    chapter INTEGER NOT NULL,
+    chapter_version INTEGER NOT NULL,
+    chapter_sha TEXT NOT NULL,
+    facts_sha TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('passing', 'failed')),
+    title TEXT,
+    example_md TEXT NOT NULL,
+    problems TEXT NOT NULL DEFAULT '[]',
+    warnings TEXT NOT NULL DEFAULT '[]',
+    stats TEXT NOT NULL DEFAULT '{{}}',{_CALL_COLUMNS}
+);
+CREATE INDEX IF NOT EXISTS proof_examples_sha ON proof_examples(chapter_sha, status);
+CREATE TABLE IF NOT EXISTS proof_summaries (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    version INTEGER NOT NULL UNIQUE,
+    status TEXT NOT NULL CHECK (status IN ('passing', 'failed')),
+    title TEXT,
+    arc_md TEXT NOT NULL,
+    steps TEXT NOT NULL DEFAULT '[]',
+    outlook_md TEXT NOT NULL DEFAULT '',
+    inputs TEXT NOT NULL DEFAULT '[]',
+    inputs_sha TEXT NOT NULL,
+    problems TEXT NOT NULL DEFAULT '[]',
+    warnings TEXT NOT NULL DEFAULT '[]',
+    stats TEXT NOT NULL DEFAULT '{{}}',{_CALL_COLUMNS}
+);
 """
+
+# Provenance, enforced by the database itself for every product table (new rows and updates).
+_RULE = ("(NEW.source = 'ember' AND NEW.backend = 'ember' AND NEW.provider = 'ember' AND NEW.call_id IS NOT NULL "
+         "AND NEW.response_id IS NOT NULL AND NEW.response_id NOT LIKE 'resp_mock_%' AND NEW.cost_nano > 0) "
+         "OR (NEW.source = 'gemma4' AND NEW.backend = 'dgx' AND NEW.provider = 'local' AND NEW.cost_nano = 0 "
+         "AND lower(COALESCE(NEW.model, '')) LIKE 'gemma4%') "
+         "OR (NEW.source = 'mock' AND NEW.backend = 'mock' AND NEW.provider = 'mock' AND NEW.cost_nano = 0)")
+
+
+def _triggers(table: str) -> list[str]:
+    msg = f"{table}: the source does not match the backend, ids and cost that wrote the row"
+    return [f"CREATE TRIGGER IF NOT EXISTS {table}_provenance_{when.lower()} BEFORE {when} ON {table} "
+            f"WHEN NOT ({_RULE}) BEGIN SELECT RAISE(ABORT, '{msg}'); END" for when in ("INSERT", "UPDATE")]
 
 
 class ProofStoreError(ValueError):
@@ -78,21 +169,72 @@ class Version:
     proof_md: str
     problems: list[str]
     warnings: list[str]
+    source: str = "mock"
+    bundle_sha256: str = ""
+
+    @property
+    def sha(self) -> str:
+        return version_sha(self.headline, self.proof_md, self.bundle_sha256)
+
+
+def version_sha(headline: str | None, proof_md: str, bundle_sha256: str) -> str:
+    """A chapter version's identity by content: what its audit, example and the summary are keyed on."""
+    h = hashlib.sha256()
+    for part in (headline or "", proof_md, bundle_sha256):
+        h.update(part.encode("utf-8"))
+        h.update(b"\0")
+    return h.hexdigest()
+
+
+def _columns(con: sqlite3.Connection, table: str) -> set[str]:
+    return {r[1] for r in con.execute(f"PRAGMA table_info({table})")}
+
+
+def migrate(con: sqlite3.Connection) -> None:
+    """Bring an open write transaction's database to the current schema (idempotent): schema dc1 had no
+    `source`, no one-row-per-call rule, no frozen verdict and no provenance triggers. The migration
+    backfills `source` from the backend and the model, and refuses rows it cannot label."""
+    cols = _columns(con, "proof_chapters")
+    if "source" not in cols:
+        con.execute("ALTER TABLE proof_chapters ADD COLUMN source TEXT")
+        con.execute("UPDATE proof_chapters SET source = CASE WHEN backend = 'ember' THEN 'ember' "
+                    "WHEN backend = 'dgx' AND lower(COALESCE(model, '')) LIKE 'gemma4%' THEN 'gemma4' "
+                    "WHEN backend = 'mock' THEN 'mock' END")
+        bad = con.execute("SELECT COUNT(*) FROM proof_chapters WHERE source IS NULL").fetchone()[0]
+        if bad:
+            raise ProofStoreError(f"{bad} proof chapter rows come from a backend or model this store cannot label")
+    if "checked_verdict" not in cols:  # set only by promote: a verdict frozen on the host, trusted as is
+        con.execute("ALTER TABLE proof_chapters ADD COLUMN checked_verdict TEXT")
+        con.execute("ALTER TABLE proof_chapters ADD COLUMN checks_fingerprint TEXT")
+    if "statements_only" not in _columns(con, "proof_bundles"):
+        con.execute("ALTER TABLE proof_bundles ADD COLUMN statements_only INTEGER NOT NULL DEFAULT 0")
+    for table in PRODUCT_TABLES:
+        con.execute(f"CREATE UNIQUE INDEX IF NOT EXISTS {table}_call ON {table}(call_id) WHERE call_id IS NOT NULL")
+        for statement in _triggers(table):
+            con.execute(statement)
 
 
 def ensure_schema(con: sqlite3.Connection) -> None:
+    """Create and migrate through `con` (autocommit): the tables first, then the migration in one write
+    transaction, so two processes opening an old file at once cannot race."""
     con.executescript(SCHEMA)
+    con.execute("BEGIN IMMEDIATE")
+    try:
+        migrate(con)
+    except BaseException:
+        con.execute("ROLLBACK")
+        raise
+    con.execute("COMMIT")
 
 
 class ProofStore:
     def __init__(self, path: Path) -> None:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        con = sqlite3.connect(self.path, timeout=30)
+        con = sqlite3.connect(self.path, timeout=30, isolation_level=None)
         try:
             con.execute("PRAGMA journal_mode=DELETE")
             ensure_schema(con)
-            con.commit()
         finally:
             con.close()
 
@@ -111,56 +253,113 @@ class ProofStore:
         finally:
             con.close()
 
+    @contextmanager
+    def read(self) -> Iterator[sqlite3.Connection]:
+        con = sqlite3.connect(f"file:{self.path}?mode=ro", uri=True)
+        try:
+            con.row_factory = sqlite3.Row
+            yield con
+        finally:
+            con.close()
+
     def put_bundle(self, sha256: str, slug: str, profile: str, bundle: dict[str, Any]) -> None:
         with self._tx() as con:
             con.execute("INSERT OR IGNORE INTO proof_bundles (sha256, pillar_slug, profile, bundle_json, created_at) "
                         "VALUES (?, ?, ?, ?, ?)", (sha256, slug, profile, json.dumps(bundle, ensure_ascii=False), time.time()))
 
-    def add_version(self, *, slug: str, chapter: int, title: str, pass_: int, status: str, provider: str, backend: str,
-                    model: str | None, headline: str | None, proof_md: str, review_md: str | None, problems: list[str],
-                    warnings: list[str], stats: dict[str, Any], bundle_sha256: str, step_key: str | None,
-                    call_id: str | None, response_id: str | None, finish: str | None, input_tokens: int | None,
-                    output_tokens: int | None, reasoning_tokens: int | None, cost_nano: int, shadow_nano: int,
-                    latency_ms: int | None, prompt_version: str) -> Version:
+    def bundle(self, sha256: str) -> dict[str, Any] | None:
+        with self.read() as con:
+            r = con.execute("SELECT bundle_json FROM proof_bundles WHERE sha256 = ?", (sha256,)).fetchone()
+        return json.loads(r[0]) if r else None
+
+    @staticmethod
+    def _check_call(source: str, provider: str, call_id: str | None, response_id: str | None) -> None:
+        if source not in SOURCES:
+            raise ProofStoreError(f"unknown source {source!r}")
         if provider not in PROVIDERS:
             raise ProofStoreError(f"unknown provider {provider!r}")
-        if provider == "ember" and (not call_id or not response_id):
-            raise ProofStoreError("an Ember proof chapter needs the ledger call_id and the response_id")
+        if source == "ember" and (not call_id or not response_id):
+            raise ProofStoreError("an Ember row needs the ledger call_id and the response_id")
+
+    def _existing(self, con: sqlite3.Connection, table: str, call_id: str | None) -> sqlite3.Row | None:
+        if not call_id:
+            return None
+        return con.execute(f"SELECT * FROM {table} WHERE call_id = ?", (call_id,)).fetchone()
+
+    def add_version(self, *, slug: str, chapter: int, title: str, pass_: int, status: str, source: str, provider: str,
+                    backend: str, model: str | None, headline: str | None, proof_md: str, review_md: str | None,
+                    problems: list[str], warnings: list[str], stats: dict[str, Any], bundle_sha256: str,
+                    step_key: str | None, call_id: str | None, response_id: str | None, finish: str | None,
+                    input_tokens: int | None, output_tokens: int | None, reasoning_tokens: int | None, cost_nano: int,
+                    shadow_nano: int, latency_ms: int | None, prompt_version: str) -> Version:
+        self._check_call(source, provider, call_id, response_id)
         with self._tx() as con:
+            old = self._existing(con, "proof_chapters", call_id)
+            if old is not None:  # the same answer stored again (a resume after a crash): one version per call
+                return _version(old)
             row = con.execute("SELECT COALESCE(MAX(version), 0) FROM proof_chapters WHERE pillar_slug = ?", (slug,)).fetchone()
             version = int(row[0]) + 1
             cur = con.execute(
                 "INSERT INTO proof_chapters (pillar_slug, chapter, title, version, pass, status, provider, backend, model, "
                 "headline, proof_md, review_md, problems, warnings, stats, bundle_sha256, step_key, call_id, response_id, "
                 "finish, input_tokens, output_tokens, reasoning_tokens, cost_nano, shadow_nano, latency_ms, prompt_version, "
-                "created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "created_at, source) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (slug, chapter, title, version, pass_, status, provider, backend, model, headline, proof_md, review_md,
                  json.dumps(problems), json.dumps(warnings), json.dumps(stats), bundle_sha256, step_key, call_id,
                  response_id, finish, input_tokens, output_tokens, reasoning_tokens, cost_nano, shadow_nano, latency_ms,
-                 prompt_version, time.time()))
+                 prompt_version, time.time(), source))
             vid = int(cur.lastrowid or 0)
-        return Version(vid, slug, version, pass_, status, headline, proof_md, problems, warnings)
+        return Version(vid, slug, version, pass_, status, headline, proof_md, problems, warnings, source, bundle_sha256)
 
-    def by_step(self, step_key: str) -> Version | None:
+    def add_product(self, table: str, row: dict[str, Any]) -> dict[str, Any]:
+        """Insert one audit, example or summary row (idempotent on call_id); returns the stored row."""
+        if table not in PRODUCT_TABLES[1:]:
+            raise ProofStoreError(f"unknown product table {table!r}")
+        self._check_call(row["source"], row["provider"], row.get("call_id"), row.get("response_id"))
+        row = {**row, "created_at": row.get("created_at") or time.time()}
+        for k in ("items", "problems", "warnings", "stats", "steps", "inputs"):
+            if k in row and not isinstance(row[k], str):
+                row[k] = json.dumps(row[k], ensure_ascii=False)
         with self._tx() as con:
-            r = con.execute("SELECT * FROM proof_chapters WHERE step_key = ? ORDER BY version DESC LIMIT 1",
-                            (step_key,)).fetchone()
-        return _version(r) if r else None
+            old = self._existing(con, table, row.get("call_id"))
+            if old is not None:
+                return dict(old)
+            if table == "proof_summaries" and "version" not in row:
+                row["version"] = int(con.execute("SELECT COALESCE(MAX(version), 0) FROM proof_summaries").fetchone()[0]) + 1
+            cols = ", ".join(row)
+            marks = ", ".join("?" for _ in row)
+            cur = con.execute(f"INSERT INTO {table} ({cols}) VALUES ({marks})", tuple(row.values()))
+            out = con.execute(f"SELECT * FROM {table} WHERE id = ?", (cur.lastrowid,)).fetchone()
+        return dict(out)
+
+    def by_step(self, step_key: str, *, source: str | None = None, table: str = "proof_chapters") -> Any:
+        """What a finished step stored, but only if the same source wrote it (a mock step never stands in
+        for an Ember one, whatever their keys)."""
+        sql = f"SELECT * FROM {table} WHERE step_key = ?" + (" AND source = ?" if source else "") + " ORDER BY id DESC LIMIT 1"
+        with self._tx() as con:
+            r = con.execute(sql, (step_key, source) if source else (step_key,)).fetchone()
+        if r is None:
+            return None
+        return _version(r) if table == "proof_chapters" else dict(r)
 
     def versions(self, slug: str | None = None) -> list[sqlite3.Row]:
-        con = sqlite3.connect(f"file:{self.path}?mode=ro", uri=True)
-        try:
-            con.row_factory = sqlite3.Row
+        with self.read() as con:
             if slug is None:
                 return con.execute("SELECT * FROM proof_chapters ORDER BY pillar_slug, version").fetchall()
             return con.execute("SELECT * FROM proof_chapters WHERE pillar_slug = ? ORDER BY version", (slug,)).fetchall()
-        finally:
-            con.close()
+
+    def rows(self, table: str, where: str = "1", args: tuple = ()) -> list[dict[str, Any]]:
+        if table not in PRODUCT_TABLES:
+            raise ProofStoreError(f"unknown table {table!r}")
+        with self.read() as con:
+            return [dict(r) for r in con.execute(f"SELECT * FROM {table} WHERE {where} ORDER BY id", args)]
 
 
 def _version(r: sqlite3.Row) -> Version:
+    keys = r.keys()
     return Version(r["id"], r["pillar_slug"], r["version"], r["pass"], r["status"], r["headline"], r["proof_md"],
-                   json.loads(r["problems"]), json.loads(r["warnings"]))
+                   json.loads(r["problems"]), json.loads(r["warnings"]), r["source"] if "source" in keys else "mock",
+                   r["bundle_sha256"])
 
 
 def recheck(headline: str | None, proof_md: str, bundle: Any) -> list[str]:
@@ -178,23 +377,105 @@ def recheck(headline: str | None, proof_md: str, bundle: Any) -> list[str]:
     return check_doc(doc, b, katex=None, require_katex=False).problems
 
 
-def latest_passing(con: sqlite3.Connection, slug: str, schema: str = "main") -> dict[str, Any] | None:
-    """The newest version of a chapter that passed its checks and still passes today's, with its bundle."""
+def has_table(con: sqlite3.Connection, schema: str, table: str) -> bool:
     try:
-        rows = con.execute(
-            f"SELECT c.*, b.bundle_json FROM {schema}.proof_chapters c JOIN {schema}.proof_bundles b ON b.sha256 = c.bundle_sha256 "
-            "WHERE c.pillar_slug = ? AND c.status = 'passing' ORDER BY c.version DESC", (slug,)).fetchall()
+        return con.execute(f"SELECT 1 FROM {schema}.sqlite_master WHERE type = 'table' AND name = ?",
+                           (table,)).fetchone() is not None
+    except sqlite3.OperationalError:
+        return False
+
+
+def _shown(con: sqlite3.Connection, schema: str, where: str, args: tuple, source: str | None) -> dict[str, dict[str, Any]]:
+    """slug -> the version shown: Ember first, then gemma4, then mock; within a source the newest that
+    passes today's checks. A promoted row (statements-only bundle) carries the verdict frozen on the host
+    and is trusted as is: rechecking it against a reduced bundle would decide nothing."""
+    if not has_table(con, schema, "proof_chapters"):
+        return {}
+    cols = _columns_in(con, schema, "proof_chapters")
+    # a preview the API opens read-only may predate the migration: label its rows as the migration would
+    derived = "CASE c.backend WHEN 'ember' THEN 'ember' WHEN 'dgx' THEN 'gemma4' ELSE 'mock' END"
+    src = "c.source" if "source" in cols else derived
+    more = "" if "source" in cols else f", {derived} AS source"
+    more += "" if "checked_verdict" in cols else ", NULL AS checked_verdict"
+    extra = f" AND {src} = ?" if source else ""
+    rows = con.execute(
+        f"SELECT c.*{more}, b.bundle_json FROM {schema}.proof_chapters c "
+        f"JOIN {schema}.proof_bundles b ON b.sha256 = c.bundle_sha256 WHERE c.status = 'passing' AND {where}{extra}",
+        args + ((source,) if extra else ())).fetchall()
+    best: dict[str, dict[str, Any]] = {}
+    ordered = sorted(rows, key=lambda r: (r["pillar_slug"], SOURCE_RANK.get(r["source"], 9), -r["version"]))
+    for r in ordered:
+        slug = r["pillar_slug"]
+        if slug in best:
+            continue
+        if r["checked_verdict"] == "passing" or not recheck(r["headline"], r["proof_md"], json.loads(r["bundle_json"])):
+            best[slug] = dict(r)
+    return best
+
+
+def _columns_in(con: sqlite3.Connection, schema: str, table: str) -> set[str]:
+    return {r[1] for r in con.execute(f"PRAGMA {schema}.table_info({table})")}
+
+
+def latest_passing(con: sqlite3.Connection, slug: str, schema: str = "main", *, source: str | None = None) -> dict[str, Any] | None:
+    """The version of a chapter that is shown (see `_shown`), with its bundle; `source` restricts it to one
+    writer (a product of an Ember run reads only Ember versions)."""
+    try:
+        return _shown(con, schema, "c.pillar_slug = ?", (slug,), source).get(slug)
     except sqlite3.OperationalError:
         return None
-    for r in rows:
-        if not recheck(r["headline"], r["proof_md"], json.loads(r["bundle_json"])):
-            return dict(r)
-    return None
+
+
+def shown_versions(con: sqlite3.Connection, schema: str = "main", *, source: str | None = None) -> dict[str, dict[str, Any]]:
+    try:
+        return _shown(con, schema, "1", (), source)
+    except sqlite3.OperationalError:
+        return {}
 
 
 def passing_slugs(con: sqlite3.Connection, schema: str = "main") -> set[str]:
-    try:
-        slugs = [r[0] for r in con.execute(f"SELECT DISTINCT pillar_slug FROM {schema}.proof_chapters WHERE status = 'passing'")]
-    except sqlite3.OperationalError:
-        return set()
-    return {s for s in slugs if latest_passing(con, s, schema) is not None}
+    return set(shown_versions(con, schema))
+
+
+def row_sha(row: dict[str, Any]) -> str:
+    return version_sha(row.get("headline"), row["proof_md"], row["bundle_sha256"])
+
+
+def audit_for(con: sqlite3.Connection, schema: str, sha: str, source: str | None = None) -> dict[str, Any] | None:
+    """The newest passing audit of exactly this chapter version (the re-audit wins over the first)."""
+    if not has_table(con, schema, "proof_audits"):
+        return None
+    sql = f"SELECT * FROM {schema}.proof_audits WHERE chapter_sha = ? AND status = 'passing'"
+    args: tuple = (sha,)
+    if source:
+        sql += " AND source = ?"
+        args += (source,)
+    r = con.execute(sql + " ORDER BY round DESC, id DESC LIMIT 1", args).fetchone()
+    return dict(r) if r else None
+
+
+def example_for(con: sqlite3.Connection, schema: str, sha: str, source: str | None = None) -> dict[str, Any] | None:
+    if not has_table(con, schema, "proof_examples"):
+        return None
+    sql = f"SELECT * FROM {schema}.proof_examples WHERE chapter_sha = ? AND status = 'passing'"
+    args: tuple = (sha,)
+    if source:
+        sql += " AND source = ?"
+        args += (source,)
+    r = con.execute(sql + " ORDER BY id DESC LIMIT 1", args).fetchone()
+    return dict(r) if r else None
+
+
+def latest_summary(con: sqlite3.Connection, schema: str = "main", *, source: str | None = None) -> dict[str, Any] | None:
+    """The newest passing summary, Ember first."""
+    if not has_table(con, schema, "proof_summaries"):
+        return None
+    sql = f"SELECT * FROM {schema}.proof_summaries WHERE status = 'passing'"
+    args: tuple = ()
+    if source:
+        sql += " AND source = ?"
+        args = (source,)
+    rows = con.execute(sql, args).fetchall()
+    if not rows:
+        return None
+    return dict(sorted(rows, key=lambda r: (SOURCE_RANK.get(r["source"], 9), -r["version"]))[0])

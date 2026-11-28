@@ -36,6 +36,7 @@ def resolver(bundle: Bundle) -> dict[str, str]:
 
 NAME_THEN_CHIP = re.compile(r"`([^`\n]+)`([ \t]*)\[\[lean:([^\]\s]+)\]\]")  # mirrored in web/src/MathProse.tsx
 ALT_TAG = re.compile(r"\[\[(?:L|M|Lean|LEAN|lean4|Lean4)\s*:\s*([^\]\s]+)\]\]")  # [[M:RiemannHypothesis]]
+BARE_LABEL = re.compile(r"\[\[([LM]\d+)\]\]")  # [[L20]]: a source label without the lean: prefix
 
 
 def _resolve(name: str, table: dict[str, str]) -> str | None:
@@ -66,7 +67,7 @@ def normalize(md: str, table: dict[str, str]) -> tuple[str, int]:
         changed += 1
         return f"[[lean:{target}]]"
 
-    out = TAG.sub(fix, ALT_TAG.sub(alt, md))
+    out = TAG.sub(fix, BARE_LABEL.sub(alt, ALT_TAG.sub(alt, md)))
 
     def dedupe(m: re.Match[str]) -> str:  # "`allChi` [[lean:allChi]]" shows the name twice; the chip alone says it
         nonlocal changed
@@ -77,3 +78,21 @@ def normalize(md: str, table: dict[str, str]) -> tuple[str, int]:
         return f"[[lean:{name}]]"
 
     return NAME_THEN_CHIP.sub(dedupe, out), changed
+
+
+def untag_unquoted(md: str, names: set[str], exists) -> tuple[str, int]:
+    """A tag naming a real archive declaration that this chapter's source does not quote cannot be opened
+    by the reader, and the chapter never saw its statement: it becomes a plain `code` name (a warning).
+    A tag naming nothing in the archive stays, for the checks to refuse; so does a labelled Theorem or
+    Lemma block, which is then left without a tag and is refused as such."""
+    count = 0
+
+    def fix(m: re.Match[str]) -> str:
+        nonlocal count
+        name = m.group(1)
+        if name in names or name.startswith("Example.") or not exists(name):
+            return m.group(0)
+        count += 1
+        return f"`{name}`"
+
+    return TAG.sub(fix, md), count

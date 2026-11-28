@@ -203,3 +203,29 @@ def prose_text(md: str) -> str:
     for block in blocks(md):
         parts.append("".join(s.text if s.kind == "text" else " " for s in split_math(block)))
     return "\n\n".join(parts)
+
+
+_TEXT_ARG = re.compile(r"\\(text|mathrm|operatorname|texttt|textit|textbf|textsf|mathit)\{([^{}]*)\}")
+_BARE_UNDERSCORE = re.compile(r"(?<!\\)_")
+_CODE_RUN = re.compile(r"(`+)(.*?)\1", re.S)
+
+
+def escape_text_underscores(md: str) -> tuple[str, int]:
+    """`\\text{closed_of_min}` does not render (KaTeX reads `_` as a subscript); `\\text{closed\\_of\\_min}`
+    does, and says the same. Escapes bare underscores inside text-like macros, outside code spans.
+    Returns the text and how many underscores were escaped."""
+    count = 0
+
+    def arg(m: re.Match[str]) -> str:
+        nonlocal count
+        fixed, n = _BARE_UNDERSCORE.subn(r"\\_", m.group(2))
+        count += n
+        return f"\\{m.group(1)}{{{fixed}}}"
+
+    out, last = [], 0
+    for m in _CODE_RUN.finditer(md):
+        out.append(_TEXT_ARG.sub(arg, md[last:m.start()]))
+        out.append(m.group(0))
+        last = m.end()
+    out.append(_TEXT_ARG.sub(arg, md[last:]))
+    return "".join(out), count
