@@ -21,6 +21,7 @@ from eddie.decompile.store import (
     example_for,
     latest_passing,
     latest_summary,
+    passes_today,
     recheck,
     row_sha,
 )
@@ -64,11 +65,11 @@ def _when(ts: float | None) -> str:
     return dt.datetime.fromtimestamp(ts, tz=dt.UTC).strftime("%Y-%m-%d %H:%M UTC") if ts else "?"
 
 
-def _who(v: dict[str, Any]) -> str:
+def _who(v: dict[str, Any], region: str = "R4") -> str:
     src = v.get("source") or ("gemma4" if v.get("provider") == "local" else v.get("provider"))
     if src == "ember":
         cost = (v.get("cost_nano") or 0) / 1e9
-        return (f"written by Ember (muse-ember-1.0, R4) for ${cost:.6f}, {v.get('input_tokens') or '?'} in / "
+        return (f"written by Ember (muse-ember-1.0, {region}) for ${cost:.6f}, {v.get('input_tokens') or '?'} in / "
                 f"{v.get('output_tokens') or '?'} out tokens, response `{v.get('response_id')}`")
     if src == "gemma4":
         return f"a $0 gemma4 draft (`{v.get('model') or 'gemma4'}`), not Ember"
@@ -92,6 +93,8 @@ def chapter_report(db: Path, chapter: int, *, artifacts_db: Path, shots: Path) -
     passing = {v["version"] for v in versions if v["status"] == "passing"}
     stale = {v["version"] for v in versions if v["version"] in passing and (not shown or v["version"] != shown["version"])
              and recheck(v["headline"], v["proof_md"], _bundle(db, v["bundle_sha256"]))}
+    revived = {v["version"] for v in versions if v["status"] == "failed" and passes_today(
+        v["status"], json.loads(v["problems"]), v["headline"], v["proof_md"], _bundle(db, v["bundle_sha256"]))}
     pick = shown or versions[-1]
     bundle = _bundle(db, pick["bundle_sha256"])
     before = _before(artifacts_db, slug)
@@ -102,14 +105,17 @@ def chapter_report(db: Path, chapter: int, *, artifacts_db: Path, shots: Path) -
         lines.append("**Nothing is shown for this chapter yet:** no version passed every check (see the table).")
     if audit:
         lines.append(f"**R3's audit of this version:** {audit['verdict']}" + (" (after one fix round)" if audit["round"] == 2 else "")
-                     + f", {_who(audit)}.")
+                     + f", {_who(audit, 'R3')}.")
     if example:
         lines.append(f"**Worked example:** {example['title']}, {_who(example)}.")
     lines += ["", "| version | pass | source | status | words | formulas | tags | problems | warnings | in tokens | out tokens | cost |",
               "|---|---|---|---|---|---|---|---|---|---|---|---|"]
     for v in versions:
         st = json.loads(v["stats"] or "{}")
-        status = "passed then, fails today's checks" if v["version"] in stale else v["status"]
+        status = ("passed then, fails today's checks" if v["version"] in stale
+                  else "failed then, passes today's checks" if v["version"] in revived else v["status"])
+        if shown and v["version"] == shown["version"]:
+            status += " (shown)"
         lines.append(f"| {v['version']} | {v['pass']} | {v.get('source') or v['provider']} | {status} | {st.get('words', '')} | "
                      f"{st.get('formulas', '')} | {st.get('tags', '')} | {len(json.loads(v['problems']))} | "
                      f"{len(json.loads(v['warnings']))} | {v['input_tokens'] or ''} | {v['output_tokens'] or ''} | "

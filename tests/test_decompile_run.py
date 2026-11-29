@@ -315,9 +315,16 @@ def test_the_report_puts_the_proof_beside_the_served_text(world, tmp_path):
     text = written[0].read_text()
     for needle in ("**Shown:** version 2", "mock rehearsal text, not written by a model", "## The proof chapter",
                    "## Before: the chapter as the site serves it today", "## The Lean source the proof was written from",
-                   "review notes", "R3's audit of this version", f"after-{slug}-proof.png", "| 1 | 1 | mock | passing |"):
+                   "review notes", "R3's audit of this version", f"after-{slug}-proof.png", "| 1 | 1 | mock | passing |",
+                   "| 2 | 2 | mock | passing (shown) |"):
         assert needle in text, needle
     assert "## Mathematical goal and intuition" in text and "(no stored chapter text)" in text
+    from eddie.decompile.report import _who
+
+    ember = {"source": "ember", "cost_nano": 7_185_000, "input_tokens": 45_510, "output_tokens": 5_268,
+             "response_id": "resp_demo"}
+    assert "(muse-ember-1.0, R3) for $0.007185" in _who(ember, "R3")  # an R3 review is not credited to R4
+    assert "(muse-ember-1.0, R4)" in _who(ember)
 
 
 def test_the_spend_menu_prices_six_products_from_the_same_model(world):
