@@ -587,3 +587,41 @@ def test_citing_a_name_is_not_quoting_a_proof_body():
     assert lines == {"exact rh_of_every allChi riemannZeta_two_ne_zero"}
     assert verbatim("By [[lean:UpperTheory.FinalTheorems.everyCharacter]], applied directly.", lines) == []
     assert verbatim("The proof is `exact rh_of_every allChi riemannZeta_two_ne_zero`.", lines)
+
+
+def _hyp_bundle():
+    from eddie.decompile.bundle import Bundle, SourceDecl
+
+    def decl(i, name, kind, text):
+        return SourceDecl(label=f"L{i}", id=i, name=name, kind=kind, module="M", path="M.lean", lines=(i, i), chapter=3,
+                          chapter_title="T", role="main", imported=False, text=text, truncated=False, context=None)
+
+    decls = [decl(1, "Demo.Good", "def", "def Good : Prop := ∀ n : ℕ, n = n"),
+             decl(2, "Demo.Ty", "abbrev", "abbrev Ty : Type := ℕ"),
+             decl(3, "Demo.t4", "theorem", "theorem t4 (h : Demo.Good) : True := trivial"),
+             decl(4, "Demo.t5", "theorem", "theorem t5 (h : Demo.Good) : True := trivial"),
+             decl(5, "Demo.t6", "theorem", "theorem t6 (f : ℕ → ℕ) : ∃ φ, (φ : Demo.Ty) = f 0 := ⟨_, rfl⟩")]
+    return Bundle(slug="t", chapter=3, chapters=20, title="T", tier_label="Foundations", act="Act I", profile="local",
+                  budget_bytes=1000, decls=decls, mathlib=[], mathlib_rev=None, mathlib_missing=[], builds_on=[], feeds=[],
+                  key_order=[])
+
+
+def _hyp_problems(t4: str, t5: str) -> list[str]:
+    from eddie.decompile.checks import check_doc
+    from eddie.decompile.parse import parse_reply
+
+    md = ("HEADLINE: h\n\n## Mathematical goal and intuition\n\nGoal.\n\n## Key definitions and objects\n\n"
+          "**Definition 1.** [[lean:Demo.Good]] Good means $n = n$ for every $n$.\n\n"
+          "## Intermediate lemmas and chokepoint reductions\n\n**Theorem 6.** [[lean:Demo.t6]] For every $f$ there is "
+          "$\\varphi$ with $\\varphi = f(0)$.\n\n## Main theorem and step-by-step proof\n\n" + t4 + "\n\n" + t5)
+    return [p for p in check_doc(parse_reply(md), _hyp_bundle(), katex=None, require_katex=False).problems if "drops its hypothesis" in p]
+
+
+def test_a_named_hypothesis_is_a_prop_and_may_be_named_by_the_block_referred_to():
+    named = "**Theorem 4.** [[lean:Demo.t4]] Assume Good [[lean:Demo.Good]]. Then the claim holds."
+    # a type ascription `(φ : Ty)` is not a hypothesis, and "the same hypothesis as Theorem 4" names it through Theorem 4
+    assert _hyp_problems(named, "**Theorem 5.** [[lean:Demo.t5]] Assume the same hypothesis as Theorem 4. Then it holds.") == []
+    # ... but only when Theorem 4 itself names it, and only when that block exists
+    unnamed = "**Theorem 4.** [[lean:Demo.t4]] Under a condition, the claim holds for all inputs here."
+    assert len(_hyp_problems(unnamed, "**Theorem 5.** [[lean:Demo.t5]] Assume the same hypothesis as Theorem 4. Then it holds.")) == 2
+    assert len(_hyp_problems(named, "**Theorem 5.** [[lean:Demo.t5]] Assume the same hypothesis as Theorem 9. Then it holds.")) == 1

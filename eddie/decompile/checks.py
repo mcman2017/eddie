@@ -103,6 +103,18 @@ def _statement_units(doc: ProofDoc) -> list[tuple[str, str]]:
     return units
 
 
+LABEL_NUMBER = re.compile(r"^\s*\*\*\s*(Theorem|Lemma|Proposition|Corollary|Definition|Claim)\s+(\d+)", re.I)
+REFERENCE = re.compile(r"\b(Theorem|Lemma|Proposition|Corollary|Definition|Claim)\s+(\d+)\b", re.I)
+
+
+def _referenced(block: str, labelled: dict[str, str]) -> list[str]:
+    """The other labelled blocks of the chapter this one refers to by label ("as Theorem 4")."""
+    own = LABEL_NUMBER.match(block)
+    me = f"{own.group(1).lower()} {own.group(2)}" if own else None
+    keys = {f"{k.lower()} {n}" for k, n in REFERENCE.findall(prose_text(block))} - {me}
+    return [labelled[k] for k in sorted(keys) if k in labelled]
+
+
 def _states_a_proposition(kind: str | None, text: str) -> bool:
     """A theorem or lemma, or a definition of a Prop: what the text must state in full."""
     if kind in ("theorem", "lemma"):
@@ -378,7 +390,9 @@ def check_doc(doc: ProofDoc, bundle: Bundle, *, katex: KatexChecker | None, requ
     raw = {**{m.name: m.text for m in bundle.mathlib}, **{d.name: d.text for d in bundle.decls}}
     table = resolver(bundle)
     prev: set[tuple[str, str]] = set()
-    for label, block in _statement_units(doc):
+    units = _statement_units(doc)
+    labelled = {f"{m.group(1).lower()} {m.group(2)}": b for _, b in units if (m := LABEL_NUMBER.match(b))}
+    for label, block in units:
         have = re_facts_text(block)
         if SAME_AS.search(prose_text(block)):  # "the same as the statement above, but for primitive χ"
             have |= prev
@@ -428,9 +442,14 @@ def check_doc(doc: ProofDoc, bundle: Bundle, *, katex: KatexChecker | None, requ
                 continue
             for short in NAMED_HYPOTHESIS.findall(texts.get(tag, "")):
                 prop = table.get(short, short)  # (h : HalfPlane) inside namespace Claim is Claim.HalfPlane
-                if kinds.get(prop) in ("def", "abbrev") and not _named(prop, block):
-                    rep.problems.append(f"the statement of {tag} drops its hypothesis {prop}: say 'Assume "
-                                        f"{prop.rsplit('.', 1)[-1]}' and cite [[lean:{prop}]]")
+                # a hypothesis is a named Prop: `(φ : Mero)` with `abbrev Mero : Type` is a type ascription
+                if not (kinds.get(prop) in ("def", "abbrev") and _states_a_proposition(kinds.get(prop), raw.get(prop, ""))):
+                    continue
+                # named here, or in the block this one refers back to ("the same hypotheses as Theorem 4")
+                if _named(prop, block) or any(_named(prop, ref) for ref in _referenced(block, labelled)):
+                    continue
+                rep.problems.append(f"the statement of {tag} drops its hypothesis {prop}: say 'Assume "
+                                    f"{prop.rsplit('.', 1)[-1]}' and cite [[lean:{prop}]]")
         tex = " ".join(s.text for s in split_math(block) if s.kind in ("inline", "display"))
         cited = [texts[x] for x in TAG.findall(block) if x in texts]
         if any("Gammaℝ" in x for x in cited) and PLAIN_GAMMA.search(tex) and not REAL_GAMMA.search(tex):
