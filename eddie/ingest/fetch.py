@@ -293,6 +293,74 @@ def extract_parts(
 # --- manifest + CLI ------------------------------------------------------------------------------
 
 
+MATHLIB_TARBALL = "https://codeload.github.com/leanprover-community/mathlib4/tar.gz/{rev}"
+MATHLIB_MAX_BYTES = 400 * 1024**2
+
+
+async def fetch_mathlib_subset(rev: str, target: Path, prefixes: tuple[str, ...], *, force: bool = False,
+                               log=print, transport: httpx.AsyncBaseTransport | None = None) -> Path:
+    """Download mathlib4 at one commit and keep only the `.lean` files under `prefixes`.
+
+    For the decompiler's Mathlib references (`eddie.decompile.mathlib`). The commit is a full
+    40-hex hash (the archive's lake-manifest.json pins it), the download is size-capped and its
+    sha256 recorded, and members are copied out one by one: regular files only, never a link,
+    an absolute path or a `..`. Everything lands in the git-ignored `data/raw/mathlib-refs/<rev>/`.
+    """
+    if len(rev) != 40 or any(c not in "0123456789abcdef" for c in rev):
+        raise FetchError(f"the Mathlib revision must be a full 40-character commit hash, got {rev!r}")
+    src, manifest = target / "src", target / "manifest.json"
+    if src.is_dir() and manifest.is_file() and not force:
+        log(f"mathlib {rev[:12]}: already fetched ({src})")
+        return src
+    target.mkdir(parents=True, exist_ok=True)
+    tmp = target / "mathlib.tar.gz.partial"
+    digest, size = hashlib.sha256(), 0
+    url = MATHLIB_TARBALL.format(rev=rev)
+    log(f"mathlib {rev[:12]}: downloading {url}")
+    async with httpx.AsyncClient(follow_redirects=True, headers={"User-Agent": USER_AGENT}, transport=transport,
+                                 timeout=httpx.Timeout(120.0, connect=20.0)) as client:
+        async with client.stream("GET", url) as resp:
+            if resp.status_code != 200:
+                raise FetchError(f"HTTP {resp.status_code} for {url}")
+            with open(tmp, "wb") as fh:
+                async for chunk in resp.aiter_bytes(CHUNK):
+                    size += len(chunk)
+                    if size > MATHLIB_MAX_BYTES:
+                        raise FetchError(f"the Mathlib download passed {MATHLIB_MAX_BYTES:,} bytes; refusing")
+                    digest.update(chunk)
+                    fh.write(chunk)
+    staging = target / "src.partial"
+    shutil.rmtree(staging, ignore_errors=True)
+    staging.mkdir()
+    kept = 0
+    with tarfile.open(tmp, "r:gz") as tar:
+        for member in tar:
+            name = member.name.split("/", 1)[1] if "/" in member.name else ""  # drop "mathlib4-<rev>/"
+            parts = Path(name).parts
+            if (not member.isfile() or not name.endswith(".lean") or not name.startswith(prefixes)
+                    or name.startswith("/") or ".." in parts):
+                continue
+            dest = staging / name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            fsrc = tar.extractfile(member)
+            if fsrc is None:
+                continue
+            with fsrc, open(dest, "wb") as fdst:
+                shutil.copyfileobj(fsrc, fdst)
+            kept += 1
+    if kept == 0:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise FetchError("none of the wanted Mathlib folders were in the download (did they move?)")
+    shutil.rmtree(src, ignore_errors=True)
+    staging.rename(src)
+    manifest.write_text(json.dumps({"rev": rev, "url": url, "sha256": digest.hexdigest(), "bytes": size,
+                                    "files": kept, "prefixes": list(prefixes),
+                                    "fetched_at": dt.datetime.now(tz=dt.UTC).isoformat(timespec="seconds")}, indent=2))
+    tmp.unlink(missing_ok=True)
+    log(f"mathlib {rev[:12]}: {size:,} bytes (sha256 {digest.hexdigest()[:16]}…), kept {kept} .lean files")
+    return src
+
+
 def _write_manifest(raw: Path, update: dict) -> None:
     path = raw / "FETCH_MANIFEST.json"
     data = json.loads(path.read_text()) if path.exists() else {}

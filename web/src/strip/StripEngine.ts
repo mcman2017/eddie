@@ -67,6 +67,8 @@ interface Pose {
 }
 
 const FOV = 32;
+// the desktop stage the camera's shots were framed in: 1920x1080 less the panel and the top bar
+const STAGE_ASPECT = 1320 / 1008;
 const H_MIN = -2; // the soft clamp in field.ts keeps every height inside (H_MIN, H_MAX)
 const H_MAX = 1;
 const FLOOR = -5.2; // the table: just under the deepest well (H_MIN * SY)
@@ -112,6 +114,7 @@ export class StripEngine {
   private labels: { el: HTMLElement; pos: Vector3; kind: "beacon" | "zero"; index: number }[] = [];
   private width = 2;
   private height = 2;
+  private labelTop = 44; // labels stay below the view tabs on the stage
   private raf = 0;
   private active = false;
   private disposed = false;
@@ -675,19 +678,28 @@ export class StripEngine {
   /**
    * `crisp` renders at the display's own pixel ratio (whole pixels, so ink lines stay sharp)
    * instead of a ratio fitted to a pixel budget: for recording, where sharpness matters more.
+   *
+   * `column` is the compact page (phones and tablets), where the controls sit below the canvas
+   * instead of over it. There a frame narrower than the stage keeps the stage's width of view and
+   * gains height instead (an upright phone would otherwise lose the strip's sides), the scene is
+   * not lifted above the centre, and labels may use the top edge. Without it nothing changes.
    */
-  resize(width: number, height: number, dpr: number, crisp = false): void {
+  resize(width: number, height: number, dpr: number, crisp = false, column = false): void {
     if (width < 2 || height < 2) return;
     this.width = width;
     this.height = height;
     const ratio = crisp ? Math.min(Math.max(1, Math.round(dpr)), 2) : Math.min(dpr, 2, Math.sqrt(2_600_000 / (width * height)));
     this.renderer.setPixelRatio(ratio);
     this.renderer.setSize(width, height, false);
-    this.camera.aspect = width / height;
+    const aspect = width / height;
+    const half = Math.atan(Math.tan((FOV * Math.PI) / 360) * Math.max(1, STAGE_ASPECT / aspect));
+    this.camera.fov = column ? (half * 360) / Math.PI : FOV;
+    this.camera.aspect = aspect;
     // the console covers the bottom of the stage: frame the scene a little above the centre
-    this.camera.setViewOffset(width, height, 0, Math.round(height * 0.07), width, height);
+    this.camera.setViewOffset(width, height, 0, column ? 0 : Math.round(height * 0.07), width, height);
     this.camera.updateProjectionMatrix();
-    const px = (height * ratio) / (2 * Math.tan((FOV * Math.PI) / 360));
+    this.labelTop = column ? 8 : 44;
+    const px = (height * ratio) / (2 * Math.tan((this.camera.fov * Math.PI) / 360));
     for (const p of [this.lamps, this.zetaMarks, this.waveMarks, this.flow, ...this.tubes]) p.material.uniforms.uPx.value = px;
     for (const p of [this.terrain, this.ghostMesh, ...this.tubes]) p.material.uniforms.uPxRatio.value = ratio;
     this.labelKey = "";
@@ -981,6 +993,30 @@ export class StripEngine {
     return best;
   }
 
+  /** The readout for a point of the canvas: the zero of ζ (on the strip) or of the proof wave under it. */
+  private probeAt(x: number, y: number, reach: number): Probe | null {
+    const zetaZeros = this.land.meta.zeta.zeros;
+    const proofZeros = this.currentZeros();
+    const zi = this.morph < 0.5 ? this.nearest(zetaZeros.map((z) => new Vector3(0, 0, -z.t)), x, y, reach) : -1;
+    const wi = this.morph >= 0.5 ? this.nearest(proofZeros.map((z) => new Vector3(this.wx(z.sigma), 0, -z.t)), x, y, reach) : -1;
+    if (zi >= 0) {
+      return { x, y, title: `Zero ${zi + 1} of ζ`, lines: [`t = ${zetaZeros[zi].t.toFixed(6)}`, "on the line σ = 1/2, as every one of them is"] };
+    }
+    if (wi < 0) return null;
+    const z = proofZeros[wi];
+    const lines = [`σ = ${z.sigma.toFixed(3)}, t = ${z.t.toFixed(3)}`];
+    const groups = z.by_chapter?.groups ?? [];
+    const a = groups.find((g) => g.side > 0);
+    const b = groups.find((g) => g.side < 0);
+    const name = (g: number) => this.land.meta.chapters[g]?.title.split(" · ").pop() ?? "modules outside every chapter";
+    if (a && b && z.by_chapter) {
+      lines.push(`Largest opposing parts: ${name(a.group)} against ${name(b.group)}`);
+      lines.push(`${Math.round(100 * z.by_chapter.within)}% of the amplitude is lost inside chapters, ${Math.round(100 * z.by_chapter.between)}% between them`);
+    }
+    lines.push("A landmark of this numbering, not a bottleneck");
+    return { x, y, title: "A zero of the proof wave", lines };
+  }
+
   private onPointerMove = (e: PointerEvent): void => {
     const box = this.canvas.getBoundingClientRect();
     const x = e.clientX - box.left;
@@ -996,52 +1032,55 @@ export class StripEngine {
       this.labelKey = "";
     }
     this.canvas.style.cursor = lamp >= 0 ? "pointer" : "";
-    let probe: Probe | null = null;
-    if (lamp < 0) {
-      const zetaZeros = this.land.meta.zeta.zeros;
-      const proofZeros = this.currentZeros();
-      const zi = this.morph < 0.5 ? this.nearest(zetaZeros.map((z) => new Vector3(0, 0, -z.t)), x, y, 16) : -1;
-      const wi = this.morph >= 0.5 ? this.nearest(proofZeros.map((z) => new Vector3(this.wx(z.sigma), 0, -z.t)), x, y, 16) : -1;
-      if (zi >= 0) {
-        probe = { x, y, title: `Zero ${zi + 1} of ζ`, lines: [`t = ${zetaZeros[zi].t.toFixed(6)}`, "on the line σ = 1/2, as every one of them is"] };
-      } else if (wi >= 0) {
-        const z = proofZeros[wi];
-        const lines = [`σ = ${z.sigma.toFixed(3)}, t = ${z.t.toFixed(3)}`];
-        const groups = z.by_chapter?.groups ?? [];
-        const a = groups.find((g) => g.side > 0);
-        const b = groups.find((g) => g.side < 0);
-        const name = (g: number) => this.land.meta.chapters[g]?.title.split(" · ").pop() ?? "modules outside every chapter";
-        if (a && b && z.by_chapter) {
-          lines.push(`Largest opposing parts: ${name(a.group)} against ${name(b.group)}`);
-          lines.push(`${Math.round(100 * z.by_chapter.within)}% of the amplitude is lost inside chapters, ${Math.round(100 * z.by_chapter.between)}% between them`);
-        }
-        lines.push("A landmark of this numbering, not a bottleneck");
-        probe = { x, y, title: "A zero of the proof wave", lines };
+    this.events.onProbe(lamp < 0 ? this.probeAt(x, y, 16) : null);
+  };
+
+  /** The pin a finger meant: the nearest drawn disc within reach (the discs, not the lamps under them, are what a reader sees). */
+  private pinAt(clientX: number, clientY: number, reach: number): number {
+    let best = -1;
+    let bestD = reach;
+    for (const label of this.labels) {
+      if (label.kind !== "beacon" || label.el.style.display === "none") continue;
+      const disc = label.el.firstElementChild?.getBoundingClientRect();
+      if (!disc?.width) continue;
+      const d = Math.hypot(clientX - (disc.left + disc.width / 2), clientY - (disc.top + disc.height / 2));
+      if (d < bestD) {
+        best = label.index;
+        bestD = d;
       }
     }
-    this.events.onProbe(probe);
-  };
+    return best;
+  }
 
   private onPointerDown = (e: PointerEvent): void => {
     this.pointer = { x: e.clientX, y: e.clientY, at: performance.now() };
+    if (e.pointerType === "touch") this.events.onProbe(null); // a new touch puts the last tap's readout away
   };
 
   private onPointerUp = (e: PointerEvent): void => {
     const p = this.pointer;
     this.pointer = null;
-    if (!p || Math.hypot(e.clientX - p.x, e.clientY - p.y) > 5 || performance.now() - p.at > 500) return; // an orbit drag
+    const touch = e.pointerType === "touch";
+    // an orbit drag, not a tap (a finger wanders further than a mouse)
+    if (!p || Math.hypot(e.clientX - p.x, e.clientY - p.y) > (touch ? 10 : 5) || performance.now() - p.at > 500) return;
     const box = this.canvas.getBoundingClientRect();
-    const lamp = this.nearest(this.lampPos, e.clientX - box.left, e.clientY - box.top, 22);
+    const x = e.clientX - box.left;
+    const y = e.clientY - box.top;
+    let lamp = touch ? this.pinAt(e.clientX, e.clientY, 30) : -1;
+    if (lamp < 0) lamp = this.nearest(this.lampPos, x, y, 22);
     if (lamp >= 0) this.events.onPick(this.land.meta.chapters[lamp].slug);
+    // a touch screen has no hover: a tap reads out the zero under the finger instead
+    else if (touch && !this.cine?.playing) this.events.onProbe(this.probeAt(x, y, 26));
   };
 
-  private onPointerLeave = (): void => {
+  private onPointerLeave = (e: PointerEvent): void => {
     if (this.hovered != null) {
       this.hovered = null;
       this.events.onHover(null);
       this.labelKey = "";
     }
-    this.events.onProbe(null);
+    // a lifted finger also "leaves": the readout its tap asked for stays until the next touch
+    if (e.pointerType !== "touch") this.events.onProbe(null);
   };
 
   private onLost = (e: Event): void => {
@@ -1190,7 +1229,7 @@ export class StripEngine {
       .sort((a, b) => a.far - b.far);
     for (const { label } of order) {
       const [x, y, ok] = this.project(label.pos);
-      let show = ok && x > 8 && x < this.width - 8 && y > 44 && y < this.height - 8;
+      let show = ok && x > 8 && x < this.width - 8 && y > this.labelTop && y < this.height - 8;
       if (label.kind === "zero") {
         show = show && this.morph < 0.4 && x < this.width - 170 && !drawn.some(([dx, dy]) => Math.abs(dx - x) < 170 && Math.abs(dy - y) < 25);
         if (show) drawn.push([x, y]);

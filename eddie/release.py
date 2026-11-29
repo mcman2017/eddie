@@ -6,10 +6,11 @@ database:
 
     index/eddie_index.sqlite  index/eddie_cone.sqlite  index/work_plan.json  index/landscape/*
     state/eddie_artifacts.sqlite      (SQLite online backup: consistent while a run writes)
+    state/proof_public.sqlite         (only what `decompile promote` wrote: Ember rows, statements only)
     artifacts/<sha256>.<ext>          (only files the artifacts database references)
     public/status.json  public/telemetry.json   (the governor's public snapshots)
     media/eddie_demo.json  media/eddie_demo_poster.jpg  media/eddie_demo.mp4 (not in youtube mode)
-    MANIFEST.sha256  RELEASE.json
+    MANIFEST.sha256  RELEASE.json     (RELEASE.json names the git commit, the film's mode and its cut)
 
 Every SQLite file in a release is in rollback-journal mode with no -wal, -shm or -journal file
 beside it, so the pod can open it `mode=ro` on a read-only mount without creating anything.
@@ -145,6 +146,23 @@ def build_release(settings: Settings, out: Path, *, media_dir: Path | None = Non
                 referenced = sorted({f"{r[0]}.{r[1]}" for r in con.execute("SELECT artifact_sha256, ext FROM witnesses")})
             finally:
                 con.close()
+        # the decompiled proofs: only the public database `decompile promote` writes (Ember rows, statements
+        # only), checked again here; a preview never ships
+        public = data / "state" / "proof_public.sqlite"
+        proofs = None
+        if public.exists():
+            from eddie.decompile.promote import validate_public
+
+            snapshot(public, out / "state" / "proof_public.sqlite")
+            bad = validate_public(out / "state" / "proof_public.sqlite")
+            if bad:
+                raise ReleaseError(f"proof_public.sqlite: {bad[0]} (run decompile promote again)")
+            pc = sqlite3.connect(f"file:{out / 'state' / 'proof_public.sqlite'}?mode=ro", uri=True)
+            try:
+                proofs = {"chapters": pc.execute("SELECT COUNT(*) FROM proof_chapters").fetchone()[0],
+                          "summary": pc.execute("SELECT COUNT(*) FROM proof_summaries").fetchone()[0] > 0}
+            finally:
+                pc.close()
         missing = []
         for name in referenced:
             src = data / "artifacts" / name
@@ -172,10 +190,13 @@ def build_release(settings: Settings, out: Path, *, media_dir: Path | None = Non
         info = {
             "id": out.name, "created_at": dt.datetime.now(tz=dt.UTC).isoformat(timespec="seconds"), "git": _git_sha(),
             "files": len(manifest), "bytes": sum(p.stat().st_size for p in files), "artifacts": len(referenced) - len(missing),
-            "missing_artifacts": missing, "media_mode": "youtube" if youtube else ("local" if sidecar else None),
+            "missing_artifacts": missing, "media_mode": "youtube" if youtube else ("local" if sidecar else None), "proofs": proofs,
+            # what the film card will say: media.meta's defaults (a local film without a cut is a draft)
+            "media_cut": (sidecar.get("cut") or ("final" if youtube else "draft")) if sidecar else None,
         }
         (out / "RELEASE.json").write_text(json.dumps(info, indent=2))
-        forbidden = [p for p in out.rglob("*") if p.name in ("ledger.sqlite", "shadow.sqlite", "rehearsal.sqlite")
+        forbidden = [p for p in out.rglob("*") if p.name in ("ledger.sqlite", "shadow.sqlite", "rehearsal.sqlite",
+                                                              "proof_preview.sqlite", "proof_rehearsal.sqlite")
                      or p.suffix in (".key", ".pem")]
         if forbidden:
             raise ReleaseError(f"refusing to ship {forbidden[0]}")

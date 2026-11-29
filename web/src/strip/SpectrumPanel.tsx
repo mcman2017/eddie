@@ -16,7 +16,8 @@ const STATUS_NOTE: Record<string, string> = {
  */
 export function SpectrumPanel({ land, onFly }: { land: Landscape; onFly: (sigma: number, t: number) => void }) {
   const ref = useRef<HTMLCanvasElement>(null);
-  const [hover, setHover] = useState<{ x: number; omega: number; live: number; dead: number } | null>(null);
+  // x in CSS pixels of the chart as drawn (narrower than W on a small screen), w its drawn width
+  const [hover, setHover] = useState<{ x: number; w: number; omega: number; live: number; dead: number } | null>(null);
   const { min, max, n } = land.meta.grid.omega;
   const [live, dead] = land.spectrum;
   const from = Math.max(1, Math.round((2 / (max - min)) * (n - 1))); // skip the peak at ω = 0, which is 1 by normalisation
@@ -83,10 +84,11 @@ export function SpectrumPanel({ land, onFly }: { land: Landscape; onFly: (sigma:
 
   const onMove = (e: PointerEvent<HTMLCanvasElement>) => {
     const box = e.currentTarget.getBoundingClientRect();
-    const x = e.clientX - box.left;
+    const k = box.width > 0 ? box.width / W : 1;
+    const x = (e.clientX - box.left) / k;
     const i = Math.round(from + ((x - pad.l) / (W - pad.l - pad.r)) * (n - 1 - from));
     if (i < from || i >= n) setHover(null);
-    else setHover({ x: xOf(i), omega: min + ((max - min) * i) / (n - 1), live: live[i], dead: dead[i] });
+    else setHover({ x: xOf(i) * k, w: box.width, omega: min + ((max - min) * i) / (n - 1), live: live[i], dead: dead[i] });
   };
 
   const stats = land.meta.proof;
@@ -118,12 +120,14 @@ export function SpectrumPanel({ land, onFly }: { land: Landscape; onFly: (sigma:
       <h2>How much of each rhythm the two waves contain</h2>
       <p className="spectrum-note">Power spectrum |F(ω)|² against frequency ω, on a log scale.</p>
       <div className="spectrum">
-        <canvas ref={ref} style={{ width: W, height: H }} onPointerMove={onMove} onPointerLeave={() => setHover(null)}
+        {/* a tap reads it out too (a touch screen has no hover); on a narrow card the chart scales down */}
+        <canvas ref={ref} style={{ width: W, maxWidth: "100%", height: "auto", aspectRatio: `${W} / ${H}` }} onPointerMove={onMove}
+          onPointerDown={onMove} onPointerLeave={() => setHover(null)}
           aria-label="Power spectrum of the live and dead declarations against ω, log scale" />
         {hover && (
           <>
             <span className="spectrum-cross" style={{ left: hover.x }} aria-hidden="true" />
-            <span className="spectrum-tip" style={{ left: Math.min(hover.x + 8, W - 150) }} role="status">
+            <span className="spectrum-tip" style={{ left: Math.max(0, Math.min(hover.x + 8, hover.w - 150)) }} role="status">
               ω = {hover.omega.toFixed(1)}: live {hover.live.toExponential(2)}, dead {hover.dead.toExponential(2)}
             </span>
           </>

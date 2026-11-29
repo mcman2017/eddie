@@ -26,6 +26,7 @@ from eddie.pipeline import prompts
 from eddie.pipeline.schemas import MODELS, parse_json, validate_text_format
 
 TAG_PREFIX = "d3"
+TEXT = "text"  # schema name for a plain-Markdown reply (the decompiler): no text.format, no JSON parsing
 
 
 def step_hash(step_key: str) -> str:
@@ -147,11 +148,15 @@ def build_request(
 ) -> EddieRequest:
     """The exact request a slot sends (also used by the dry-run forecast)."""
     text_block = None
-    if structured:
+    if schema == TEXT:
+        cache_key = f"eddie:{region}:text"
+    elif structured:
         text_block = prompts.text_format(schema)
         validate_text_format(text_block)
+        cache_key = prompts.cache_key(region, structured)
     else:
         instructions = instructions + prompts.prompt_json_suffix(schema)
+        cache_key = prompts.cache_key(region, structured)
     return EddieRequest.create(
         brain_region=region,
         effort=effort,
@@ -159,7 +164,7 @@ def build_request(
         messages=[{"role": "user", "content": parts}],
         instructions=instructions,
         reasoning_summary=summary,
-        prompt_cache_key=prompts.cache_key(region, structured),
+        prompt_cache_key=cache_key,
         text_format=text_block,
         tag=make_tag(phase, step_key, attempt),
     )
@@ -172,6 +177,8 @@ def interpret(resp: EddieResponse, *, schema: str, tag: str = "") -> CallResult:
                           warnings=list(resp.warnings))
     if not resp.text.strip():
         return CallResult("incomplete", error="no visible output", response=resp, tag=tag, warnings=list(resp.warnings))
+    if schema == TEXT:
+        return CallResult("completed", data=resp.text, text=resp.text, response=resp, tag=tag, warnings=list(resp.warnings))
     try:
         data = MODELS[schema].model_validate(parse_json(resp.text))
     except (ValueError, ValidationError) as exc:

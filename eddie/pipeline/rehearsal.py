@@ -62,6 +62,10 @@ def _filler(words: int) -> str:
 
 
 def respond(body: dict[str, Any]) -> str:
+    if (body.get("instructions") or "").startswith("EDDIE-DECOMPILE"):
+        from eddie.decompile.mock import respond as decompile_respond
+
+        return decompile_respond(body)
     schema = _schema_name(body)
     text = _user_text(body)
     draft = "Write a short Python script" in (body.get("instructions") or "")

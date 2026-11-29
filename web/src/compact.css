@@ -1,0 +1,462 @@
+/* The compact page: phones, tablets and narrow windows (the query lives in layout.ts, which puts
+   .app-compact on the root). One vertical scroll: the top bar, the view switch, the view at a
+   bounded height with its controls in the flow below it, then the panel. The 3D strip's own
+   compact rules are at the end of strip/strip.css, which loads with the 3D view.
+   The desktop stage and #cinema never get .app-compact. */
+
+html {
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+}
+
+/* hints written twice: for a mouse, and for a finger */
+.hint-touch {
+  display: none;
+}
+
+@media (pointer: coarse) {
+  .hint-mouse {
+    display: none;
+  }
+  .hint-touch {
+    display: inline;
+  }
+}
+
+/* The view's height: at most about three quarters of the screen, so a swipe beside it always
+   scrolls the page (a finger on the view turns or pans it instead). svh stays put while the
+   browser's bars slide in and out, so the canvas is not resized mid-scroll. */
+.app-compact {
+  --canvas-h: clamp(260px, 58vh, 720px);
+  display: block;
+  height: auto;
+  min-height: 100%;
+  /* a guard: nothing may widen the page (a phone then zooms the whole layout out); content wraps instead */
+  overflow-x: clip;
+}
+
+@media (orientation: landscape) {
+  .app-compact {
+    --canvas-h: clamp(220px, 72vh, 640px);
+  }
+}
+
+@supports (height: 1svh) {
+  .app-compact {
+    --canvas-h: clamp(260px, 58svh, 720px);
+  }
+  @media (orientation: landscape) {
+    .app-compact {
+      --canvas-h: clamp(220px, 72svh, 640px);
+    }
+  }
+}
+
+/* --- top bar: brand, the stats and the spend pill wrap onto short rows ------------------------ */
+
+.app-compact .topbar {
+  flex-wrap: wrap;
+  height: auto;
+  padding: 10px 14px 12px;
+  gap: 6px 18px;
+  white-space: normal;
+}
+
+.app-compact .brand {
+  font-size: 20px;
+}
+
+.app-compact .brand-sub {
+  font-size: 14px;
+}
+
+.app-compact .stats {
+  flex-wrap: wrap;
+  gap: 2px 14px;
+  font-size: 14px;
+}
+
+.app-compact .stat {
+  white-space: nowrap;
+}
+
+.app-compact .sep {
+  display: none;
+}
+
+.app-compact .spend {
+  flex-wrap: wrap;
+  gap: 2px 7px;
+  padding: 5px 13px;
+}
+
+.app-compact .spend-amount {
+  font-size: 16.5px;
+}
+
+.app-compact .spend-cap {
+  font-size: 13.5px;
+}
+
+.app-compact .spend-note {
+  font-size: 12.5px;
+}
+
+/* --- the stage becomes a column ---------------------------------------------------------------- */
+
+.app-compact .stage {
+  display: block;
+}
+
+.app-compact .views {
+  position: relative;
+  overflow: visible;
+  min-height: 0;
+}
+
+.app-compact .view {
+  position: relative;
+  inset: auto;
+}
+
+/* the view that is not shown takes no room (on the stage both are stacked and one is hidden) */
+.app-compact .view-off {
+  display: none;
+}
+
+.app-compact .view-tabs {
+  position: static;
+  display: flex;
+  margin: 10px 12px;
+}
+
+.app-compact .view-tabs button {
+  flex: 1;
+  min-height: 44px;
+  padding: 8px 10px;
+  font-size: 14.5px;
+  line-height: 1.25;
+}
+
+.app-compact .map-empty {
+  position: relative;
+  min-height: var(--canvas-h);
+}
+
+/* --- the dependency wheel: search, where you are, the wheel, how to move it, the legend ---------- */
+
+.app-compact .map {
+  position: relative;
+  inset: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  overflow: visible;
+  padding-bottom: 14px;
+}
+
+.app-compact .map-canvas {
+  position: relative;
+  inset: auto;
+  order: 3;
+  height: var(--canvas-h);
+  overflow: hidden;
+}
+
+.app-compact .search {
+  position: relative;
+  z-index: 4;
+  top: auto;
+  right: auto;
+  order: 1;
+  width: auto;
+  margin: 0 12px;
+}
+
+.app-compact .search input {
+  min-height: 44px;
+  font-size: 16px; /* below 16px iOS zooms the page when the box takes focus */
+}
+
+/* the results open over the wheel instead of pushing it down */
+.app-compact .search-hits {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 100%;
+  max-height: min(420px, 60svh);
+  box-shadow: 0 8px 28px rgba(24, 24, 27, 0.16);
+}
+
+.app-compact .search-hits button {
+  min-height: 44px;
+}
+
+.app-compact .crumbs {
+  position: static;
+  order: 2;
+  margin: 0 12px;
+  font-size: 15px;
+  overflow-wrap: anywhere; /* a module's name is one long word */
+}
+
+.app-compact .crumb {
+  min-width: 0;
+}
+
+.app-compact .crumb button {
+  min-height: 34px;
+}
+
+.app-compact .map-hint {
+  position: static;
+  order: 4;
+  margin: -2px 12px 0;
+}
+
+.app-compact .legend {
+  position: static;
+  order: 5;
+  margin: 0 12px;
+  font-size: 14px;
+}
+
+.app-compact .legend-items {
+  gap: 4px 16px;
+}
+
+/* --- the panel: tabs that stay at the top while you read, and a way back to the view ------------ */
+
+.app-compact .side {
+  display: block;
+  /* at least a screen tall: while a new chapter or declaration loads the page does not shrink under
+     the reader (a shrink clamps the scroll, and the browser later puts it back where it was) */
+  min-height: 100vh;
+  min-height: 100svh;
+  border-left: 0;
+  border-top: 1px solid var(--hair);
+}
+
+.app-compact .side-bar {
+  position: sticky;
+  top: 0;
+  z-index: 6;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-right: 10px;
+  background: var(--raised);
+  border-bottom: 1px solid var(--hair);
+  box-shadow: 0 1px 0 var(--hair);
+}
+
+.app-compact .side-tabs {
+  flex: 1;
+  min-width: 0;
+  padding: 4px 8px 0;
+  border-bottom: 0;
+}
+
+.app-compact .side-tabs button {
+  min-height: 46px;
+  padding: 8px 10px 10px;
+  white-space: nowrap;
+}
+
+.app-compact .side-back {
+  flex: none;
+  min-height: 40px;
+  padding: 6px 13px;
+  border: 1px solid var(--hair-strong);
+  border-radius: 999px;
+  background: var(--raised);
+  color: var(--ink);
+  font-size: 13.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.app-compact .side-body,
+.app-compact .inspector {
+  overflow: visible;
+  padding: 16px 16px 56px;
+  /* Lean names run to 60 characters without a break: they wrap rather than widen the page */
+  overflow-wrap: anywhere;
+}
+
+.app-compact .inspector-empty {
+  min-height: 160px;
+}
+
+/* --- reading on a small screen -------------------------------------------------------------------- */
+
+.app-compact .guide h1 {
+  font-size: 25px;
+}
+
+.app-compact .decl-name {
+  font-size: 21px;
+}
+
+.app-compact .guide-nav {
+  flex-wrap: wrap;
+  row-gap: 8px;
+}
+
+.app-compact .guide-nav .link {
+  white-space: nowrap;
+}
+
+.app-compact .guide-steps button {
+  min-width: 44px;
+  min-height: 42px;
+  padding: 6px 16px;
+}
+
+/* the chapter's place in the flow: from, here, to, read downwards */
+.app-compact .guide-flow {
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+}
+
+.app-compact .guide-arrow {
+  justify-self: start;
+  padding: 0 0 0 14px;
+  transform: rotate(90deg);
+}
+
+.app-compact .guide-here {
+  justify-self: start;
+  margin: 0;
+}
+
+.app-compact .guide-flowlist button,
+.app-compact .contents button,
+.app-compact .neighbors button {
+  min-height: 40px;
+}
+
+.app-compact .theorem-name {
+  min-height: 40px;
+}
+
+.app-compact .facts div {
+  grid-template-columns: minmax(0, 38%) minmax(0, 1fr);
+  gap: 10px;
+}
+
+.app-compact .segmented button,
+.app-compact .play {
+  min-height: 40px;
+}
+
+.app-compact .lean-body {
+  max-height: 60svh;
+}
+
+/* --- the pill that says where a chapter or a declaration opened ------------------------------------ */
+
+.app-compact .jump-hint {
+  position: fixed;
+  z-index: 20;
+  left: 50%;
+  bottom: calc(14px + env(safe-area-inset-bottom, 0px));
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  max-width: calc(100vw - 24px);
+  min-height: 44px;
+  padding: 9px 18px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--ink);
+  color: var(--raised);
+  box-shadow: 0 6px 24px rgba(24, 24, 27, 0.3);
+  font-size: 14.5px;
+  cursor: pointer;
+}
+
+.app-compact .jump-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.app-compact .jump-go {
+  flex: none;
+  font-weight: 700;
+}
+
+/* --- the proof in 20 steps on a phone or a tablet: one flowing column ------------------------------ */
+
+.app-compact .summary {
+  position: static;
+}
+
+.app-compact .summary-scroll {
+  height: auto;
+  overflow: visible;
+  padding: 4px 14px 24px;
+}
+
+.app-compact .summary-head h1 {
+  font-size: 26px;
+}
+
+.app-compact .summary-arc {
+  font-size: 16px;
+}
+
+.app-compact .summary-body {
+  display: block;
+}
+
+.app-compact .step-card {
+  padding: 12px 12px 10px;
+  scroll-margin: 64px 0 0;
+}
+
+.app-compact .step-open {
+  min-height: 44px;
+}
+
+.app-compact .step-title {
+  font-size: 17px;
+}
+
+.app-compact .step-go {
+  display: none;
+}
+
+.app-compact .step-text,
+.app-compact .step-meta {
+  margin-left: 0;
+}
+
+.app-compact .step-meta .chip {
+  min-height: 36px;
+  padding: 6px 12px;
+  font-size: 13.5px;
+}
+
+.app-compact .human-row {
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+}
+
+.app-compact .summary-outlook {
+  padding: 12px 14px;
+}
+
+/* a formula wider than the phone scrolls inside its own box instead of widening the page */
+.app-compact .math-prose .math-inline,
+.app-compact .step-text .math-inline {
+  display: inline-block;
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  vertical-align: bottom;
+}

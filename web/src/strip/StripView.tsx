@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ApiError } from "../api";
 import { FilmCard } from "../FilmCard";
+import { scrollMotion } from "../layout";
 import { routeNumber, routeText, writeRoute } from "../route";
 import { RAMP_WAVE, RAMP_ZETA, actName } from "../theme";
 import { topPeaks } from "./field";
@@ -19,6 +20,8 @@ interface Props {
   onChapter: (slug: string) => void;
   /** the capture layout: controls put away, and the canvas drawn at the display's own resolution */
   cinema: boolean;
+  /** the phone and tablet page (layout.ts): the canvas at a bounded height, the controls below it */
+  compact: boolean;
   /** told when the tour starts and stops, so the app can put the drawer away for the take */
   onTouring: (running: boolean) => void;
 }
@@ -68,7 +71,7 @@ function shotFromRoute(): (typeof SHOTS)[number] | null {
 }
 
 /** The hero view: the zeta terrain and the proof wave on one strip, with the chapters as beacons. */
-export default function StripView({ active, chapter, onChapter, cinema, onTouring }: Props) {
+export default function StripView({ active, chapter, onChapter, cinema, compact, onTouring }: Props) {
   const hostRef = useRef<HTMLDivElement>(null);
   const labelsRef = useRef<HTMLDivElement>(null);
   const engineRef = useRef<StripEngine | null>(null);
@@ -78,6 +81,8 @@ export default function StripView({ active, chapter, onChapter, cinema, onTourin
   const flown = useRef(false);
   const crisp = useRef(cinema);
   crisp.current = cinema;
+  const column = useRef(compact);
+  column.current = compact;
   const [status, setStatus] = useState<Status>("loading");
   const [message, setMessage] = useState("");
   const [attempt, setAttempt] = useState(0);
@@ -198,7 +203,7 @@ export default function StripView({ active, chapter, onChapter, cinema, onTourin
         );
         engineRef.current = engine;
         const box = host.getBoundingClientRect();
-        engine.resize(box.width, box.height, window.devicePixelRatio || 1, crisp.current);
+        engine.resize(box.width, box.height, window.devicePixelRatio || 1, crisp.current, column.current);
         // where the link points: a frame of the tour, one of its shots, or a mode and an older preset
         const tourAt = routeNumber("tour");
         const first = shotFromRoute();
@@ -252,13 +257,13 @@ export default function StripView({ active, chapter, onChapter, cinema, onTourin
     if (!host || !ready) return;
     const fit = () => {
       const box = host.getBoundingClientRect();
-      engineRef.current?.resize(box.width, box.height, window.devicePixelRatio || 1, cinema);
+      engineRef.current?.resize(box.width, box.height, window.devicePixelRatio || 1, cinema, compact);
     };
     fit();
     const observer = new ResizeObserver(fit);
     observer.observe(host);
     return () => observer.disconnect();
-  }, [ready, cinema]);
+  }, [ready, cinema, compact]);
 
   useEffect(() => {
     if (ready && labelsRef.current) engineRef.current?.attachLabels(labelsRef.current);
@@ -275,9 +280,34 @@ export default function StripView({ active, chapter, onChapter, cinema, onTourin
     return () => observer.disconnect();
   }, [ready, cinema]);
 
+  // The engine draws while its view is the one shown, is on screen and is not under the film. On
+  // the compact page the canvas can scroll out of sight: it stops drawing there.
+  const activeRef = useRef(active);
+  activeRef.current = active;
+  const onScreen = useRef(true);
+  const filmOpen = useRef(false);
+  const drawIfSeen = useCallback(() => {
+    engineRef.current?.setActive(activeRef.current && onScreen.current && !filmOpen.current);
+  }, []);
+
   useEffect(() => {
-    if (ready) engineRef.current?.setActive(active);
-  }, [active, ready]);
+    if (ready) drawIfSeen();
+  }, [active, ready, drawIfSeen]);
+
+  useEffect(() => {
+    const host = hostRef.current;
+    if (!compact || !ready || !host) return;
+    const observer = new IntersectionObserver(([entry]) => {
+      onScreen.current = entry.isIntersecting;
+      drawIfSeen();
+    });
+    observer.observe(host);
+    return () => {
+      observer.disconnect();
+      onScreen.current = true;
+      drawIfSeen();
+    };
+  }, [compact, ready, drawIfSeen]);
 
   useEffect(() => {
     if (ready && land) engineRef.current?.setBandCount(bands ?? land.bands);
@@ -306,6 +336,14 @@ export default function StripView({ active, chapter, onChapter, cinema, onTourin
   const proof = land?.meta.proof;
   const mainSlug = chapters.find((c) => c.tier === "main")?.slug ?? null;
 
+  /** On the compact page the shots, the tour and the modes sit below the canvas: what they move is brought on screen. */
+  const reveal = () => {
+    const host = hostRef.current;
+    if (!column.current || !host) return;
+    const box = host.getBoundingClientRect();
+    if (box.top < -1 || box.bottom > window.innerHeight + 1) host.scrollIntoView({ block: "start", behavior: scrollMotion() });
+  };
+
   /** A change the user makes by hand ends the tour and drops the shot's caption. */
   const byHand = () => {
     engineRef.current?.stopTour();
@@ -325,12 +363,14 @@ export default function StripView({ active, chapter, onChapter, cinema, onTourin
   const goMode = (toWave: boolean) => {
     byHand();
     applyScene({ wave: toWave, population }, true);
+    reveal();
   };
 
   const goPopulation = (next: Population) => {
     byHand();
     setPopulation(next);
     writeRoute({ pop: next === "live" ? null : next });
+    reveal();
   };
 
   const goShot = (id: ShotId) => {
@@ -346,6 +386,7 @@ export default function StripView({ active, chapter, onChapter, cinema, onTourin
     setShot(id);
     setCue(captionOf(id));
     writeRoute({ shot: at + 1, cam: null, tour: null });
+    reveal();
     // a pill tells its own shot while the camera flies there; muted, it stays silent
     hush();
     if (!blockedRef.current && voiceRef.current) {
@@ -357,6 +398,7 @@ export default function StripView({ active, chapter, onChapter, cinema, onTourin
 
   const goOverview = () => {
     engineRef.current?.flyToPreset("overview");
+    reveal();
     hush();
     setShot(null);
     setCue(null);
@@ -374,6 +416,7 @@ export default function StripView({ active, chapter, onChapter, cinema, onTourin
     // inside the click (or key press): the only moment a browser lets a page start sound
     if (!blockedRef.current) narrator().prime();
     engine.playTour();
+    reveal();
   };
 
   /** One switch for the voice: the clip keeps running when muted, so unmuting rejoins it in sync. */
@@ -399,13 +442,13 @@ export default function StripView({ active, chapter, onChapter, cinema, onTourin
     synthRef.current?.stop();
     setPlaying(false);
     setHud(null);
-    engineRef.current?.setActive(false);
+    filmOpen.current = true;
+    drawIfSeen();
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
-  const activeRef = useRef(active);
-  activeRef.current = active;
   const filmClosed = useCallback(() => {
-    engineRef.current?.setActive(activeRef.current);
-  }, []);
+    filmOpen.current = false;
+    drawIfSeen();
+  }, [drawIfSeen]);
 
   const play = () => {
     const engine = engineRef.current;
@@ -468,6 +511,12 @@ export default function StripView({ active, chapter, onChapter, cinema, onTourin
       <div className="strip-host" ref={hostRef} />
       {ready && land && (
         <>
+          {compact && (
+            <p className="strip-hint">
+              <span className="hint-touch">Drag to turn the view, pinch to zoom, tap a numbered pin to open its chapter.</span>
+              <span className="hint-mouse">Drag to turn the view, scroll on it to zoom, click a numbered pin to open its chapter.</span>
+            </p>
+          )}
           <div className="strip-labels" ref={labelsRef}>
             {chapters.map((c, i) => (
               <button key={c.slug} type="button" className={`beacon-label tier-${c.tier}${gate?.chapter === c.chapter ? " is-gate" : ""}`}
@@ -578,7 +627,10 @@ export default function StripView({ active, chapter, onChapter, cinema, onTourin
               <button type="button" data-testid="cam-overview" onClick={goOverview} title="Key 0">
                 Overview
               </button>
-              <button type="button" data-testid="cam-orbit" aria-pressed={orbit} onClick={() => setOrbit((v) => !v)} title="Key O">
+              <button type="button" data-testid="cam-orbit" aria-pressed={orbit} onClick={() => {
+                setOrbit((v) => !v);
+                reveal();
+              }} title="Key O">
                 Auto-orbit
               </button>
             </div>
@@ -653,7 +705,7 @@ export default function StripView({ active, chapter, onChapter, cinema, onTourin
           {card && <SpectrumPanel land={land} onFly={(sigma, t) => engineRef.current?.flyToPoint(sigma, t)} />}
 
           {/* never in the capture layout: the film must not end up recorded inside itself */}
-          {!cinema && <FilmCard onOpen={filmOpened} onClose={filmClosed} />}
+          {!cinema && <FilmCard inline={compact} onOpen={filmOpened} onClose={filmClosed} />}
 
           {hover != null && chapters[hover] && (
             <div className="strip-hover" role="status">
@@ -666,8 +718,9 @@ export default function StripView({ active, chapter, onChapter, cinema, onTourin
               </span>
             </div>
           )}
+          {/* on the compact page the readout sits along the bottom of the canvas instead of beside the pointer */}
           {probe && (
-            <div className="tooltip" style={{ left: probe.x, top: probe.y, transform: "translate(16px, 16px)" }} role="status">
+            <div className="tooltip" style={compact ? undefined : { left: probe.x, top: probe.y, transform: "translate(16px, 16px)" }} role="status">
               <strong>{probe.title}</strong>
               {probe.lines.map((l) => (
                 <span key={l}>{l}</span>

@@ -1,0 +1,658 @@
+"""The decompiler's four products end to end, offline: chapters, R3 audits and their fix round, worked
+examples and the summary, on the mock backend and on an Ember-mode gateway whose transport is an
+`httpx.MockTransport` (the real governor, ledger and wire checks, at $0). Also the guards that keep a
+paid run honest: no answer is paid for twice (a fresh database, a crash, a mock step), every row is
+labelled by the backend that answered, broken products stop, the dry run sends and writes nothing, the
+audit catches forged rows, and promote ships Ember rows only, as statements, with ledger receipts."""
+
+from __future__ import annotations
+
+import asyncio
+import gzip
+import json
+import os
+import re
+import shutil
+import sqlite3
+from decimal import Decimal
+from pathlib import Path
+
+import httpx
+import pytest
+
+from eddie.config import load_settings
+from eddie.decompile import mock as dc_mock
+from eddie.decompile.checks import KatexChecker, KatexUnavailable
+from eddie.decompile.provider import settings_for
+from eddie.decompile.store import ProofStore, latest_passing, shown_versions
+from eddie.ingest.build import build_index
+from eddie.ingest.cone import build_cone
+from eddie.ingest.synthetic import write_sample_tree
+from eddie.llm.gateway import EddieLLMGateway
+from eddie.pipeline.orchestrator import RunOptions, audit, run, run_phase
+from eddie.pipeline.select import open_cone
+from eddie.planner.chapters import chapter_facts
+from tests.test_pipeline import FakeEmber, live, ok_payload
+
+pytestmark = pytest.mark.slow
+ROOT = Path(__file__).resolve().parent.parent
+try:
+    KatexChecker.find(ROOT)
+    KATEX = True
+except KatexUnavailable:
+    KATEX = False
+ALL = ("chapters", "audit", "examples", "summary")
+
+
+@pytest.fixture(scope="module")
+def built(tmp_path_factory):
+    root = tmp_path_factory.mktemp("products")
+    write_sample_tree(root / "tree", scale=2)
+    index = root / "index.sqlite"
+    build_index(root / "tree", index, workers=1, log=lambda *_: None)
+    con = sqlite3.connect(index)
+    names = [r[0] for r in con.execute("SELECT full_name FROM decls WHERE full_name IS NOT NULL")]
+    con.close()
+    spine = root / "spine.tsv.gz"
+    with gzip.open(spine, "wt") as fh:
+        fh.writelines(f"{n}\tthm\n" for n in names if not n.startswith("Edge."))
+    cone = root / "cone.sqlite"
+    build_cone(index, cone, spine_path=spine, workers=1, log=lambda *_: None)
+    return index, cone
+
+
+@pytest.fixture
+def world(built):
+    index, cone = built
+    data = Path(os.environ["EDDIE_DATA_DIR"])
+    (data / "index").mkdir(parents=True, exist_ok=True)
+    shutil.copy(index, data / "index" / "eddie_index.sqlite")
+    shutil.copy(cone, data / "index" / "eddie_cone.sqlite")
+    con = open_cone(data / "index" / "eddie_cone.sqlite", data / "index" / "eddie_index.sqlite")
+    try:
+        facts = chapter_facts(con)
+    finally:
+        con.close()
+    return data, facts
+
+
+def rows(db: Path, sql: str, *args) -> list[tuple]:
+    con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+    try:
+        return [tuple(r) for r in con.execute(sql, args)]
+    finally:
+        con.close()
+
+
+def quiet(*_):
+    return None
+
+
+def ember_run(settings, opts, factory):
+    return asyncio.run(run_phase(settings, opts, gateway_factory=factory, log=quiet))
+
+
+def opts_for(db, provider, **kw):
+    return RunOptions(phase="decompile", concurrency=1, db=db, provider=provider, katex=KATEX, **kw)
+
+
+# --- the products on the $0 mock ---------------------------------------------------------------------------
+
+
+def test_every_product_runs_on_the_mock_and_a_second_run_sends_nothing(world, tmp_path):
+    data, facts = world
+    settings = settings_for(load_settings(), "mock")
+    db = tmp_path / "preview.sqlite"
+    first = run(settings, opts_for(db, "mock", passes=1, products=ALL), log=quiet)
+    assert first.stopped is None, first
+    n = len(facts)
+    assert rows(db, "SELECT COUNT(*) FROM proof_chapters WHERE status = 'passing' AND source = 'mock'")[0][0] == n
+    assert rows(db, "SELECT COUNT(*), MIN(verdict) FROM proof_audits WHERE status = 'passing'") == [(n, "faithful")]
+    assert rows(db, "SELECT COUNT(*) FROM proof_examples WHERE status = 'passing'")[0][0] >= 1  # the analytic chapters
+    (steps, source), = rows(db, "SELECT steps, source FROM proof_summaries WHERE status = 'passing'")
+    assert source == "mock" and [s["step"] for s in json.loads(steps)] == list(range(1, n + 1))
+    again = run(settings, opts_for(db, "mock", passes=1, products=ALL), log=quiet)
+    assert again.calls == 0 and again.stopped is None  # every product's step is done: nothing is sent twice
+
+
+def test_a_provider_the_gateway_does_not_serve_stops_before_anything_is_stored(world, tmp_path):
+    settings = settings_for(load_settings(), "mock")
+    db = tmp_path / "preview.sqlite"
+    summary = run(settings, opts_for(db, "ember", passes=1), log=quiet)
+    assert summary.stopped and summary.hard and summary.calls == 0
+    assert "refusing to label" in summary.stopped
+
+
+def test_an_audit_that_is_never_satisfied_gets_one_fix_round_and_one_reaudit(world, tmp_path, monkeypatch):
+    data, facts = world
+
+    def strict(text: str) -> str:
+        name = re.findall(r"^\[L\d+\] \w+ (\S+)", text, re.M)[0]
+        return f"VERDICT: needs_fix\n\n## Notes\n\n- [[lean:{name}]] needs_fix: [mock] a hypothesis differs from the Lean."
+
+    monkeypatch.setattr(dc_mock, "_audit", strict)
+    settings = settings_for(load_settings(), "mock")
+    db = tmp_path / "preview.sqlite"
+    picked = (facts[-1]["chapter"],)
+    opts = opts_for(db, "mock", passes=1, chapters=picked, products=("chapters", "audit"))
+    assert run(settings, opts, log=quiet).stopped is None
+    assert rows(db, "SELECT round, verdict FROM proof_audits ORDER BY id") == [(1, "needs_fix"), (2, "needs_fix")]
+    assert rows(db, "SELECT pass FROM proof_chapters ORDER BY version") == [(1,), (2,)]  # the draft, then one fix
+    fixed = rows(db, "SELECT step_key FROM proof_chapters WHERE pass = 2")[0][0]
+    assert ":fix:" in fixed
+    assert run(settings, opts, log=quiet).calls == 0  # a re-audit's findings are shown, never fixed again
+
+
+# --- an Ember-mode gateway on a mock transport ----------------------------------------------------------------
+
+
+def test_an_ember_run_labels_every_row_from_the_reply_and_passes_the_audit(world, tmp_path):
+    data, facts = world
+    fake = FakeEmber()
+    settings, factory = live(fake, EDDIE_DATA_DIR=data)
+    db = tmp_path / "preview.sqlite"
+    picked = (facts[-1]["chapter"],)
+    summary = ember_run(settings, opts_for(db, "ember", passes=2, chapters=picked, products=ALL), factory)
+    assert summary.stopped is None, summary
+    for table in ("proof_chapters", "proof_audits", "proof_summaries"):
+        assert {r[0] for r in rows(db, f"SELECT source FROM {table}")} == {"ember"}, table
+    assert audit(settings, db=db) == []
+    tags = rows(settings.ledger_path, "SELECT tag FROM calls WHERE state = 'settled'")
+    assert len(tags) == len({t[0] for t in tags}) == len(fake.bodies)  # every call paid once, each under its own tag
+    con = sqlite3.connect(db)
+    con.row_factory = sqlite3.Row
+    shown = latest_passing(con, facts[-1]["slug"])
+    con.close()
+    assert shown is not None and shown["source"] == "ember"
+
+
+def test_a_fresh_database_reuses_what_the_ledger_already_paid_for(world, tmp_path):
+    data, facts = world
+    fake = FakeEmber()
+    settings, factory = live(fake, EDDIE_DATA_DIR=data)
+    picked = (facts[-1]["chapter"],)
+    first = tmp_path / "one.sqlite"
+    ember_run(settings, opts_for(first, "ember", passes=2, chapters=picked, products=("chapters",)), factory)
+    paid = len(fake.bodies)
+    assert paid >= 2
+    second = tmp_path / "two.sqlite"  # a new --db, or a restored backup: the ledger still knows every slot
+    summary = ember_run(settings, opts_for(second, "ember", passes=2, chapters=picked, products=("chapters",)), factory)
+    assert summary.stopped is None and len(fake.bodies) == paid and summary.calls == 0
+    assert rows(second, "SELECT call_id FROM proof_chapters ORDER BY version") == \
+        rows(first, "SELECT call_id FROM proof_chapters ORDER BY version")
+    assert audit(settings, db=second) == []
+
+
+def test_a_mock_step_never_stands_in_for_an_ember_one(world, tmp_path):
+    data, facts = world
+    db = tmp_path / "preview.sqlite"
+    picked = (facts[-1]["chapter"],)
+    mock = settings_for(load_settings(), "mock")
+    run(mock, opts_for(db, "mock", passes=2, chapters=picked, products=("chapters",), profile="ember"), log=quiet)
+    fake = FakeEmber()
+    settings, factory = live(fake, EDDIE_DATA_DIR=data)
+    ember_run(settings, opts_for(db, "ember", passes=2, chapters=picked, products=("chapters",)), factory)
+    assert len(fake.bodies) == 2  # both passes were paid for and written by Ember, whatever the mock left behind
+    assert rows(db, "SELECT source, COUNT(*) FROM proof_chapters GROUP BY source ORDER BY source") == [("ember", 2), ("mock", 2)]
+
+
+def test_a_paid_product_whose_replies_fail_their_checks_stops_after_two(world, tmp_path):
+    data, facts = world
+
+    def nonsense(body, _n):
+        if (body.get("instructions") or "").startswith("EDDIE-DECOMPILE-AUDIT"):
+            return httpx.Response(200, json=ok_payload(body, "I cannot audit this."))
+        return None
+
+    fake = FakeEmber(nonsense)
+    settings, factory = live(fake, EDDIE_DATA_DIR=data)
+    db = tmp_path / "preview.sqlite"
+    picked = tuple(f["chapter"] for f in facts[-2:])
+    ember_run(settings, opts_for(db, "ember", passes=1, chapters=picked, products=("chapters", "audit")), factory)
+    audits = [b for b in fake.bodies if b["instructions"].startswith("EDDIE-DECOMPILE-AUDIT")]
+    assert len(audits) == 2  # the first chapter is the canary: its two bad replies stop the product
+    assert rows(db, "SELECT COUNT(*) FROM proof_audits WHERE status = 'failed'")[0][0] == 2
+
+
+def test_a_slot_is_never_paid_for_more_than_three_times(world, tmp_path):
+    data, facts = world
+    settings = settings_for(load_settings(), "mock")
+    db = tmp_path / "preview.sqlite"
+    picked = (facts[-1]["chapter"],)
+    opts = opts_for(db, "mock", passes=1, chapters=picked, products=("chapters",))
+    run(settings, opts, log=quiet)
+    con = sqlite3.connect(db)
+    con.execute("UPDATE pipeline_steps SET status = 'failed', attempts = 3 WHERE kind = 'call'")
+    con.execute("UPDATE pipeline_steps SET status = 'pending' WHERE kind = 'decompile'")
+    con.execute("DELETE FROM proof_chapters")
+    con.commit()
+    con.close()
+    again = run(settings, opts, log=quiet)
+    assert again.calls == 0
+    (error,), = rows(db, "SELECT error FROM pipeline_steps WHERE kind = 'decompile'")
+    assert "already tried 3 times" in error
+
+
+# --- provenance, enforced by the store ----------------------------------------------------------------------
+
+
+def _row(**kw):
+    base = dict(slug="s", chapter=1, title="t", pass_=1, status="passing", source="ember", provider="ember", backend="ember",
+                model="muse-ember-1.0", headline="h", proof_md="## x\n\nbody", review_md=None, problems=[], warnings=[],
+                stats={}, bundle_sha256="b" * 64, step_key="k", call_id="c1", response_id="resp_real", finish="completed",
+                input_tokens=1, output_tokens=1, reasoning_tokens=0, cost_nano=5, shadow_nano=5, latency_ms=1,
+                prompt_version="t")
+    return {**base, **kw}
+
+
+@pytest.mark.parametrize("bad", [
+    {"backend": "mock"},  # an Ember label on a mock reply
+    {"response_id": "resp_mock_0123"},  # a mock reply's id
+    {"cost_nano": 0},  # an Ember call that cost nothing
+    {"source": "gemma4", "provider": "local", "backend": "dgx", "model": "qwen3.6:27b", "cost_nano": 0},
+    {"source": "gemma4", "provider": "local", "backend": "dgx", "model": "gemma4-prod", "cost_nano": 3},
+])
+def test_the_store_refuses_a_row_whose_label_does_not_match_who_answered(tmp_path, bad):
+    store = ProofStore(tmp_path / "p.sqlite")
+    store.put_bundle("b" * 64, "s", "ember", {"decls": [], "mathlib": []})
+    with pytest.raises(sqlite3.IntegrityError, match="source does not match"):
+        store.add_version(**_row(**bad))
+
+
+def test_one_answer_is_one_version_even_when_stored_twice(tmp_path):
+    store = ProofStore(tmp_path / "p.sqlite")
+    store.put_bundle("b" * 64, "s", "ember", {"decls": [], "mathlib": []})
+    a = store.add_version(**_row())
+    b = store.add_version(**_row())  # a resume after a crash between storing and marking the step done
+    assert a.id == b.id and len(store.versions("s")) == 1
+
+
+def test_the_audit_catches_a_forged_or_altered_proof_row(world, tmp_path):
+    data, facts = world
+    fake = FakeEmber()
+    settings, factory = live(fake, EDDIE_DATA_DIR=data)
+    db = tmp_path / "preview.sqlite"
+    picked = (facts[-1]["chapter"],)
+    ember_run(settings, opts_for(db, "ember", passes=1, chapters=picked, products=("chapters", "audit")), factory)
+    assert audit(settings, db=db) == []
+    con = sqlite3.connect(db)
+    con.execute("UPDATE proof_audits SET cost_nano = cost_nano + 1")
+    con.execute("UPDATE proof_chapters SET response_id = 'resp_someone_else'")
+    con.commit()
+    con.close()
+    problems = audit(settings, db=db)
+    assert any("cost" in p for p in problems) and any("response id" in p for p in problems)
+    assert audit(settings, db=tmp_path / "missing.sqlite") == [f"no database at {tmp_path / 'missing.sqlite'}: nothing was audited"]
+
+
+# --- the dry run --------------------------------------------------------------------------------------------
+
+
+def test_the_dry_run_builds_no_gateway_reads_no_key_and_writes_nothing(world, tmp_path, monkeypatch, capsys):
+    from eddie.cli import main
+    from eddie.llm import governor
+
+    def forbidden(*_a, **_k):
+        raise AssertionError("a dry run built a gateway or a governor")
+
+    monkeypatch.setattr(EddieLLMGateway, "__init__", forbidden)
+    monkeypatch.setattr(governor.SpendGovernor, "__init__", forbidden)
+    db = tmp_path / "preview.sqlite"
+    code = main(["decompile", "run", "--provider", "ember", "--dry-run", "--chapters", "all", "--passes", "3",
+                 "--db", str(db), "--max-spend-usd", "1.25"])
+    out = capsys.readouterr().out
+    assert code == 0 and "FITS" in out and "chapters" in out and "summary" in out
+    assert not db.exists() and not load_settings().ledger_path.exists()
+
+
+def test_the_forecast_refuses_a_call_whose_hold_exceeds_what_the_phase_has_left():
+    """The governor reserves a call's input upper bound at max_output before sending it. A forecast that compared only
+    the expected cost said FITS for a run whose first call it would refuse (chapter 16's review, 2026-11-28)."""
+    from dataclasses import replace
+
+    from eddie.decompile.estimate import CallCost, ProductForecast, ProductRow, render_products
+
+    m = 1_000_000  # nano-USD: a tenth of a cent
+    audit = CallCost(chapter=16, kind="audit", bound=1, max_out=1, expected_nano=7 * m, high_nano=12 * m,
+                     worst_nano=30 * m)
+    fix = CallCost(chapter=16, kind="fix", bound=1, max_out=1, expected_nano=7 * m, high_nano=11 * m, worst_nano=22 * m)
+    rows = [ProductRow("audit"), ProductRow("fix round")]
+    rows[0].add(audit)
+    rows[1].add(fix, (0.4, 0.7, 1.0))
+    rows[1].add(audit, (0.4, 0.7, 1.0))
+    fc = ProductForecast(provider="ember", rows=rows, phase_spent_nano=688 * m, cap_nano=710 * m, committed_nano=None,
+                         lifetime_headroom_nano=None, daily_headroom_nano=None)
+    assert fc.expected_with_retries_nano <= fc.remaining_nano  # the expected cost alone fits the $0.022 left
+    assert fc.largest_hold == (30 * m, "audit")
+    assert not fc.fits and "holds $0.0300" in fc.refusal
+    text = "\n".join(render_products(fc))
+    assert "REFUSED" in text and "FITS" not in text
+
+    roomy = replace(fc, cap_nano=720 * m)  # $0.032 left: the review is admitted, a fix round and re-review may not be
+    assert roomy.fits and roomy.refusal is None
+    assert roomy.admit_all_nano == (12 + 11 + 12) * m + (30 - 12) * m  # every high, plus the largest hold above its high
+    assert "--max-spend-usd 0.75 admits them all" in "\n".join(render_products(roomy))
+    enough = replace(fc, cap_nano=750 * m)
+    assert enough.fits and "admits them all" not in "\n".join(render_products(enough))
+
+
+# --- the checks of the new products ---------------------------------------------------------------------------
+
+
+def _bundle(text: str = "theorem Demo.zero (s : ℂ) (h : riemannZeta s = 0) : s.re = 1 / 2 := by\n  exact demo"):
+    from eddie.decompile.bundle import Bundle, SourceDecl
+
+    d = SourceDecl(label="L1", id=1, name="Demo.zero", kind="theorem", module="M", path="M.lean", lines=(1, 2), chapter=3,
+                   chapter_title="T", role="main", imported=False, text=text, truncated=False, context=None)
+    return Bundle(slug="t", chapter=3, chapters=20, title="T", tier_label="Foundations", act="Act I", profile="local",
+                  budget_bytes=1000, decls=[d], mathlib=[], mathlib_rev=None, mathlib_missing=[], builds_on=[], feeds=[],
+                  key_order=[])
+
+
+EXAMPLE = ("EXAMPLE: the first zero\n\n## Setting\n\nWe illustrate [[lean:Demo.zero]] at the first zero. " + "word " * 60 +
+           "\n\n## Worked steps\n\n1. Eddie's table gives $\\gamma_1 = {g}$, so $\\rho_1 = \\tfrac{{1}}{{2}} + {g}\\,i$.\n"
+           "2. Its real part is $\\tfrac{{1}}{{2}}$; the trivial zeros {t} play no part. " + "word " * 40 +
+           "\n\n## What it shows\n\nAn illustration, not part of the formal proof. " + "word " * 40)
+
+
+def test_a_worked_example_may_use_only_the_computed_numbers_and_the_right_trivial_zeros():
+    from eddie.decompile.example import check_example, parse_example
+    from eddie.decompile.facts import compute
+
+    facts, b = compute(), _bundle()
+    good = check_example(parse_example(EXAMPLE.format(g="14.134725", t="$s = -2(n+1)$")), b, facts, katex=None,
+                         require_katex=False)
+    assert good.problems == []
+    wrong = check_example(parse_example(EXAMPLE.format(g="14.134815", t="$s = -2(n+1)$")), b, facts, katex=None,
+                          require_katex=False)
+    assert any("14.134815" in p for p in wrong.problems)
+    slip = check_example(parse_example(EXAMPLE.format(g="14.1347", t="$s = -2n$")), b, facts, katex=None, require_katex=False)
+    assert any("-2n" in p for p in slip.problems)
+    assert not any("the number 14.1347" in p for p in slip.problems)  # a table value rounded to fewer decimals is fine
+
+
+def test_the_summary_must_follow_the_cone_and_keep_its_outlook_to_the_theorems():
+    from eddie.decompile.summary import StepInput, check_summary, parse_summary
+
+    inputs = [StepInput(chapter=c, slug=f"c{c}", title=f"T{c}", act="Act I · Foundations", builds_on=b, headline="h",
+                        goal="", statements="", names=["Demo.zero"], origin={"kind": "atlas"})
+              for c, b in ((1, []), (2, [(1, "T1")]))]
+    words = "word " * 40
+    arc = "word " * 150
+    out = "word " * 80
+
+    def reply(uses2: str, outlook: str) -> str:
+        return (f"TITLE: The proof\n\n## The arc\n\n{arc}\n\n## Step 1 · Chapter 1: T1\n\n{words}\nUses: none\n\n"
+                f"## Step 2 · Chapter 2: T2\n\n{words} [[lean:Demo.zero]]\nUses: {uses2}\n\n## Where the reduction leads\n\n{outlook}")
+
+    ok = check_summary(parse_summary(reply("Chapter 1", out)), inputs, katex=None, require_katex=False)
+    assert ok.problems == [] and [s["uses"] for s in ok.steps] == [[], [1]]
+    stray = check_summary(parse_summary(reply("Chapter 1, Chapter 2", out)), inputs, katex=None, require_katex=False)
+    assert any("does not build on" in p for p in stray.problems)
+    hype = check_summary(parse_summary(reply("Chapter 1", out + " a breakthrough the community accepted")), inputs,
+                         katex=None, require_katex=False)
+    assert any("reception" in p for p in hype.problems)
+
+
+# --- the API ------------------------------------------------------------------------------------------------
+
+
+def test_the_summary_endpoint_falls_back_to_structure_then_serves_the_written_one(world, tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from eddie.api.app import create_app
+
+    data, facts = world
+    plain = TestClient(create_app()).get("/api/summary").json()
+    assert plain["source"] == "structure" and len(plain["steps"]) == len(facts) and plain["arc_md"] is None
+    settings = settings_for(load_settings(), "mock")
+    db = tmp_path / "preview.sqlite"
+    run(settings, opts_for(db, "mock", passes=1, products=ALL), log=quiet)
+    monkeypatch.setenv("EDDIE_PROOF_DB", str(db))
+    client = TestClient(create_app())
+    got = client.get("/api/summary").json()
+    assert got["source"] == "mock" and got["provenance"]["stale"] is False and got["steps"][0]["text_md"]
+    assert all(s["has_proof"] for s in got["steps"])
+    slug = facts[-1]["slug"]
+    chapter = client.get(f"/api/chapters/{slug}").json()["proof"]
+    assert chapter["written_by"]["source"] == "mock" and chapter["audit"]["verdict"] == "faithful"
+    # a newer chapter version (new content: staleness is by content, not by version number) makes the summary
+    # stale until it is written again
+    store = ProofStore(db)
+    con = sqlite3.connect(db)
+    con.row_factory = sqlite3.Row
+    shown = latest_passing(con, slug)
+    con.close()
+    store.add_version(slug=slug, chapter=shown["chapter"], title=shown["title"], pass_=9, status="passing", source="mock",
+                      provider="mock", backend="mock", model="mock", headline=shown["headline"] + " (revised)",
+                      proof_md=shown["proof_md"], review_md=None, problems=[], warnings=[], stats={},
+                      bundle_sha256=shown["bundle_sha256"], step_key=None, call_id=None, response_id=None, finish="completed",
+                      input_tokens=1, output_tokens=1, reasoning_tokens=0, cost_nano=0, shadow_nano=0, latency_ms=1,
+                      prompt_version="test")
+    assert TestClient(create_app()).get("/api/summary").json()["provenance"]["stale"] is True
+
+
+# --- promote and release ------------------------------------------------------------------------------------
+
+
+def test_promote_ships_only_ember_rows_as_statements_with_receipts_from_the_ledger(world, tmp_path):
+    from eddie.decompile.promote import PromoteError, promote, validate_public
+
+    data, facts = world
+    fake = FakeEmber()
+    settings, factory = live(fake, EDDIE_DATA_DIR=data)
+    db = tmp_path / "preview.sqlite"
+    picked = (facts[-1]["chapter"],)
+    ember_run(settings, opts_for(db, "ember", passes=1, chapters=picked, products=ALL), factory)
+    mock = settings_for(load_settings(), "mock")  # a $0 draft of another chapter in the same preview
+    run(mock, opts_for(db, "mock", passes=1, chapters=(facts[0]["chapter"],), products=("chapters",)), log=quiet)
+    out = tmp_path / "public.sqlite"
+    info = promote(settings, db, out=out, log=quiet)
+    assert info["chapters"] == 1 and validate_public(out) == []
+    assert {r[0] for r in rows(out, "SELECT source FROM proof_chapters")} == {"ember"}
+    texts = [d["text"] for r in rows(out, "SELECT bundle_json FROM proof_bundles") for d in json.loads(r[0])["decls"]]
+    assert texts and not any(":=" in t for t in texts)  # statements only: no proof body leaves the host
+    ledger = dict(rows(settings.ledger_path, "SELECT id, actual_nano FROM calls"))
+    assert all(ledger[c] == cost for c, cost in rows(out, "SELECT call_id, cost_nano FROM ember_calls"))
+    host = sqlite3.connect(db)
+    host.row_factory = sqlite3.Row
+    pub = sqlite3.connect(out)
+    pub.row_factory = sqlite3.Row
+    assert {k: v["version"] for k, v in shown_versions(host, source="ember").items()} == \
+        {k: v["version"] for k, v in shown_versions(pub).items()}
+    host.close()
+    pub.close()
+    con = sqlite3.connect(db)
+    con.execute("UPDATE ember_calls SET cost_nano = 1")  # a tampered display copy in the preview: nothing is promoted
+    con.commit()
+    con.close()
+    with pytest.raises(PromoteError, match="receipt differs from the ledger"):
+        promote(settings, db, out=tmp_path / "again.sqlite", log=quiet)
+    assert not (tmp_path / "again.sqlite").exists()
+    full = sqlite3.connect(out)  # a full bundle in a public file is refused by the release's own check
+    full.execute("UPDATE proof_bundles SET bundle_json = ?", (json.dumps({"decls": [{"name": "x", "text": "theorem x : P := by simp"}],
+                                                                          "mathlib": []}),))
+    full.commit()
+    full.close()
+    assert any("more than its statement" in p for p in validate_public(out))
+
+
+# --- pinned guards ------------------------------------------------------------------------------------------
+
+
+def test_the_contest_guards_are_pinned():
+    from eddie import config
+    from eddie.decompile import run as dc_run
+    from eddie.llm import policy
+    from eddie.pipeline import orchestrator
+
+    assert config.CONTEST_DISQUALIFICATION_USD == Decimal("10.00")
+    assert config.CONTEST_HARD_CEILING_USD == Decimal("9.00")
+    assert config.DEFAULT_LIFETIME_CAP_USD == Decimal("8.00")
+    assert config.DEFAULT_RUN_CAP_USD == config.RUN_CAP_UNCONFIRMED_MAX_USD == Decimal("0.10")
+    assert config.RUN_CAP_HARD_CEILING_USD == Decimal("2.00")
+    assert config.DEFAULT_DAILY_CAP_USD == Decimal("2.00")
+    assert config.HARD_INPUT_TOKEN_LIMIT == 190_000 and config.TIER_BOUNDARY_INPUT_TOKENS == 200_000
+    assert config.MIN_MAX_OUTPUT_TOKENS == 16 and config.CONSECUTIVE_FAILURES_TO_TRIP == 5
+    assert orchestrator.STRIKES_TO_ABORT == 3 and orchestrator.MAX_SLOT_ATTEMPTS == 3
+    assert {r: (sorted(p.efforts), p.max_output_ceiling, p.required_summary) for r, p in policy.REGION_POLICY.items()} == {
+        "R1.triage": (["low", "minimal"], 4_096, None),
+        "R1.worker": (["high", "low", "medium"], 16_384, None),
+        "R2.critic": (["high", "low", "medium"], 4_096, None),
+        "R3.arbiter": (["high", "max", "xhigh"], 32_768, "concise"),
+        "R4.consolidator": (["high", "medium"], 32_768, None),
+    }
+    r4, r3 = policy.REGION_POLICY["R4.consolidator"], policy.REGION_POLICY["R3.arbiter"]
+    assert all(v <= r4.max_output_ceiling for v in dc_run.MAX_OUTPUT.values())
+    assert all(v <= r3.max_output_ceiling for v in dc_run.AUDIT_MAX_OUTPUT.values())
+    assert dc_run.AUDIT_EFFORT in r3.efforts and all(e in r4.efforts for e in dc_run.EFFORT.values())
+
+
+def test_the_decompiler_calls_a_model_only_through_call_slots():
+    for path in sorted((ROOT / "eddie" / "decompile").glob("*.py")):
+        text = path.read_text()
+        for needle in ("EddieLLMGateway(", ".respond(", "caller.call(", "httpx.", "SpendGovernor("):
+            assert needle not in text, f"{path.name} uses {needle}"
+
+
+# --- the mechanical fixes every reply gets before it is checked ($0, meaning unchanged) ----------------------
+
+
+def test_tags_on_declarations_the_source_does_not_quote_become_plain_names():
+    from eddie.decompile.tags import normalize, untag_unquoted
+
+    md, n = untag_unquoted("by [[lean:A.b]], [[lean:Real.c]] and [[lean:Fake.d]]", {"A.b"}, lambda name: name == "Real.c")
+    assert n == 1 and md == "by [[lean:A.b]], `Real.c` and [[lean:Fake.d]]"  # an invented name stays for the checks to refuse
+    fixed, k = normalize("see [[L2]] and [[M1]] and [[L99]]", {"L2": "A.b", "M1": "Mathlib.c"})
+    assert k == 2 and fixed == "see [[lean:A.b]] and [[lean:Mathlib.c]] and [[L99]]"
+
+
+def test_underscores_inside_text_macros_are_escaped_and_nothing_else_changes():
+    from eddie.decompile.latex import escape_text_underscores
+
+    md, n = escape_text_underscores(r"$\text{closed_of_min} \le \operatorname{orth_Split}(x_1)$, `a_b`, $\text{ok\_already}$")
+    assert n == 3 and r"\text{closed\_of\_min}" in md and r"\operatorname{orth\_Split}(x_1)" in md
+    assert "`a_b`" in md and r"\text{ok\_already}" in md
+
+
+def test_the_summary_may_not_add_a_hypothesis_its_chapter_never_states():
+    from eddie.decompile.summary import StepInput, check_summary, parse_summary
+
+    inputs = [StepInput(chapter=1, slug="c1", title="T1", act="Act I · Foundations", builds_on=[], headline="every character",
+                        goal="For every Dirichlet character", statements="", names=[], origin={"kind": "atlas"})]
+    reply = ("TITLE: The proof\n\n## The arc\n\n" + "word " * 150 + "\n\n## Step 1 · Chapter 1: T1\n\nFor every primitive "
+             "character the strip property holds. " + "word " * 40 + "\nUses: none\n\n## Where the reduction leads\n\n" + "word " * 80)
+    doc = check_summary(parse_summary(reply), inputs, katex=None, require_katex=False)
+    assert any("'primitive'" in p for p in doc.problems)
+
+
+# --- what the first live pass taught (2026-11-28): fixes, each pinned ------------------------------------------
+
+
+@pytest.mark.parametrize("text,flagged", [
+    ("A primitive Dirichlet L-function has no zero in the open strip except possibly on the critical line.", False),
+    ("The input is a statement about Dirichlet L-functions. It is not nonvanishing on the critical line.", False),
+    ("Assuming the half-plane nonvanishing, it deduces that any zero in the strip lies on the line.", False),
+    ("There are no zeros in the open strip other than on the line Re(s) = 1/2.", False),
+    ("So L(s, χ) is non-vanishing on the critical line.", True),
+    ("Hence ζ has no zeros on the critical line.", True),
+    ("Therefore ζ(s) has no zeros in the critical strip.", True),
+    ("L(s,χ) is nonvanishing in the critical strip.", True),
+])
+def test_the_zero_location_checks_read_the_whole_clause(text, flagged):
+    from eddie.decompile.checks import MISSTATEMENTS
+
+    assert any(p.search(text) for p, _ in MISSTATEMENTS) is flagged
+
+
+def test_a_failed_version_is_shown_only_when_its_failure_was_a_check_rule_and_it_passes_today():
+    from eddie.decompile.store import passes_today
+    from tests.test_decompile_units import _round3_bundle, good_text
+
+    b = _round3_bundle()
+    from eddie.decompile.parse import parse_reply
+
+    doc = parse_reply(good_text())
+    assert passes_today("failed", ["'…' puts the non-vanishing on the critical line; …"], doc.headline, doc.markdown, b)
+    assert not passes_today("failed", ["KaTeX cannot render '\\\\foo': …"], doc.headline, doc.markdown, b)
+    assert not passes_today("failed", ["the reply was cut off at the output limit"], doc.headline, doc.markdown, b)
+    assert not passes_today("failed", [], doc.headline, doc.markdown, b)
+
+
+def test_failing_drafts_never_stop_the_chapters_of_a_paid_run(world, tmp_path):
+    data, facts = world
+
+    def weak_drafts(body, _n):  # every first draft fails a check; the refine passes write what the checks want
+        if " · draft" in (body.get("instructions") or ""):
+            return httpx.Response(200, json=ok_payload(body, "HEADLINE: x\n\n## Mathematical goal and intuition\n\ntoo short"))
+        return None
+
+    fake = FakeEmber(weak_drafts)
+    settings, factory = live(fake, EDDIE_DATA_DIR=data)
+    db = tmp_path / "preview.sqlite"
+    picked = tuple(f["chapter"] for f in facts[-2:])
+    summary = ember_run(settings, opts_for(db, "ember", passes=2, chapters=picked, products=("chapters",)), factory)
+    assert summary.stopped is None, summary
+    shown = rows(db, "SELECT COUNT(DISTINCT pillar_slug) FROM proof_chapters WHERE status = 'passing'")[0][0]
+    assert shown == 2 and len(fake.bodies) == 4  # two drafts failed in a row, and both chapters still got their refine
+
+
+def test_an_audit_step_may_be_labelled_by_name_and_a_stored_reply_is_read_again_for_free():
+    from eddie.decompile.audit import parse_audit, reread
+
+    notes = "- [[lean:Demo.zero]] faithful: matches.\n- Step Theorem 11 proof needs_fix: Lean passes hReg, not C.reg."
+    doc = parse_audit(f"VERDICT: needs_fix\n\n## Notes\n\n{notes}")
+    assert [i["ref"] for i in doc.findings] == ["step:Theorem 11 proof"]
+    b = _bundle()
+    stored = {"verdict": "needs_fix", "notes_md": notes, "problems": ["the verdict says needs_fix, but no bullet says what"]}
+    assert reread(stored, b) is not None  # failed under yesterday's parser, passes today: shown, nothing sent
+    assert reread({**stored, "problems": ["the reply was cut off at the output limit"]}, b) is None
+
+
+def test_citing_a_name_is_not_quoting_a_proof_body():
+    from eddie.decompile.promote import body_lines, verbatim
+
+    bundle = {"decls": [{"text": "theorem allChi : Every :=\n  UpperTheory.FinalTheorems.everyCharacter"},
+                        {"text": "theorem rh : RiemannHypothesis := by\n  exact rh_of_every allChi riemannZeta_two_ne_zero"}]}
+    lines = body_lines(bundle)
+    assert lines == {"exact rh_of_every allChi riemannZeta_two_ne_zero"}
+    assert verbatim("By [[lean:UpperTheory.FinalTheorems.everyCharacter]], applied directly.", lines) == []
+    assert verbatim("The proof is `exact rh_of_every allChi riemannZeta_two_ne_zero`.", lines)
+
+
+def _hyp_bundle():
+    from eddie.decompile.bundle import Bundle, SourceDecl
+
+    def decl(i, name, kind, text):
+        return SourceDecl(label=f"L{i}", id=i, name=name, kind=kind, module="M", path="M.lean", lines=(i, i), chapter=3,
+                          chapter_title="T", role="main", imported=False, text=text, truncated=False, context=None)
+
+    decls = [decl(1, "Demo.Good", "def", "def Good : Prop := ∀ n : ℕ, n = n"),
+             decl(2, "Demo.Ty", "abbrev", "abbrev Ty : Type := ℕ"),
+             decl(3, "Demo.t4", "theorem", "theorem t4 (h : Demo.Good) : True := trivial"),
+             decl(4, "Demo.t5", "theorem", "theorem t5 (h : Demo.Good) : True := trivial"),
+             decl(5, "Demo.t6", "theorem", "theorem t6 (f : ℕ → ℕ) : ∃ φ, (φ : Demo.Ty) = f 0 := ⟨_, rfl⟩")]
+    return Bundle(slug="t", chapter=3, chapters=20, title="T", tier_label="Foundations", act="Act I", profile="local",
+                  budget_bytes=1000, decls=decls, mathlib=[], mathlib_rev=None, mathlib_missing=[], builds_on=[], feeds=[],
+                  key_order=[])
+
+
+def _hyp_problems(t4: str, t5: str) -> list[str]:
+    from eddie.decompile.checks import check_doc
+    from eddie.decompile.parse import parse_reply
+
+    md = ("HEADLINE: h\n\n## Mathematical goal and intuition\n\nGoal.\n\n## Key definitions and objects\n\n"
+          "**Definition 1.** [[lean:Demo.Good]] Good means $n = n$ for every $n$.\n\n"
+          "## Intermediate lemmas and chokepoint reductions\n\n**Theorem 6.** [[lean:Demo.t6]] For every $f$ there is "
+          "$\\varphi$ with $\\varphi = f(0)$.\n\n## Main theorem and step-by-step proof\n\n" + t4 + "\n\n" + t5)
+    return [p for p in check_doc(parse_reply(md), _hyp_bundle(), katex=None, require_katex=False).problems if "drops its hypothesis" in p]
+
+
+def test_a_named_hypothesis_is_a_prop_and_may_be_named_by_the_block_referred_to():
+    named = "**Theorem 4.** [[lean:Demo.t4]] Assume Good [[lean:Demo.Good]]. Then the claim holds."
+    # a type ascription `(φ : Ty)` is not a hypothesis, and "the same hypothesis as Theorem 4" names it through Theorem 4
+    assert _hyp_problems(named, "**Theorem 5.** [[lean:Demo.t5]] Assume the same hypothesis as Theorem 4. Then it holds.") == []
+    # ... but only when Theorem 4 itself names it, and only when that block exists
+    unnamed = "**Theorem 4.** [[lean:Demo.t4]] Under a condition, the claim holds for all inputs here."
+    assert len(_hyp_problems(unnamed, "**Theorem 5.** [[lean:Demo.t5]] Assume the same hypothesis as Theorem 4. Then it holds.")) == 2
+    assert len(_hyp_problems(named, "**Theorem 5.** [[lean:Demo.t5]] Assume the same hypothesis as Theorem 9. Then it holds.")) == 1

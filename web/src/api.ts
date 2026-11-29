@@ -282,6 +282,133 @@ export interface ChapterSummary {
   badge: string | null;
   node_id: number | null;
   verified_witnesses: number;
+  /** A decompiled proof chapter passed every check (shown only where the API serves one). */
+  has_proof?: boolean;
+  /** Who wrote the shown proof chapter: Ember, or a $0 gemma4 or mock draft (never presented as Ember). */
+  proof_source?: ProofSource | null;
+  audit_verdict?: AuditVerdict | null;
+  has_example?: boolean;
+}
+
+export type ProofSource = "ember" | "gemma4" | "mock";
+export type AuditVerdict = "faithful" | "needs_fix" | "unfaithful";
+
+/** Who wrote a proof-side text, with the ledger ids and the call's receipt. */
+export interface WrittenBy {
+  source: ProofSource;
+  model: string | null;
+  call_id: string | null;
+  response_id: string | null;
+  created_at: number | null;
+  receipt: Receipt | null;
+}
+
+/** R3's rigor audit of exactly one chapter version. */
+export interface ProofAudit {
+  verdict: AuditVerdict | null;
+  round: number;
+  notes_md: string;
+  items: { ref: string; verdict: AuditVerdict; note: string }[];
+  chapter_version: number;
+  written_by: WrittenBy | null;
+}
+
+/** A worked example for one chapter version: its numbers were checked against values Eddie computed. */
+export interface ProofExample {
+  title: string | null;
+  md: string;
+  stats: Record<string, number | string>;
+  written_by: WrittenBy | null;
+}
+
+export interface SummaryStep {
+  step: number;
+  chapter: number;
+  slug: string;
+  title: string;
+  full_title: string;
+  tier: Tier;
+  act: string | null;
+  text_md: string | null;
+  headline: string | null;
+  uses: { chapter: number; slug: string }[];
+  has_proof: boolean;
+  proof_source: ProofSource | null;
+  verified_witnesses: number;
+  audit: { verdict: AuditVerdict | null; source: ProofSource } | null;
+  has_example: boolean;
+  gate: { decl_id: number; full_name: string; r3_verdict: string | null } | null;
+}
+
+/** The proof in 20 steps: written (Ember, or a $0 draft), or a $0 outline from structure when none is. */
+export interface ProofSummary {
+  available: boolean;
+  chapters: number;
+  source: ProofSource | "structure";
+  badge: string | null;
+  title: string | null;
+  arc_md: string | null;
+  outlook_md: string | null;
+  steps: SummaryStep[];
+  refs: Record<string, LeanRef>;
+  provenance: (WrittenBy & { version: number; stale: boolean; inputs: Record<string, unknown>[] }) | null;
+}
+
+/** What a [[lean:Name]] tag in a proof chapter points at (decl_id is null for a Mathlib name). */
+export interface LeanRef {
+  decl_id: number | null;
+  label: string;
+  chapter: number | null;
+  kind: string;
+  mathlib?: boolean;
+}
+
+/** One declaration of the Lean source a proof chapter was written from. */
+export interface ProofSourceDecl {
+  label: string;
+  id: number;
+  name: string;
+  kind: string;
+  role: string;
+  chapter: number;
+  chapter_title: string;
+  path: string;
+  lines: [number, number];
+  imported: boolean;
+  truncated: boolean;
+  text: string;
+}
+
+export interface ProofMathlibDecl {
+  label: string;
+  name: string;
+  kind: string;
+  path: string;
+  line: number;
+  doc: string | null;
+  text: string;
+}
+
+/** A chapter decompiled from its Lean source: four sections of prose and LaTeX, never Ember unless provider says so. */
+export interface ProofChapter {
+  version: number;
+  pass: number;
+  provider: "mock" | "local" | "ember";  // the lane; who wrote it is written_by.source
+  model: string | null;
+  created_at: number;
+  headline: string | null;
+  sections: { title: string; md: string }[];
+  refs: Record<string, LeanRef>;
+  source: ProofSourceDecl[];
+  mathlib: ProofMathlibDecl[];
+  mathlib_rev: string | null;
+  stats: Record<string, number | string>;
+  warnings: string[];
+  /** name -> what it states (a theorem's statement, a definition's text; statements only where the archive is not on disk) */
+  statements: Record<string, string>;
+  written_by: WrittenBy | null;
+  audit: ProofAudit | null;
+  example: ProofExample | null;
 }
 
 export interface ChapterDetail extends ChapterSummary {
@@ -298,6 +425,7 @@ export interface ChapterDetail extends ChapterSummary {
   receipt?: Receipt | null;
   receipts?: Record<string, Receipt>;
   pipeline?: { steps: Record<string, Record<string, number>>; errors: string[] } | null;
+  proof?: ProofChapter | null;
 }
 
 export interface Neighbors {
@@ -358,6 +486,7 @@ export const api = {
   demoVideoMeta: () => getJson<DemoVideoMeta>("/api/demo-video/meta"),
   chapters: () => getJson<{ chapters: ChapterSummary[]; stub_badge: string; flow: { forward_pct: number } }>("/api/chapters"),
   chapter: (slug: string) => getJson<ChapterDetail>(`/api/chapters/${encodeURIComponent(slug)}`),
+  summary: () => getJson<ProofSummary>("/api/summary"),
   search: (q: string) =>
     getJson<{ results: { id: number; kind: string; full_name: string | null; module: string; signature: string }[] }>(
       `/api/search?q=${encodeURIComponent(q)}&limit=12`,

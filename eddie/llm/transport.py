@@ -86,6 +86,11 @@ def _take_held_key() -> str | None:
     return _held.pop("key", None)
 
 
+def key_is_held() -> bool:
+    """Whether a key came in on the pipe (never the key itself): `--provider local` refuses then."""
+    return "key" in _held
+
+
 class KeyProvider:
     """Keeps the Ember key out of `os.environ`; reads the key file only at send time."""
 

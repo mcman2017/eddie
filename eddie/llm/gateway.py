@@ -80,7 +80,7 @@ class EddieLLMGateway:
             self.key_source = None
             self.governor = SpendGovernor(self.settings, billable=False)
             if self.backend == "dgx":
-                self.adapter = DgxAdapter(self.settings, transport=dgx_transport)
+                self.adapter = DgxAdapter(self.settings, transport=dgx_transport, sleep=sleep)
             else:
                 self.adapter = MockAdapter(faults=mock_faults, latency_s=mock_latency_s, responder=mock_responder)
 

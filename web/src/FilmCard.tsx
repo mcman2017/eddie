@@ -9,6 +9,8 @@ interface Props {
   /** stop every other sound and pause the 3D view: the film has the stage */
   onOpen: () => void;
   onClose: () => void;
+  /** the compact page: the card sits in the flow below the view, never over it, so it is always the poster */
+  inline?: boolean;
 }
 
 function stored(): boolean {
@@ -26,7 +28,7 @@ function stored(): boolean {
  * (Escape, the backdrop, the x) stops the sound at once. Never rendered in #cinema: the film
  * would end up recorded inside itself.
  */
-export function FilmCard({ onOpen, onClose }: Props) {
+export function FilmCard({ onOpen, onClose, inline = false }: Props) {
   const [meta, setMeta] = useState<DemoVideoMeta | null>(null);
   const [tucked, setTucked] = useState(stored);
   const [small, setSmall] = useState(() => window.matchMedia?.(SMALL).matches ?? false);
@@ -105,7 +107,7 @@ export function FilmCard({ onOpen, onClose }: Props) {
   if (!meta?.available) return null;
   const label = meta.duration_label ? `${meta.duration_label} ` : "";
   const title = meta.title ?? "A Fistful of Tokens";
-  const pill = tucked || small;
+  const pill = !inline && (tucked || small);
 
   return (
     <>
@@ -145,10 +147,12 @@ export function FilmCard({ onOpen, onClose }: Props) {
               · {label}Film{meta.cut === "draft" ? " · draft cut" : ""}
             </span>
           </p>
-          <button type="button" className="film-tuck" onClick={() => tuck(true)} aria-label="Tuck the film card away"
-            title="Tuck away">
-            ×
-          </button>
+          {!inline && (
+            <button type="button" className="film-tuck" onClick={() => tuck(true)} aria-label="Tuck the film card away"
+              title="Tuck away">
+              ×
+            </button>
+          )}
         </div>
       )}
       <dialog ref={dialogRef} className="film-modal" data-testid="film-modal" aria-label={`${title}, the ${label}Eddie film`}

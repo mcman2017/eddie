@@ -6,6 +6,9 @@
 // WebSocket and fetch) and a running app (make api after npm --prefix web run build, or make dev).
 //
 //   node scripts/verify_strip.mjs [--base http://127.0.0.1:8765] [--out data/verify] [--port 9333]
+//   ... --proof-shots slug,slug [--shot-label after] [--shot-height 5200] [--shots-only 1]
+//       tall screenshots of those chapters' guide (proof and Lean audit views when a proof is served), so a
+//       whole chapter reads in one image; --shots-only skips the checks (a "before" server without proofs)
 //
 // Screenshots land in --out (git-ignored under data/). Frame times measured here come from
 // software GL and say nothing about the recording machine.
@@ -110,8 +113,12 @@ async function main() {
     const { data } = await send("Page.captureScreenshot", { format: "png", clip: { x, y, width: size, height: size, scale: 1 } });
     return evaluate(`new Promise((done) => { const img = new Image(); img.onload = () => { const c = document.createElement('canvas'); c.width = img.width; c.height = img.height; const g = c.getContext('2d'); g.drawImage(img, 0, 0); const d = g.getImageData(0, 0, c.width, c.height).data; let s = 0; for (let i = 0; i < d.length; i += 4) s += 0.2126 * d[i] + 0.7152 * d[i + 1] + 0.0722 * d[i + 2]; done(s / (d.length / 4) / 255); }; img.src = 'data:image/png;base64,${data}'; })`);
   };
+  // a click lands where the element is drawn: one scrolled out of its panel (a long chapter, a tall summary) is
+  // brought into view first, and an element already in view is clicked where it is
   const click = async (selector) => {
-    const box = await evaluate(`(() => { const r = document.querySelector(${JSON.stringify(selector)})?.getBoundingClientRect(); return r ? [r.left + r.width / 2, r.top + r.height / 2] : null; })()`);
+    const box = await evaluate(`(() => { const el = document.querySelector(${JSON.stringify(selector)}); if (!el) return null;
+      let r = el.getBoundingClientRect(); if (r.top < 0 || r.bottom > innerHeight) { el.scrollIntoView({ block: 'center' }); r = el.getBoundingClientRect(); }
+      return [r.left + r.width / 2, r.top + r.height / 2]; })()`);
     if (!box) return false;
     for (const type of ["mouseMoved", "mousePressed", "mouseReleased"]) {
       await send("Input.dispatchMouseEvent", { type, x: box[0], y: box[1], button: type === "mouseMoved" ? "none" : "left", clickCount: type === "mouseMoved" ? 0 : 1 });
@@ -123,6 +130,42 @@ async function main() {
   await send("Runtime.enable");
   await send("Log.enable");
   await send("Emulation.setDeviceMetricsOverride", { width: 1920, height: 1080, deviceScaleFactor: 1, mobile: false });
+
+  // tall screenshots of whole chapters (the guide scrolls inside the side panel, so the viewport grows instead)
+  const proofShots = async () => {
+    const slugs = String(args["proof-shots"] ?? "").split(",").map((x) => x.trim()).filter(Boolean);
+    const label = args["shot-label"] ?? "after";
+    const height = Number(args["shot-height"] ?? 5200);
+    for (const slug of slugs) {
+      await send("Emulation.setDeviceMetricsOverride", { width: 1920, height, deviceScaleFactor: 1, mobile: false });
+      await open(`freeze=12.5&chapter=${slug}`);
+      await ready();
+      await until(`document.querySelector('[data-testid=chapter-guide]')?.dataset.slug === ${JSON.stringify(slug)}`, `the ${slug} guide`);
+      const hasProof = await evaluate("!!document.querySelector('[data-testid=proof-view]')");
+      if (hasProof) await until("document.querySelectorAll('.guide .math-prose .katex').length > 0", `${slug}'s math to typeset`);
+      await sleep(400);
+      await shot(`${label}-${slug}${hasProof ? "-proof" : ""}`);
+      if (hasProof) {
+        await open(`freeze=12.5&chapter=${slug}&guide=human`);
+        await ready();
+        await until("!!document.querySelector('[data-testid=human-proof]')", `${slug}'s human proof`);
+        await sleep(400);
+        await shot(`${label}-${slug}-human`);
+        await open(`freeze=12.5&chapter=${slug}&guide=audit`);
+        await ready();
+        await until("!!document.querySelector('[data-testid=lean-source]')", `${slug}'s audit view`);
+        await sleep(300);
+        await shot(`${label}-${slug}-audit`);
+      }
+      check(true, `tall screenshots of ${slug} (${hasProof ? "proof and audit views" : "the guide as served"})`);
+    }
+    await send("Emulation.setDeviceMetricsOverride", { width: 1920, height: 1080, deviceScaleFactor: 1, mobile: false });
+  };
+  if (args["shots-only"]) {
+    await proofShots();
+    ws.close();
+    return;
+  }
 
   // 1) WebGL and the first frame
   await open("freeze=12.5");
@@ -181,9 +224,17 @@ async function main() {
   await open(`freeze=12.5&chapter=${last}`);
   await ready();
   await until(`document.querySelector('[data-testid=chapter-guide]')?.dataset.slug === ${JSON.stringify(last)}`, "the Main chapter guide");
-  const lastSource = await evaluate(`fetch('/api/chapters/${chapters[chapters.length - 1][0]}').then((r) => r.json()).then((c) => c.source)`);
+  const lastDetail = await evaluate(`fetch('/api/chapters/${chapters[chapters.length - 1][0]}').then((r) => r.json()).then((c) => ({ source: c.source, proof: c.proof ? { provider: c.proof.provider, refs: Object.keys(c.proof.refs).length } : null, bottlenecks: c.bottlenecks.length }))`);
+  const lastSource = lastDetail.source;
   if (lastSource === "seed") {
     check((await evaluate("document.querySelector('[data-testid=stub-badge]')?.textContent")) === chapters[chapters.length - 1][1], "the stub badge is shown verbatim");
+  } else if (lastDetail.proof) {
+    check(await evaluate("!document.querySelector('[data-testid=stub-badge]') && !!document.querySelector('[data-testid=proof-badge]')"),
+      `a decompiled chapter (${lastDetail.proof.provider}) opens on its proof, with its own provenance badge`);
+    if (lastDetail.proof.provider !== "ember") {
+      check(!/R4 consolidator/.test(await evaluate("document.querySelector('[data-testid=proof-badge]')?.textContent ?? ''")),
+        "a local or mock proof is never labelled as Ember's");
+    }
   } else {
     check(await evaluate("!document.querySelector('[data-testid=stub-badge]') && !!document.querySelector('[data-testid=source-badge]')"),
       `a chapter written by ${lastSource} carries its source badge, not the stub badge`);
@@ -191,6 +242,38 @@ async function main() {
   check((await evaluate("document.querySelectorAll('.guide .figure').length")) >= 1, "the Main chapter shows its witnesses");
   check((await evaluate("!!document.querySelector('.guide .segmented')")), "the rejected-vs-verified toggle is present");
   await shot("10-chapter-main");
+
+  // 3b) a decompiled proof chapter: KaTeX math, Lean tags that open declarations, the audit view, the deep link
+  if (lastDetail.proof) {
+    await until("document.querySelectorAll('.guide .math-prose .katex').length > 0", "the proof's math to typeset (KaTeX loads with the first proof)");
+    const math = await evaluate("({ katex: document.querySelectorAll('.guide .math-prose .katex').length, errors: document.querySelectorAll('.guide .katex-error').length, display: document.querySelectorAll('.guide .math-prose .katex-display').length })");
+    check(math.katex >= 1 && math.errors === 0, `the proof renders ${math.katex} formulas (${math.display} displayed) and no KaTeX error`);
+    const stray = await evaluate("(() => { let n = 0; for (const el of document.querySelectorAll('.guide .math-prose, .guide [data-testid=proof-headline]')) { const c = el.cloneNode(true); c.querySelectorAll('.katex').forEach((k) => k.remove()); n += (c.textContent.match(/\\$/g) ?? []).length; } return n; })()");
+    check(stray === 0, `no stray dollar signs outside the formulas${stray ? ` (found ${stray})` : ""}`);
+    const chips = await evaluate("document.querySelectorAll('.guide [data-testid=lean-ref]').length");
+    check(chips >= 1, `the proof carries ${chips} Lean tags`);
+    await shot("10b-chapter-proof");
+    if (await evaluate("!!document.querySelector('.guide button[data-testid=lean-ref]')")) {
+      check(await click(".guide button[data-testid=lean-ref]"), "clicked a Lean tag in the proof");
+      await until("/Declaration/.test(document.querySelector('.side-tabs [role=tab][aria-selected=true]')?.textContent ?? '')", "the tag to open its declaration");
+      check(await click(".side-tabs [role=tab]:first-child"), "back to the chapter guide");
+      await until("!!document.querySelector('[data-testid=chapter-guide]')", "the guide to come back");
+    }
+    check(await click("[data-testid=guide-view-audit]"), "switched to the Lean audit view");
+    await until("!!document.querySelector('[data-testid=lean-source]')", "the audit view's Lean source list");
+    const audit = await evaluate("({ badge: !!document.querySelector('[data-testid=source-badge]'), gates: document.querySelectorAll('.guide .theorem-gate').length, proof: !!document.querySelector('[data-testid=proof-view]'), hash: location.hash })");
+    check(audit.badge && !audit.proof && (lastDetail.bottlenecks === 0 || audit.gates > 0) && /guide=audit/.test(audit.hash),
+      "the audit view keeps the source badge, the chokepoints and the graph facts, and is in the URL");
+    await shot("10c-chapter-audit");
+    check(await click("[data-testid=guide-view-proof]"), "back to the proof view");
+    await until("!!document.querySelector('[data-testid=proof-view]') && !/guide=audit/.test(location.hash)", "the proof view to come back");
+    await open(`freeze=12.5&chapter=${last}&guide=audit`);
+    await ready();
+    await until("!!document.querySelector('[data-testid=lean-source]') && !document.querySelector('[data-testid=proof-view]')", "the guide=audit deep link");
+    check(true, "the guide=audit deep link opens the audit view");
+    await open(`freeze=12.5&chapter=${last}`);
+    await ready();
+  }
 
   // 4) live interaction: click a beacon, the drawer opens and the camera flies; Next moves on
   await open("");
@@ -337,17 +420,50 @@ async function main() {
     if (await evaluate("!!document.querySelector('[data-testid=film-pill] .film-pill-expand')")) await click("[data-testid=film-pill] .film-pill-expand");
     const overlap = await evaluate(`(() => { const c = document.querySelector('[data-testid=film-card]')?.getBoundingClientRect(); if (!c) return 'no card'; return ['.strip-shots', '.strip-legend', '.strip-caption', '.strip-console'].filter((s) => { const r = document.querySelector(s)?.getBoundingClientRect(); return r && r.width > 0 && !(c.right <= r.left || r.right <= c.left || c.bottom <= r.top || r.bottom <= c.top); }).join(', '); })()`);
     check(overlap === "", `the film card collides with nothing${overlap ? ` (it overlaps ${overlap})` : ""}`);
+    // the card says "draft" exactly when the API does, and its poster really loads
+    const draft = film.cut === "draft";
+    const caption = (await evaluate("document.querySelector('[data-testid=film-card] .film-caption')?.textContent ?? ''")).trim();
+    check(/draft/i.test(caption) === draft, `the card caption ${draft ? "says draft cut" : `says nothing about a draft (the API's cut is ${film.cut})`}: "${caption}"`);
+    if (film.poster_src) {
+      const posterImg = "document.querySelector('[data-testid=film-card] .film-open img')";
+      await until(`(() => { const i = ${posterImg}; return !!i && i.complete && i.naturalWidth > 0; })()`, "the poster to load");
+      const size = await evaluate(`(() => { const i = ${posterImg}; return i && i.naturalWidth ? [i.naturalWidth, i.naturalHeight] : null; })()`);
+      check(!!size && size[0] >= 640, `the poster loads (${size ? size.join("x") : "missing"})`);
+      // decoding="async": a loaded image can still be a frame or two from the screen
+      await evaluate(`(${posterImg}?.decode() ?? Promise.resolve()).then(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(true)))), () => false)`);
+    }
     await shot("21-film-card");
     check(await click("[data-testid=tour-play]"), "started the tour, then opened the film over it");
     await until(`window.__eddieStrip.tour().playing && ${nar}?.playing === 0`, "the tour and its voice to run");
     check(await click("[data-testid=film-card] .film-open"), "opened the film");
     await until("!!document.querySelector('dialog[open][data-testid=film-modal]') && !!document.querySelector('[data-testid=film-video], [data-testid=film-iframe]')", "the lightbox and its player");
     check(await evaluate(`window.__eddieStrip.tour().t === null && (${nar}?.playing ?? null) === null`), "opening the film stops the tour and the voice");
+    const head = (await evaluate("document.querySelector('dialog[open] .film-head')?.textContent ?? ''")).replace("×", "").trim();
+    check(/draft/i.test(head) === draft, `the lightbox header ${draft ? "says draft cut" : "says nothing about a draft"}: "${head}"`);
+    let seekTo = null;
     if (film.mode === "local") {
-      await until("(() => { const v = document.querySelector('[data-testid=film-video]'); return !!v && v.readyState >= 1 && v.duration > 60; })()", "the film's metadata (served with byte ranges)");
+      const video = "document.querySelector('[data-testid=film-video]')";
+      await until(`(() => { const v = ${video}; return !!v && v.readyState >= 1 && v.duration > 60; })()`, "the film's metadata (served with byte ranges)");
+      // it really plays, at the size the API reports, with sound (Chrome still decodes audio under --mute-audio;
+      // without that counter, an audio track in a capture of the element will do)
+      const played = await until(`(() => { const v = ${video}; return !!v && !v.paused && v.currentTime > 1.5; })()`, "the film to play past 1.5 s", 30000);
+      const v = await evaluate(`(() => { const v = ${video}; const audio = v.webkitAudioDecodedByteCount ?? null; let tracks = null; if (audio === null) { try { tracks = v.captureStream().getAudioTracks().length; } catch {} } return { w: v.videoWidth, h: v.videoHeight, t: v.currentTime, d: v.duration, audio, tracks, error: v.error ? v.error.code : null }; })()`);
+      if (played) {
+        check(v.w === film.width && v.h === film.height && v.error === null, `the film plays at ${v.w}x${v.h} (the API says ${film.width}x${film.height})${v.error ? `, media error ${v.error}` : ""}`);
+        check(v.audio > 0 || (v.audio === null && v.tracks > 0), `the film has sound (${v.audio ?? "no counter"} audio bytes decoded, ${v.tracks ?? "no"} audio tracks)`);
+      }
+      seekTo = Math.max(1, Math.min(102, (film.duration_s ?? v.d) - 5));
     }
     await sleep(400);
     await shot("22-film-lightbox");
+    if (seekTo !== null) {
+      // a jump near the end needs a byte range from the middle of the file: it proves ranges end to end
+      const seek = await evaluate(`new Promise((done) => { const v = document.querySelector('[data-testid=film-video]'); const t0 = performance.now(); const timer = setTimeout(() => done({ ok: false, t: v.currentTime }), 15000); v.addEventListener('seeked', () => { clearTimeout(timer); done({ ok: true, t: v.currentTime, ms: performance.now() - t0 }); }, { once: true }); v.currentTime = ${seekTo}; })`);
+      check(seek.ok && Math.abs(seek.t - seekTo) < 1.5, `a seek to ${seekTo.toFixed(0)} s lands (${seek.ok ? `at ${seek.t.toFixed(2)} s, ${Math.round(seek.ms)} ms` : `no seeked event; at ${seek.t.toFixed(2)} s`})`);
+      await until("(() => { const v = document.querySelector('[data-testid=film-video]'); return !!v && v.readyState >= 2; })()", "a frame after the seek");
+      await sleep(600);
+      await shot("23-film-seek");
+    }
     await press("Escape", 27);
     await until("!document.querySelector('dialog[open]') && !document.querySelector('[data-testid=film-video], [data-testid=film-iframe]')", "Escape to close the film and stop its sound");
     check(await click("[data-testid=film-card] .film-tuck"), "tucked the card away");
@@ -366,10 +482,62 @@ async function main() {
     check(await evaluate("!document.querySelector('[data-testid=film-card], [data-testid=film-pill]')"), "no film yet: the card stays hidden");
   }
 
+  // 6b) the proof in 20 steps (#view=summary): every step, its provenance said plainly, a step opens its
+  //     chapter, a chip opens the human proof, and #cinema never shows any of it
+  const sum = await evaluate("fetch('/api/summary').then(r => r.json())");
+  await open("view=summary");
+  await until(`document.querySelectorAll('[data-testid=summary-step]').length === ${sum.steps.length}`, "the summary's steps");
+  check(true, `the summary shows ${sum.steps.length} steps (source ${sum.source})`);
+  const badge = await evaluate("document.querySelector('[data-testid=summary-badge]')?.textContent ?? ''");
+  check(sum.source === "ember" ? /Ember/.test(badge) : !/\(Ember\)|by Ember/.test(badge),
+    `the summary's badge names who wrote it (${sum.source}): ${badge.slice(0, 80)}`);
+  if (sum.arc_md) {
+    await until("document.querySelectorAll('[data-testid=summary-view] .katex').length > 0 || !/\\$/.test(document.querySelector('[data-testid=summary-arc]')?.textContent ?? '')", "the summary's math");
+    const sumMath = await evaluate("({ errors: document.querySelectorAll('[data-testid=summary-view] .katex-error').length })");
+    check(sumMath.errors === 0, "the summary typesets without a KaTeX error");
+  }
+  const pick = sum.steps[Math.min(2, sum.steps.length - 1)];
+  check(await click(`[data-testid=summary-step][data-step="${pick.step}"] [data-testid=summary-step-open]`), `clicked step ${pick.step}`);
+  await until(`document.querySelector('[data-testid=chapter-guide]')?.dataset.slug === ${JSON.stringify(pick.slug)}`, "the step to open its chapter");
+  check((await evaluate("location.hash")).includes(`chapter=${pick.slug}`) && (await evaluate("location.hash")).includes("view=summary"),
+    "the step's chapter is in the URL and the summary stays on stage");
+  await shot("24-summary");
+  const withHuman = sum.steps.find((s) => s.has_proof && (s.audit || s.has_example));
+  if (withHuman) {
+    const chip = withHuman.audit ? "step-audit" : "step-example";
+    await evaluate(`document.querySelector('[data-testid=summary-step][data-step="${withHuman.step}"]').scrollIntoView({ block: 'center' })`);
+    await sleep(200);
+    check(await click(`[data-testid=summary-step][data-step="${withHuman.step}"] [data-testid=${chip}]`), `clicked step ${withHuman.step}'s ${chip}`);
+    await until("!!document.querySelector('[data-testid=human-proof]')", "the human proof tab");
+    check((await evaluate("location.hash")).includes("guide=human"), "the human proof is in the URL");
+    const human = await evaluate("({ rows: document.querySelectorAll('[data-testid=human-row]').length, cites: document.querySelectorAll('[data-testid=human-cite]').length, audit: !!document.querySelector('[data-testid=human-audit]'), errors: document.querySelectorAll('[data-testid=human-proof] .katex-error').length })");
+    check(human.rows > 0 && human.audit && human.errors === 0, `the human proof shows ${human.rows} steps beside ${human.cites} Lean statements, and R3's audit`);
+    await shot("25-summary-human");
+  }
+  const uses = sum.steps.find((s) => s.uses.length > 0);
+  if (uses) {
+    await evaluate(`document.querySelector('[data-testid=summary-step][data-step="${uses.step}"]').scrollIntoView({ block: 'center' })`);
+    await sleep(150);
+    check(await click(`[data-testid=summary-step][data-step="${uses.step}"] [data-testid=summary-uses]`), `clicked a 'Uses' chip of step ${uses.step}`);
+    await until(`document.querySelector('[data-testid=summary-step][data-step="${uses.uses[0].chapter}"]')?.classList.contains('step-flash')`, "the used step to be shown");
+  }
+  await open(`view=summary&chapter=${sum.steps[sum.steps.length - 1].slug}`);
+  await until(`document.querySelector('[data-testid=summary-step][data-step="${sum.steps.length}"]')?.classList.contains('step-current')`, "a summary deep link to mark its step");
+  check(await evaluate(`(() => { const r = document.querySelector('[data-testid=summary-step][data-step="${sum.steps.length}"]').getBoundingClientRect(); return r.top >= 0 && r.bottom <= innerHeight + 2; })()`), "the deep-linked step is in view");
+  await open("cinema&view=summary&freeze=12.5");
+  await ready();
+  check(await evaluate("!document.querySelector('[data-testid=summary-view]')"), "cinema: the summary is never on stage");
+  await open(`cinema&freeze=12.5&chapter=${last}`);
+  await ready();
+  await until(`document.querySelector('[data-testid=chapter-guide]')?.dataset.slug === ${JSON.stringify(last)}`, "cinema: the last chapter in the drawer");
+  check(await evaluate("!document.querySelector('[data-testid=guide-view-switch], [data-testid=proof-view], [data-testid=human-proof], [data-testid=read-summary]')"),
+    "cinema: the drawer reads as before (no proof tabs, no summary link)");
+
   // 7) frame pacing (software GL here: an upper bound on trouble, not a prediction)
   const frames = await evaluate("new Promise((done) => { const t = []; const step = (now) => { t.push(now); if (t.length < 90) requestAnimationFrame(step); else { const d = t.slice(1).map((v, i) => v - t[i]).sort((a, b) => a - b); done({ median: d[Math.floor(d.length / 2)], p95: d[Math.floor(d.length * 0.95)] }); } }; requestAnimationFrame(step); })");
   console.log(`note frame time on ${gl}: median ${frames.median.toFixed(1)} ms, p95 ${frames.p95.toFixed(1)} ms`);
 
+  if (args["proof-shots"]) await proofShots();
   check(errors.length === 0, `no console errors${errors.length ? `: ${errors.slice(0, 5).join(" | ")}` : ""}`);
   ws.close();
 }
