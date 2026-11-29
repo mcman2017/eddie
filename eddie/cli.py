@@ -770,9 +770,8 @@ def cmd_decompile_run(args: argparse.Namespace) -> int:
         for line in render_products(fc):
             _out(line)
         if not fc.fits:
-            raise ConfigError(f"the expected cost {format_usd(fc.expected_with_retries_nano)} (with the retry allowance) "
-                              f"exceeds what the decompile phase has left ({format_usd(fc.remaining_nano)}); raise "
-                              "--max-spend-usd (it counts the phase's earlier spend) or run fewer chapters or products")
+            raise ConfigError(f"{fc.refusal}; raise --max-spend-usd (it counts the phase's earlier spend) or run fewer "
+                              "chapters or products")
     before = ledger_snapshot(settings)
     try:
         summary = run(settings, opts, log=_out)

@@ -391,12 +391,14 @@ class ProductRow:
     high_nano: int = 0
     worst_nano: int = 0
     note: str = ""
+    holds: list[tuple[int, int]] = field(default_factory=list)  # (high, hold) of every call that may be sent, unweighted
 
     def add(self, c: CallCost, share: tuple[float, float, float] = (1.0, 1.0, 1.0)) -> None:
         self.calls += 1
         self.expected_nano += int(c.expected_nano * share[0])
         self.high_nano += int(c.high_nano * share[1])
         self.worst_nano += int(c.worst_nano * share[2])
+        self.holds.append((c.high_nano, c.worst_nano))
 
 
 @dataclass
@@ -430,8 +432,34 @@ class ProductForecast:
         return self.cap_nano - self.phase_spent_nano
 
     @property
+    def largest_hold(self) -> tuple[int, str]:
+        """The biggest reservation one call takes before it is sent (its input upper bound at max_output), and its
+        product (the first in run order on a tie). The governor refuses a call whose hold, with the run's earlier
+        spend, exceeds what the phase has left."""
+        return max(((hold, r.product) for r in self.rows for _, hold in r.holds), key=lambda t: t[0], default=(0, ""))
+
+    @property
+    def admit_all_nano(self) -> int:
+        """What the phase must have left for the governor to admit every call that may be sent, one at a time in any
+        order, each earlier call settling at its high estimate and every fix round and retry taken."""
+        calls = [c for r in self.rows for c in r.holds]
+        return sum(h for h, _ in calls) + max(w - h for h, w in calls) if calls else 0
+
+    @property
+    def refusal(self) -> str | None:
+        if self.expected_with_retries_nano > self.remaining_nano:
+            return (f"the expected cost {usd(self.expected_with_retries_nano)} (with the retry allowance) exceeds what "
+                    f"the decompile phase has left ({usd(self.remaining_nano)})")
+        hold, product = self.largest_hold
+        if hold > self.remaining_nano:
+            return (f"the largest call ({product}) holds {usd(hold)} while it runs (its input upper bound at max_output), "
+                    f"more than the {usd(self.remaining_nano)} the decompile phase has left, so the governor would "
+                    "refuse it")
+        return None
+
+    @property
     def fits(self) -> bool:
-        return self.expected_with_retries_nano <= self.remaining_nano
+        return self.refusal is None
 
 
 def _r3_reasoning(settings: Settings) -> tuple[int, int]:
@@ -596,7 +624,17 @@ def render_products(fc: ProductForecast) -> list[str]:
     if fc.committed_nano is not None:
         lines.append(f"  ledger {usd(fc.committed_nano)} committed; lifetime headroom {usd(fc.lifetime_headroom_nano or 0)}; "
                      f"rolling 24 h headroom {usd(fc.daily_headroom_nano or 0)}")
-    verdict = "FITS" if fc.fits else "REFUSED"
-    lines.append(f"  {verdict}: expected + 15% = {usd(fc.expected_with_retries_nano)} against {usd(fc.remaining_nano)} left "
-                 f"(high {usd(fc.high_nano)}); the cap stops scheduling long before the worst case")
+    hold, product = fc.largest_hold
+    if fc.refusal:
+        lines.append(f"  REFUSED: {fc.refusal}")
+    else:
+        held = f"; the largest call holds {usd(hold)} ({product}) while it runs" if hold else "; nothing to send"
+        lines.append(f"  FITS: expected + 15% = {usd(fc.expected_with_retries_nano)} against {usd(fc.remaining_nano)} "
+                     f"left (high {usd(fc.high_nano)}){held}")
+    admit = fc.admit_all_nano
+    if admit > fc.remaining_nano:
+        cent = NANO_PER_USD // 100
+        need = -(-(fc.phase_spent_nano + admit) // cent) * cent
+        lines.append("  with every call sent at its high cost (every fix round and retry taken), the cap would stop the "
+                     f"run partway; --max-spend-usd {need / NANO_PER_USD:.2f} admits them all")
     return lines

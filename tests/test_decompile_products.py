@@ -305,6 +305,37 @@ def test_the_dry_run_builds_no_gateway_reads_no_key_and_writes_nothing(world, tm
     assert not db.exists() and not load_settings().ledger_path.exists()
 
 
+def test_the_forecast_refuses_a_call_whose_hold_exceeds_what_the_phase_has_left():
+    """The governor reserves a call's input upper bound at max_output before sending it. A forecast that compared only
+    the expected cost said FITS for a run whose first call it would refuse (chapter 16's review, 2026-11-28)."""
+    from dataclasses import replace
+
+    from eddie.decompile.estimate import CallCost, ProductForecast, ProductRow, render_products
+
+    m = 1_000_000  # nano-USD: a tenth of a cent
+    audit = CallCost(chapter=16, kind="audit", bound=1, max_out=1, expected_nano=7 * m, high_nano=12 * m,
+                     worst_nano=30 * m)
+    fix = CallCost(chapter=16, kind="fix", bound=1, max_out=1, expected_nano=7 * m, high_nano=11 * m, worst_nano=22 * m)
+    rows = [ProductRow("audit"), ProductRow("fix round")]
+    rows[0].add(audit)
+    rows[1].add(fix, (0.4, 0.7, 1.0))
+    rows[1].add(audit, (0.4, 0.7, 1.0))
+    fc = ProductForecast(provider="ember", rows=rows, phase_spent_nano=688 * m, cap_nano=710 * m, committed_nano=None,
+                         lifetime_headroom_nano=None, daily_headroom_nano=None)
+    assert fc.expected_with_retries_nano <= fc.remaining_nano  # the expected cost alone fits the $0.022 left
+    assert fc.largest_hold == (30 * m, "audit")
+    assert not fc.fits and "holds $0.0300" in fc.refusal
+    text = "\n".join(render_products(fc))
+    assert "REFUSED" in text and "FITS" not in text
+
+    roomy = replace(fc, cap_nano=720 * m)  # $0.032 left: the review is admitted, a fix round and re-review may not be
+    assert roomy.fits and roomy.refusal is None
+    assert roomy.admit_all_nano == (12 + 11 + 12) * m + (30 - 12) * m  # every high, plus the largest hold above its high
+    assert "--max-spend-usd 0.75 admits them all" in "\n".join(render_products(roomy))
+    enough = replace(fc, cap_nano=750 * m)
+    assert enough.fits and "admits them all" not in "\n".join(render_products(enough))
+
+
 # --- the checks of the new products ---------------------------------------------------------------------------
 
 
