@@ -490,3 +490,32 @@ html {
 .app-compact .fig-slider input[type="range"] {
   min-height: 32px;
 }
+
+/* book v3 on a phone or a tablet: the new summary blocks stay inside the column */
+.app-compact .step-intuition,
+.app-compact .step-key {
+  margin-left: 0;
+}
+
+.app-compact .step-meta .chip-deep {
+  min-height: 36px;
+}
+
+.app-compact .remark-panel,
+.app-compact .summary-horizon {
+  padding: 12px 12px;
+}
+
+.app-compact .remark-row {
+  grid-template-columns: 24px minmax(0, 1fr);
+  gap: 8px;
+}
+
+.app-compact .remark-where .chip,
+.app-compact .remark-badge {
+  min-height: 36px;
+}
+
+.app-compact .remark-strip {
+  padding: 8px 10px;
+}

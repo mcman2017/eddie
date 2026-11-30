@@ -1,5 +1,6 @@
-import type { ProofAudit, ProofChapter, WrittenBy } from "./api";
+import type { ProofAudit, ProofChapter, RemarkHere, WrittenBy } from "./api";
 import { MathProse } from "./MathProse";
+import { RemarkStrip } from "./RemarkBadge";
 import { Verdict } from "./SummaryView";
 import { money } from "./TopBar";
 
@@ -71,13 +72,19 @@ function notesFor(audit: ProofAudit | null, name: string): ProofAudit["items"] {
  * exact version and, where the chapter's Lean is about zeta or L-functions, a worked example whose
  * numbers were checked against values Eddie computed.
  */
-export function HumanProof({ proof, onSelectDecl }: { proof: ProofChapter; onSelectDecl: (id: number) => void }) {
+export function HumanProof({ proof, onSelectDecl, remark }: {
+  proof: ProofChapter;
+  onSelectDecl: (id: number) => void;
+  /** the remark's milestones this chapter's Lean carries; the strip is left out entirely when there are none */
+  remark?: RemarkHere[];
+}) {
   const main = proof.sections.find((s) => /step-by-step/i.test(s.title)) ?? proof.sections[proof.sections.length - 1];
   const rows = main ? proofRows(main.md) : [];
   const audit = proof.audit;
   const stepNotes = (n: number | null) => (audit && n != null ? audit.items.filter((i) => i.ref === `step:${n}`) : []);
   return (
     <div className="human" data-testid="human-proof">
+      <RemarkStrip remark={remark} onSelectDecl={onSelectDecl} />
       <p className="guide-note">
         The proof as a human reads it, step by step. Beside each step: the Lean statements it cites, and what R3 found when it
         checked them against the Lean.

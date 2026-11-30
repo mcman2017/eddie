@@ -26,6 +26,39 @@ export interface PillarFlow {
   backward: number;
 }
 
+/** How closely the Lean carries one of the 20 milestones of the author's remark (alpo.ge/remark.pdf): a statement
+ * says it (exact), declarations are named for it (named), related machinery (related), or nothing / unused. */
+export type RemarkStatus = "exact" | "named" | "related" | "not named" | "outside the cone";
+
+/** One of the remark's milestones as one chapter's Lean carries it (the crosswalk, checked against live declarations). */
+export interface RemarkHere {
+  n: number;
+  title: string;
+  status: RemarkStatus;
+  gist: string;
+  anchors: { name: string; id: number; status: RemarkStatus; gloss: string }[];
+}
+
+/** The remark crosswalk as the summary page shows it: our paraphrase, never the note's own words. */
+export interface Crosswalk {
+  source: { author: string; title: string; url: string; sha256: string; date: string; pages: number } | null;
+  idea: string;
+  chain_line: string;
+  status_words: Record<string, string>;
+  sha: string;
+  milestones: {
+    n: number;
+    date: string;
+    title: string;
+    gist: string;
+    tex: string;
+    status: RemarkStatus;
+    absent: string | null;
+    chapters: number[];
+    anchors: { name: string; id: number; chapter: number; slug: string; status: RemarkStatus; gloss: string }[];
+  }[];
+}
+
 export interface PillarSummary {
   id: number;
   slug: string;
@@ -46,6 +79,8 @@ export interface PillarSummary {
   node_id: number;
   head: { id: number | null; full_name: string | null };
   timeline: { number: number; phrase: string }[];
+  /** the remark's milestones this chapter's Lean carries, checked against live declarations */
+  remark?: { n: number; status: RemarkStatus; title: string }[];
 }
 
 export interface Overview {
@@ -275,6 +310,8 @@ export interface ChapterSummary {
   ref_in: number;
   ref_out: number;
   remark_steps: { number: number; phrase: string }[];
+  /** the remark's milestones this chapter's Lean carries ([] when none: then nothing is shown) */
+  remark?: RemarkHere[];
   prev: string | null;
   next: string | null;
   /** Who wrote the chapter text: "seed" is a $0 structural stub, never model output. */
@@ -343,6 +380,11 @@ export interface SummaryStep {
   figure: (Witness & { for_step: boolean; r3: { verdict: string; reasons: string | null; source: string } | null }) | null;
   /** R3 fix rounds behind the shown chapter version */
   fix_rounds: number;
+  /** book v3: the step's intuition and its key formula (the summary's), and the remark's milestones it carries */
+  intuition_md?: string | null;
+  key_tex?: string | null;
+  key_ref?: string | null;
+  remark?: RemarkHere[];
 }
 
 /** R3's audit of the summary itself: one bullet per step, the arc and the outlook. */
@@ -409,7 +451,8 @@ export interface SummaryFigures {
     samples: Record<string, number>;
   };
   chain: { exponent: string; eps_max: string; factor: number; lean: string; sum_lean: string; ceiling_lean: string };
-  remark: { text: string; page: number; source: string; url: string; sha256: string } | null;
+  /** the remark's line on the chain length: our paraphrase (kind "paraphrase"), with its page in the pinned PDF */
+  remark: { text: string; page: number; source: string; url: string; sha256: string; kind?: string; author?: string } | null;
 }
 
 /** The proof in 20 steps: written (Ember, or a $0 draft), or a $0 outline from structure when none is. */
@@ -426,6 +469,10 @@ export interface ProofSummary {
   provenance: (WrittenBy & { version: number; stale: boolean; inputs: Record<string, unknown>[]; fix_rounds?: number }) | null;
   review?: SummaryReview | null;
   mainline?: MainLine | null;
+  /** "v3": arc_md is the overview ("How the proof works"), steps carry an intuition and a key formula, and a horizon */
+  format?: "v1" | "v3";
+  horizon_md?: string | null;
+  crosswalk?: Crosswalk | null;
 }
 
 /** What a [[lean:Name]] tag in a proof chapter points at (decl_id is null for a Mathlib name). */

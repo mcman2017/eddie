@@ -14,7 +14,7 @@ import { Verdict } from "./SummaryView";
  *
  * The diagram is $0: exact paths of references in the cone between hand-named anchors (`make mainline`); a chip
  * opens its declaration. The text beside it is the decompiled main line (R4, checked by R3) when it has been
- * written. The quote is the authors' own sentence, read from the sha-pinned remark.
+ * written. The remark's line on the chain length is our paraphrase; its page is read from the sha-pinned PDF.
  */
 
 interface Props {
@@ -139,14 +139,14 @@ export default function MainLine({ data, figures, refs, onSelectDecl, onChapter,
         hypothesis: the results that carry the proof, across chapters {data.graph?.chapters_on_line.join(", ")}.
       </p>
       {figures?.remark && (
-        <blockquote className="mainline-remark" data-testid="mainline-remark">
-          <p>“{figures.remark.text}”</p>
+        <div className="mainline-remark" data-testid="mainline-remark" data-kind={figures.remark.kind ?? "quote"}>
+          <p>{figures.remark.text}</p>
           <footer>
-            From the authors' remark, p. {figures.remark.page} (
+            Levent Alpöge's remark, p. {figures.remark.page}, in our paraphrase (
             <a href={figures.remark.url} target="_blank" rel="noreferrer">remark.pdf</a>). The Lean states the chain's
             length in GlobalTheory.EX.RankVal: √(xδ₁) ≤ m ≤ 2√(xδ₁).
           </footer>
-        </blockquote>
+        </div>
       )}
       <div className="mainline-body">
         {data.graph && (
@@ -166,8 +166,16 @@ export default function MainLine({ data, figures, refs, onSelectDecl, onChapter,
             <>
               <p className="mainline-headline">{text.headline}</p>
               <p className="mainline-meta">
-                <span className="chip">
-                  <StatusMark status="verified" /> Written by the R4 consolidator (Ember)
+                <span className="chip" data-testid="mainline-written">
+                  {text.written_by?.source === "ember" ? (
+                    <>
+                      <StatusMark status="verified" /> Written by the R4 consolidator (Ember)
+                    </>
+                  ) : text.written_by?.source === "gemma4" ? (
+                    "Drafted by gemma4 ($0 local draft, not Ember)"
+                  ) : (
+                    "Mock rehearsal text, not written by a model"
+                  )}
                 </span>
                 {text.audit?.verdict && (
                   <span className="chip" data-testid="mainline-audit">

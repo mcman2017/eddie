@@ -1,6 +1,8 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, type AuditVerdict, type ProofSummary, type SummaryFigures, type SummaryStep, type Tier } from "./api";
 import { InlineMath, MathProse } from "./MathProse";
+import { RemarkPanel } from "./Remark";
+import { RemarkBadge } from "./RemarkBadge";
 import { StatusMark } from "./StatusMark";
 import { COLORS, TIER_FILL, actName, hexAlpha } from "./theme";
 import { money } from "./TopBar";
@@ -148,6 +150,8 @@ function StepCard({ s, current, refs, onChapter, onSelectDecl, onJump, onHover, 
   note: { verdict: AuditVerdict; note: string } | null;
   onFigure: (f: NonNullable<SummaryStep["figure"]>) => void;
 }) {
+  const strong = (s.remark ?? []).filter((m) => m.status === "exact" || m.status === "named");
+  const related = (s.remark ?? []).filter((m) => m.status === "related");
   return (
     <li className={`step-card tier-${s.tier}${current ? " step-current" : ""}`} data-testid="summary-step" data-step={s.step}
       data-step-slug={s.slug} id={`summary-step-${s.step}`} onMouseEnter={() => onHover(s.step)} onMouseLeave={() => onHover(null)}>
@@ -161,6 +165,18 @@ function StepCard({ s, current, refs, onChapter, onSelectDecl, onJump, onHover, 
       </button>
       <div className={`step-body${s.figure ? " has-figure" : ""}`}>
         <div className="step-text">
+          {s.intuition_md && (
+            <div className="step-intuition" data-testid="step-intuition">
+              <span className="step-label">Why it matters</span>
+              <MathProse text={s.intuition_md} refs={refs} onSelectDecl={onSelectDecl} />
+            </div>
+          )}
+          {s.key_tex && (
+            <div className="step-key" data-testid="step-key">
+              <MathProse text={`$$\n${s.key_tex}\n$$` + (s.key_ref ? `\n\nStated in [[lean:${s.key_ref}]].` : "")} refs={refs}
+                onSelectDecl={onSelectDecl} />
+            </div>
+          )}
           {s.text_md ? (
             <MathProse text={s.text_md} refs={refs} onSelectDecl={onSelectDecl} />
           ) : s.headline ? (
@@ -177,6 +193,21 @@ function StepCard({ s, current, refs, onChapter, onSelectDecl, onJump, onHover, 
         {s.figure && <StepFigure f={s.figure} onOpen={() => s.figure && onFigure(s.figure)} />}
       </div>
       <div className="step-meta">
+        <button type="button" className="chip chip-deep" data-testid="step-deep-dive" onClick={() => onChapter(s.slug, "human")}
+          title="Open the chapter's human proof, its worked example and its verified plots">
+          Deep dive →
+        </button>
+        {strong.map((m) => (
+          <RemarkBadge key={m.n} n={m.n} status={m.status} title={`${m.title}: ${m.gist}`}
+            onClick={() => document.getElementById(`remark-row-${m.n}`)?.scrollIntoView({ block: "center" })} />
+        ))}
+        {related.length > 0 && (
+          <button type="button" className="chip chip-related" data-testid="step-remark-related"
+            title={related.map((m) => `Note #${m.n} (related): ${m.title}`).join("; ")}
+            onClick={() => document.getElementById(`remark-row-${related[0].n}`)?.scrollIntoView({ block: "center" })}>
+            +{related.length} related {related.length === 1 ? "milestone" : "milestones"}
+          </button>
+        )}
         {s.uses.length > 0 && (
           <span className="step-uses">
             Uses
@@ -199,18 +230,20 @@ function StepCard({ s, current, refs, onChapter, onSelectDecl, onJump, onHover, 
             On the main line
           </span>
         )}
-        {s.audit?.verdict ? (
+        {s.audit?.verdict && (
           <button type="button" className="chip" data-testid="step-audit" onClick={() => onChapter(s.slug, "human")}>
             <Verdict verdict={s.audit.verdict} />
             {s.fix_rounds ? ` · after ${s.fix_rounds} fix round${s.fix_rounds > 1 ? "s" : ""}` : ""}
           </button>
-        ) : s.gate?.r3_verdict ? (
-          <button type="button" className="chip" data-testid="step-gate" onClick={() => s.gate && onSelectDecl(s.gate.decl_id)}
-            title={`R3's audit of ${s.gate.full_name}, from the atlas run`}>
-            <StatusMark status={s.gate.r3_verdict === "faithful" ? "verified" : "live"} />
-            R3 on its gate: {s.gate.r3_verdict.replace("_", " ")}
+        )}
+        {s.gate && (
+          <button type="button" className="chip chip-gate" data-testid="step-gate" onClick={() => s.gate && onSelectDecl(s.gate.decl_id)}
+            title={`The chapter's gate theorem: ${s.gate.full_name}` +
+              (s.gate.r3_verdict ? ` (R3 on it, from the atlas run: ${s.gate.r3_verdict.replace("_", " ")})` : "")}>
+            {s.gate.r3_verdict && <StatusMark status={s.gate.r3_verdict === "faithful" ? "verified" : "live"} />}
+            <span className="chip-label">Gate: {s.gate.full_name.split(".").slice(-1)[0]}</span>
           </button>
-        ) : null}
+        )}
         {s.verified_witnesses > 0 && (
           <button type="button" className="chip" data-testid="step-witnesses" onClick={() => onChapter(s.slug, "proof")}>
             {s.verified_witnesses} verified {s.verified_witnesses === 1 ? "witness" : "witnesses"}
@@ -274,6 +307,8 @@ export default function SummaryView({ active, chapter, onChapter, onSelectDecl, 
   if (!data) return <section className="summary summary-empty"><p className="muted">Opening the summary…</p></section>;
 
   const title = data.title ?? `The proof in ${data.chapters} steps`;
+  const v3 = data.format === "v3";
+  const slugOf = (c: number) => data.steps.find((x) => x.chapter === c)?.slug;
   return (
     <section className="summary" data-testid="summary-view" data-source={data.source} aria-label="The proof in 20 steps">
       <div className="summary-scroll" ref={scroller}>
@@ -291,9 +326,19 @@ export default function SummaryView({ active, chapter, onChapter, onSelectDecl, 
             </p>
           )}
           {data.arc_md && (
-            <div className="summary-arc" data-testid="summary-arc">
+            <div className={`summary-arc${v3 ? " summary-overview" : ""}`} data-testid="summary-arc" data-format={data.format ?? "v1"}>
+              {v3 && <h2 data-testid="summary-overview">How the proof works</h2>}
               <MathProse text={data.arc_md} refs={data.refs} onSelectDecl={onSelectDecl} />
             </div>
+          )}
+          {data.crosswalk?.source && (
+            <p className="summary-remark-note" data-testid="summary-remark-note">
+              Alongside the Lean: the {data.crosswalk.milestones.length} milestones of {data.crosswalk.source.author}'s
+              remark, in our paraphrase, each checked against the declarations the proof uses ·{" "}
+              <a href="#remark-panel" onClick={(e) => { e.preventDefault(); document.getElementById("remark-panel")?.scrollIntoView(); }}>
+                see the milestones
+              </a>
+            </p>
           )}
         </header>
         {data.mainline && (
@@ -330,6 +375,17 @@ export default function SummaryView({ active, chapter, onChapter, onSelectDecl, 
                 </section>
               );
             })}
+            {data.crosswalk && (
+              <RemarkPanel cw={data.crosswalk} slugOf={slugOf} onChapter={onChapter} onSelectDecl={onSelectDecl} />
+            )}
+            {data.horizon_md && (
+              <section className="summary-horizon" data-testid="summary-horizon">
+                <h2>What the archive formalizes along the way</h2>
+                <MathProse text={data.horizon_md} refs={data.refs} onSelectDecl={onSelectDecl} />
+                <p className="guide-note">Each item is a result the Lean states, tagged to its declaration; nothing here claims
+                  novelty or reception.</p>
+              </section>
+            )}
             {data.outlook_md && (
               <section className="summary-outlook" data-testid="summary-outlook">
                 <h2>Where the reduction leads</h2>
