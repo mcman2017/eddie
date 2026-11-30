@@ -436,10 +436,11 @@ class Decompiler:
         if step["status"] == "done":
             done = await ctx.write(lambda: self.store.by_step(key, source=self.source, table="proof_audits"))
             if done is not None and done["status"] == "failed":
-                again = audit_mod.reread(done, bundle)  # today's parser may read the same notes cleanly ($0)
+                again = audit_mod.reread(done, bundle, self.known)  # today's parser may read the same notes cleanly ($0)
                 if again is not None:
                     done = await ctx.write(lambda d=done, a=again: self.store.reread_audit(
-                        d["id"], items=a.items, note="read again with today's parser: it now passes ($0, notes unchanged)"))
+                        d["id"], items=a.items, note="read again with today's parser: it now passes ($0, notes unchanged)"
+                        + ("; " + "; ".join(a.warnings) if a.warnings else "")))
                     ctx.log(f"chapter {bundle.chapter} audit (round {round_}): the stored reply passes today's parser "
                             f"({done['verdict']}, {len(again.items)} items); nothing was sent")
             if done is not None:
@@ -464,7 +465,10 @@ class Decompiler:
                 return None
             source, model = self.answered_by(res)
             cut = _cut_off(res, max_out)
-            doc = audit_mod.check_audit(audit_mod.parse_audit(normalize(res.text or "", resolver(bundle))[0]), bundle)
+            notes, untagged = audit_mod.untag_outside(normalize(res.text or "", resolver(bundle))[0], bundle, self.known)
+            doc = audit_mod.parse_audit(notes)
+            doc.warnings += untagged
+            doc = audit_mod.check_audit(doc, bundle)
             if cut:
                 doc.problems.insert(0, "the reply was cut off at the output limit")
             self.local_context(res, max_out, doc.problems)

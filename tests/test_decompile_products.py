@@ -892,3 +892,19 @@ def test_summary_figures_stay_out_of_chapter_drawers(world, tmp_path, monkeypatc
     assert [w["origin"] for w in drawer] == ["atlas"]
     steps = client.get("/api/summary").json()["steps"]
     assert steps[-1]["verified_witnesses"] == 0  # seed rows never count as Ember
+
+
+def test_an_audit_tag_outside_the_source_becomes_a_plain_name_and_an_invented_one_is_refused():
+    from eddie.decompile import audit as audit_mod
+
+    b = _bundle()
+    real = {"Demo.zero", "Other.chapter_result"}
+    notes = ("VERDICT: faithful\n\n## Notes\n- [[lean:Demo.zero]] faithful: read.\n"
+             "- [[lean:Demo.zero]] faithful: as [[lean:Other.chapter_result]] states.\n")
+    text, warnings = audit_mod.untag_outside(notes, b, lambda n: n in real)
+    assert "`Other.chapter_result`" in text and warnings  # a real declaration outside the source: a plain name
+    assert not audit_mod.check_audit(audit_mod.parse_audit(text), b).problems
+    invented = notes.replace("Other.chapter_result", "Invented.name")
+    text, warnings = audit_mod.untag_outside(invented, b, lambda n: n in real)
+    assert "[[lean:Invented.name]]" in text and not warnings  # a name the archive does not have stays, and is refused
+    assert audit_mod.check_audit(audit_mod.parse_audit(text), b).problems

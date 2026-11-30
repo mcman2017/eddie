@@ -2025,6 +2025,14 @@ span.lean-ref {
   margin: 0 0 4px;
 }
 
+.mainline-chapters span,
+.mainline-remark footer,
+.mainline-text,
+.mainline-graph .guide-note {
+  min-width: 0;
+  overflow-wrap: anywhere; /* Lean names are long words */
+}
+
 .mainline-chapters .chip {
   margin: 0;
   flex: none;

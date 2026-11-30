@@ -142,14 +142,26 @@ def fix_problems(items: list[dict[str, Any]]) -> list[str]:
 REPLY_PROBLEMS = re.compile(r"^(?:the reply was cut off|the prompt \(|no VERDICT)")
 
 
-def reread(row: dict[str, Any], bundle: Bundle) -> AuditDoc | None:
+def untag_outside(text: str, bundle: Bundle, exists: Any) -> tuple[str, list[str]]:
+    """Tags naming real archive declarations that this chapter's source does not quote become plain `code` names,
+    as in a chapter (the reader could not open them); a tag naming nothing in the archive stays, for the check."""
+    from eddie.decompile.tags import untag_unquoted
+
+    out, n = untag_unquoted(text, bundle.names, exists)
+    return out, ([f"{n} tags named declarations outside this chapter's source; they are plain names now"] if n else [])
+
+
+def reread(row: dict[str, Any], bundle: Bundle, exists: Any = None) -> AuditDoc | None:
     """A stored failed audit, read again with today's parser and checks: its notes are unchanged (the model's
-    words), only what Eddie derived from them is recomputed. None unless it passes now and failed only on rules."""
+    words), only what Eddie derived from them is recomputed (a tag outside the source becomes a plain name, when
+    `exists` says it names a real declaration). None unless it passes now and failed only on rules."""
     import json
 
     problems = json.loads(row["problems"]) if isinstance(row["problems"], str) else row["problems"]
     if row.get("verdict") is None or any(REPLY_PROBLEMS.match(p) for p in problems):
         return None
-    doc = parse_audit(f"VERDICT: {row['verdict']}\n\n{row['notes_md']}")
+    notes, warnings = untag_outside(row["notes_md"], bundle, exists) if exists else (row["notes_md"], [])
+    doc = parse_audit(f"VERDICT: {row['verdict']}\n\n{notes}")
+    doc.warnings += warnings
     check_audit(doc, bundle)
     return None if doc.problems else doc
