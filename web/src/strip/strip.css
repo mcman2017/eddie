@@ -350,9 +350,12 @@
   font-size: 15px;
 }
 
+/* above every other box on the strip (the caption and legend are 1, the shot list and film card 2):
+   below about 1900 px wide it opens over the caption, and its top edge lines up with the caption's */
 .strip-card {
   position: absolute;
-  top: 62px;
+  z-index: 3;
+  top: 60px;
   right: 266px;
   width: 430px;
   max-height: calc(100% - 262px);

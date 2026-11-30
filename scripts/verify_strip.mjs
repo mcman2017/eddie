@@ -211,6 +211,37 @@ async function main() {
   await sleep(100);
   await shot("01-strip-overview");
 
+  // 1b) below about 1900 px wide the findings card opens over the caption (and below about 1520 over
+  //     the film card): it must be the box on top. The caption takes no pointer events, so it is given
+  //     them for the probe only; elementFromPoint then names whichever box is painted on top.
+  await send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+  await open("freeze=12.5");
+  await ready();
+  check(await click("[data-testid=findings-toggle]"), "opened the findings card at 1440x900");
+  await sleep(150);
+  const onTop = await evaluate(`(() => {
+    const c = document.querySelector('.strip-card')?.getBoundingClientRect();
+    if (!c) return { caption: 'no card', film: 'no card' };
+    const probe = (sel) => {
+      const el = document.querySelector(sel);
+      if (!el) return 'absent';
+      const r = el.getBoundingClientRect();
+      const x0 = Math.max(c.left, r.left), x1 = Math.min(c.right, r.right), y0 = Math.max(c.top, r.top), y1 = Math.min(c.bottom, r.bottom);
+      if (x1 - x0 < 4 || y1 - y0 < 4) return 'apart';
+      const was = el.style.pointerEvents;
+      el.style.pointerEvents = 'auto';
+      const hit = document.elementFromPoint((x0 + x1) / 2, (y0 + y1) / 2);
+      el.style.pointerEvents = was;
+      return hit?.closest('.strip-card') ? 'card' : hit?.closest(sel) ? 'the other box' : (hit?.tagName ?? 'nothing').toLowerCase();
+    };
+    return { caption: probe('.strip-caption'), film: probe('.film-card, .film-pill') };
+  })()`);
+  check(onTop.caption === "card", `at 1440 px the findings card opens over the caption (at their overlap: ${onTop.caption})`);
+  check(onTop.film === "card" || onTop.film === "apart" || onTop.film === "absent", `at 1440 px the findings card opens over the film card (${onTop.film})`);
+  await shot("21b-findings-1440");
+  check(await click("[data-testid=findings-toggle]"), "closed the findings card at 1440x900");
+  await send("Emulation.setDeviceMetricsOverride", { width: 1920, height: 1080, deviceScaleFactor: 1, mobile: false });
+
   // 2) every deterministic state
   const shots = [
     ["02-strip-dive", "freeze=12.5&cam=dive"], ["03-strip-finale", "freeze=12.5&cam=finale"],

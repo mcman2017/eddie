@@ -451,9 +451,10 @@ pre {
   color: var(--ink);
 }
 
+/* the pointer's readout stays above every box on the view, the open findings card (3) included */
 .tooltip {
   position: absolute;
-  z-index: 2;
+  z-index: 4;
   display: grid;
   gap: 2px;
   max-width: 340px;
