@@ -460,3 +460,33 @@ html {
   overflow-y: hidden;
   vertical-align: bottom;
 }
+
+/* the main line and its figures on phones and tablets: one column, the diagram scrolls sideways */
+.app-compact .mainline {
+  margin: 4px 0 18px;
+  padding: 14px 12px;
+}
+
+.app-compact .mainline-body {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.app-compact .mainline-figures {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.app-compact .fig canvas {
+  max-width: 100%;
+}
+
+.app-compact .step-body.has-figure {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.app-compact .step-figure {
+  margin-left: 44px;
+}
+
+.app-compact .fig-slider input[type="range"] {
+  min-height: 32px;
+}

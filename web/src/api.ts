@@ -338,6 +338,78 @@ export interface SummaryStep {
   audit: { verdict: AuditVerdict | null; source: ProofSource } | null;
   has_example: boolean;
   gate: { decl_id: number; full_name: string; r3_verdict: string | null } | null;
+  /** the figure the step shows: drawn for it (R1, verified by R2, caption checked by R3), else its chapter's newest
+   * verified Ember witness; never a seed one */
+  figure: (Witness & { for_step: boolean; r3: { verdict: string; reasons: string | null; source: string } | null }) | null;
+  /** R3 fix rounds behind the shown chapter version */
+  fix_rounds: number;
+}
+
+/** R3's audit of the summary itself: one bullet per step, the arc and the outlook. */
+export interface SummaryReview {
+  verdict: AuditVerdict | null;
+  round: number;
+  notes_md: string;
+  items: { ref: string; verdict: AuditVerdict; note: string }[];
+  written_by: WrittenBy | null;
+}
+
+/** One declaration on the main line ($0, from exact reference paths in the cone). */
+export interface MainLineNode {
+  id: number;
+  name: string;
+  kind: string;
+  anchor: boolean;
+  label: string | null;
+  branch: "summit" | "junction" | "ceiling" | "lifts" | null;
+  chapter: number | null;
+  slug: string | null;
+  chapter_title: string | null;
+  act: string | null;
+  tier: Tier | null;
+  statement: string;
+}
+
+export interface MainLineGraph {
+  anchors: { name: string; id: number; label: string; branch: string }[];
+  nodes: MainLineNode[];
+  edges: { from: number; to: number; hops: number; via: number[]; weak: boolean }[];
+  branches: Record<string, string>;
+  chapters_on_line: number[];
+  roles: Record<string, string>;
+}
+
+/** The book's main line: its graph ($0) and, once written, its text (a decompiled "chapter 0") with R3's audit. */
+export interface MainLine {
+  graph: MainLineGraph | null;
+  text: (ProofChapter & { fix_rounds: number }) | null;
+}
+
+/** The $0 data behind the summary's figures (mpmath and numpy; no model). */
+export interface SummaryFigures {
+  available: boolean;
+  hint?: string;
+  polar: {
+    t_max: number;
+    traces: { sigma: number; t_step: number; re: number[]; im: number[]; min_abs: number | null; min_at_t: number | null }[];
+    zeros: number[];
+    chi4: { t_step: number; t_max: number; re: number[]; im: number[]; zeros: number[] };
+  };
+  ceiling: {
+    x_max: number;
+    x: number[];
+    lo: number[];
+    hi: number[];
+    envelope_c: number;
+    log_2pi: number;
+    gamma: number;
+    max_ratio: number;
+    max_ratio_at: number;
+    explicit: Record<string, number[]>;
+    samples: Record<string, number>;
+  };
+  chain: { exponent: string; eps_max: string; factor: number; lean: string; sum_lean: string; ceiling_lean: string };
+  remark: { text: string; page: number; source: string; url: string; sha256: string } | null;
 }
 
 /** The proof in 20 steps: written (Ember, or a $0 draft), or a $0 outline from structure when none is. */
@@ -351,7 +423,9 @@ export interface ProofSummary {
   outlook_md: string | null;
   steps: SummaryStep[];
   refs: Record<string, LeanRef>;
-  provenance: (WrittenBy & { version: number; stale: boolean; inputs: Record<string, unknown>[] }) | null;
+  provenance: (WrittenBy & { version: number; stale: boolean; inputs: Record<string, unknown>[]; fix_rounds?: number }) | null;
+  review?: SummaryReview | null;
+  mainline?: MainLine | null;
 }
 
 /** What a [[lean:Name]] tag in a proof chapter points at (decl_id is null for a Mathlib name). */
@@ -487,6 +561,7 @@ export const api = {
   chapters: () => getJson<{ chapters: ChapterSummary[]; stub_badge: string; flow: { forward_pct: number } }>("/api/chapters"),
   chapter: (slug: string) => getJson<ChapterDetail>(`/api/chapters/${encodeURIComponent(slug)}`),
   summary: () => getJson<ProofSummary>("/api/summary"),
+  summaryFigures: () => getJson<SummaryFigures>("/api/summary/figures"),
   search: (q: string) =>
     getJson<{ results: { id: number; kind: string; full_name: string | null; module: string; signature: string }[] }>(
       `/api/search?q=${encodeURIComponent(q)}&limit=12`,
