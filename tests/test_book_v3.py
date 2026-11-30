@@ -92,6 +92,7 @@ def test_richer_mathematics_is_not_mistaken_for_statistics_or_slips():
 
     dom = next(rx for rx, what in TELEMETRY if what == "dominator language")
     assert not dom.search("the dominant weight λ") and not dom.search("by dominated convergence")
+    assert not dom.search("the section, dominance and evaluation notions")  # chapter 18 v10 says this; it is mathematics
     assert dom.search("it dominates 84.6% of the cone") and dom.search("its dominators")
     assert not TRIVIAL_WRONG.search(r"\sum_{n \ge 1} \frac{x^{-2n}}{2n}") and TRIVIAL_WRONG.search("zeros at $-2n$")
     said = HYPOTHESIS_WORDS[0][1]

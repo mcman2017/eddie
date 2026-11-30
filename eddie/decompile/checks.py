@@ -40,7 +40,8 @@ TELEMETRY = (
     (re.compile(r"\b\d[\d,]*\s+(?:live\s+|other\s+|more\s+)?declarations?\b", re.I), "a declaration count"),
     (re.compile(r"\b\d[\d,]*\s+modules?\b", re.I), "a module count"),
     (re.compile(r"\d\s*%|\bper\s?cent\b", re.I), "a percentage"),
-    (re.compile(r"\bdominators?\b|\bdominance\b|\bdominat\w*\s+(?:about\s+|over\s+|nearly\s+|almost\s+|roughly\s+)?\d"
+    # only phrases the old rule (\bdominat\w*) also caught: a narrowing can never hide a stored version
+    (re.compile(r"\bdominators?\b|\bdominat\w*\s+(?:about\s+|over\s+|nearly\s+|almost\s+|roughly\s+)?\d"
                 r"|\bdominat\w*\s+(?:\w+\s+){0,3}(?:cone|declarations?|modules?)\b", re.I), "dominator language"),
     (re.compile(r"\bgates?\s+\d", re.I), "a gate count"),
     (re.compile(r"\bnet\s+ref(?:erence)?s?\b", re.I), "a reference count"),
