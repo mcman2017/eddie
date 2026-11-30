@@ -1,10 +1,15 @@
 import type { ProofAudit, ProofChapter, RemarkHere, WrittenBy } from "./api";
-import { MathProse } from "./MathProse";
+import { InlineMath, MathProse } from "./MathProse";
 import { RemarkStrip } from "./RemarkBadge";
 import { Verdict } from "./SummaryView";
 import { money } from "./TopBar";
 
 const TAG = /\[\[lean:([^\]\s]+)\]\]/g;
+
+/** An R3 note: its inline math rendered (about one note in six writes some), plain text otherwise. */
+export function NoteText({ text }: { text: string }) {
+  return text.includes("$") ? <InlineMath text={text} /> : <>{text}</>;
+}
 const ITEM = /^(\d+)\.\s/;
 
 interface Row {
@@ -96,7 +101,7 @@ export function HumanProof({ proof, onSelectDecl, remark }: {
               <MathProse text={row.md} refs={proof.refs} onSelectDecl={onSelectDecl} />
               {stepNotes(row.n).map((note, k) => (
                 <p key={k} className={`human-note verdict-${note.verdict}`}>
-                  <Verdict verdict={note.verdict} /> {note.note}
+                  <Verdict verdict={note.verdict} /> <NoteText text={note.note} />
                 </p>
               ))}
             </div>
@@ -123,7 +128,7 @@ export function HumanProof({ proof, onSelectDecl, remark }: {
                     )}
                     {notesFor(audit, name).map((note, k) => (
                       <p key={k} className={`human-note verdict-${note.verdict}`}>
-                        <Verdict verdict={note.verdict} /> {note.note}
+                        <Verdict verdict={note.verdict} /> <NoteText text={note.note} />
                       </p>
                     ))}
                   </div>
@@ -147,7 +152,7 @@ export function HumanProof({ proof, onSelectDecl, remark }: {
               {audit.items.map((item, k) => (
                 <li key={k}>
                   <Verdict verdict={item.verdict} />{" "}
-                  <span className="code">{item.ref.startsWith("lean:") ? item.ref.slice(5) : `step ${item.ref.slice(5)}`}</span>: {item.note}
+                  <span className="code">{item.ref.startsWith("lean:") ? item.ref.slice(5) : `step ${item.ref.slice(5)}`}</span>: <NoteText text={item.note} />
                 </li>
               ))}
             </ul>

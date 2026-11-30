@@ -186,7 +186,7 @@ function StepCard({ s, current, refs, onChapter, onSelectDecl, onJump, onHover, 
           )}
           {note && note.verdict !== "faithful" && (
             <p className="step-review" data-testid="step-review">
-              <StatusMark status="live" /> R3 on this step: {note.note}
+              <StatusMark status="live" /> R3 on this step: {note.note.includes("$") ? <InlineMath text={note.note} /> : note.note}
             </p>
           )}
         </div>
