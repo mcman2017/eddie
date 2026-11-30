@@ -31,11 +31,22 @@ from eddie.decompile.tags import TAG, resolver
 MIN_WORDS, SOFT_MIN, SOFT_MAX, MAX_WORDS = 450, 700, 2_000, 2_600
 LABEL = re.compile(r"^\s*\*\*\s*(Theorem|Lemma|Proposition|Corollary|Definition|Claim)\b[^*]*\*\*", re.I)
 BANNED = re.compile(r"\b(meta|anthropic|claude)\b", re.I)
+# book v3 only (never applied to a version written without the remark section, so no stored version changes):
+# what the author's note says about people and software stays out of the book
+NOTE_NAMES = re.compile(r"\b(openai|chat\s*gpt|gpt-?\d|deepmind|dario|bhargava|sarnak|radziwi\w*|sohl-dickstein|sussman|"
+                        r"ba[lł]aban|borger)\b|250[,.]?000", re.I)
+MILESTONE_REF = re.compile(r"\bmilestones?\s+((?:\d{1,2}(?:\s*(?:,|and|&|or)\s*)?)+)", re.I)
+WORDING = {"exact": "states", "named": "is the archive's version of", "related": "is related to"}
+STATUS_PHRASES = (("exact", re.compile(r"\bstates?\b|\bstated\b", re.I)),
+                  ("named", re.compile(r"archive's version|archive’s version|version of milestone", re.I)),
+                  ("related", re.compile(r"\brelated to\b", re.I)))
 TELEMETRY = (
     (re.compile(r"\b\d[\d,]*\s+(?:live\s+|other\s+|more\s+)?declarations?\b", re.I), "a declaration count"),
     (re.compile(r"\b\d[\d,]*\s+modules?\b", re.I), "a module count"),
     (re.compile(r"\d\s*%|\bper\s?cent\b", re.I), "a percentage"),
-    (re.compile(r"\bdominat\w*", re.I), "dominator language"),
+    # only phrases the old rule (\bdominat\w*) also caught: a narrowing can never hide a stored version
+    (re.compile(r"\bdominators?\b|\bdominat\w*\s+(?:about\s+|over\s+|nearly\s+|almost\s+|roughly\s+)?\d"
+                r"|\bdominat\w*\s+(?:\w+\s+){0,3}(?:cone|declarations?|modules?)\b", re.I), "dominator language"),
     (re.compile(r"\bgates?\s+\d", re.I), "a gate count"),
     (re.compile(r"\bnet\s+ref(?:erence)?s?\b", re.I), "a reference count"),
     (re.compile(r"\blive\s+proof\b", re.I), "'live proof' statistics"),
@@ -57,7 +68,10 @@ SYMBOLS = (  # (TeX pattern, Lean words, any of which the source should contain)
 )
 NUMBER = re.compile(r"(?<![\w.])(\d{2,})(?![\w.])")
 # words in a statement that each require a matching hypothesis in the Lean it cites
-HYPOTHESIS_WORDS = (("primitive", r"\bprimitive\b", r"[Pp]rimitive"),)  # (word, in the prose, in the Lean)
+# (word, in the prose, in the Lean): "primitive" adds a hypothesis only when it qualifies a character (a primitive root,
+# frame or element is other mathematics); a narrowing of the old rule, which caught any "primitive"
+HYPOTHESIS_WORDS = (("primitive", r"\bprimitive\s+(?:\w+\s+)?(?:characters?\b|χ|\$?\\chi)|(?:χ|\\chi\$?)\s+(?:is\s+)?primitive\b|"
+                                  r"\bcharacters?\s+(?:\w+\s+){0,2}(?:are|is)\s+primitive\b", r"[Pp]rimitive"),)
 EQUIV_PROSE = re.compile(r"\b(?:equivalent|if and only if|iff)\b", re.I)
 EQUIV_TEX = re.compile(r"\\(?:iff|Leftrightarrow|Longleftrightarrow|leftrightarrow)\b")
 EQUIV_LEAN = re.compile(r"↔|\bIff\b|_iff\b|\biff\b")
@@ -66,7 +80,8 @@ STATEMENT_MIN_WORDS = 10  # a labelled Theorem/Lemma/Definition block must say w
 NAMED_HYPOTHESIS = re.compile(r"\(\s*\w+\s*:\s*([A-Za-z_][\w.]*)\s*\)")  # (h : UpperTheory.EveryCharacter)
 PLAIN_GAMMA = re.compile(r"\\Gamma(?!_)")
 REAL_GAMMA = re.compile(r"\\Gamma_\{?\\mathbb\{?R")
-TRIVIAL_WRONG = re.compile(r"[-−]\s*2\s*n\b(?!\s*\+)|[-−]\s*2\s*\\?cdot\s*n\b(?!\s*\+)")
+TRIVIAL_WRONG = re.compile(r"(?:=|\bat|\bare|\bis|\bzeros?(?:\s+at)?|\bzeroes)\s*\$?\s*[-−]\s*2\s*(?:\\?cdot\s*)?n\b"
+                           r"(?!\s*\+)", re.I)
 
 
 def _statement(kind: str, text: str) -> str:
@@ -307,6 +322,31 @@ class CheckReport:
         return not self.problems
 
 
+STATUS_RANK = {"exact": 0, "named": 1, "related": 2}
+
+
+def overclaims(said: str, best: str) -> bool:
+    """Whether a clause claims more than the strongest anchor allows: "states" needs an exact anchor, "the archive's
+    version" a named or exact one; a weaker word than the best is always honest (one anchor may be named where
+    another is exact)."""
+    return STATUS_RANK.get(said, 2) < STATUS_RANK.get(best, 2)
+
+
+def milestone_wording(md: str) -> list[tuple[int, str]]:
+    """(milestone, the status its clause claims) for each milestone named with a status word in the same clause: the
+    clause is the text between the nearest delimiters (, ; . : and the start or end) around the mention."""
+    text = prose_text(md)
+    out: list[tuple[int, str]] = []
+    for m in MILESTONE_REF.finditer(text):
+        start = max(text.rfind(c, 0, m.start()) for c in ",;.:") + 1
+        ends = [i for i in (text.find(c, m.end()) for c in ",;.:") if i >= 0]
+        clause = text[start:min(ends) if ends else len(text)]
+        claimed = [status for status, rx in STATUS_PHRASES if rx.search(clause)]
+        if len(claimed) == 1:
+            out += [(int(x), claimed[0]) for x in re.findall(r"\d{1,2}", m.group(1))]
+    return out
+
+
 def check_doc(doc: ProofDoc, bundle: Bundle, *, katex: KatexChecker | None, require_katex: bool = True) -> CheckReport:
     rep = CheckReport(problems=list(doc.problems), warnings=list(doc.warnings))
     md = doc.markdown
@@ -465,6 +505,21 @@ def check_doc(doc: ProofDoc, bundle: Bundle, *, katex: KatexChecker | None, requ
         if HAND_WAVE.search(prose_text(block)):
             rep.problems.append(f"{excerpt(block, 60)!r} defers to the source instead of giving the step: "
                                 "write the step the Lean takes, or leave the claim out")
+    if bundle.remark is not None:  # book v3: the chapter's claims about the author's remark
+        listed = {m["n"] for m in bundle.remark.get("milestones") or []}
+        for m in MILESTONE_REF.finditer(prose_text(md)):
+            for n in (int(x) for x in re.findall(r"\d{1,2}", m.group(1))):
+                if n not in listed:
+                    rep.problems.append(f"the chapter names milestone {n} of the note, which this chapter's Lean does not "
+                                        f"carry (listed: {', '.join(str(k) for k in sorted(listed)) or 'none'})")
+        hit = NOTE_NAMES.search(md)
+        if hit:
+            rep.problems.append(f"{hit.group(0)!r} comes from the note's other pages: the book never repeats them")
+        here = {m["n"]: m["status"] for m in bundle.remark.get("milestones") or []}
+        for n, said in milestone_wording(md):
+            if n in here and overclaims(said, here[n]):
+                rep.problems.append(f"milestone {n} is worded as {said}, but this chapter's Lean is at most {here[n]} for "
+                                    f"it: say \"{WORDING[here[n]]}\"")
     if any(TRIVIAL_LEAN.search(x) for x in texts.values()):
         for block in blocks(md):
             if TRIVIAL_WRONG.search(prose_text(block)) or any(TRIVIAL_WRONG.search(s.text) for s in split_math(block)

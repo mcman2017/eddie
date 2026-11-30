@@ -13,6 +13,7 @@
 
 import { packEnclose, packSiblings } from "d3-hierarchy";
 import { api, type MapChild, type MapPage, type Overview, type PillarSummary } from "./api";
+import { routeFlag } from "./route";
 import { easeInOutCubic, flight, frameFor, toScreen, toWorld, type Flight, type Frame } from "./camera";
 import { COLORS, TIER_FILL, actName, hexAlpha, type Status } from "./theme";
 
@@ -75,12 +76,21 @@ function blank(partial: Partial<VNode> & Pick<VNode, "key" | "kind" | "label">, 
   };
 }
 
-/** Second line of a ring label: the act, plus a step of the authors' PDF only when the match was confident. */
+/**
+ * Second line of a ring label: the act, plus the strongest of the remark's milestones that this chapter's Lean states
+ * or names (checked against live declarations; a merely related one is left out). Under #cinema the label stays the
+ * one the film was captured with: the keyword step of the authors' PDF when that match was confident.
+ */
 function stepLabel(p: PillarSummary | undefined): string | null {
   if (!p) return null;
-  const step = p.timeline?.[0];
   const act = actName(p.tier);
-  return step ? `${act}, PDF step ${step.number}: ${step.phrase}` : act;
+  if (routeFlag("cinema") || !p.remark) {
+    const step = p.timeline?.[0];
+    return step ? `${act}, PDF step ${step.number}: ${step.phrase}` : act;
+  }
+  const rank = { exact: 0, named: 1 } as Record<string, number>;
+  const best = p.remark.filter((m) => m.status in rank).sort((a, b) => rank[a.status] - rank[b.status] || a.n - b.n)[0];
+  return best ? `${act}, remark milestone ${best.n} (${best.status}): ${best.title}` : act;
 }
 
 function fromChild(c: MapChild, parent: VNode, pillars: Map<number, PillarSummary>): VNode {

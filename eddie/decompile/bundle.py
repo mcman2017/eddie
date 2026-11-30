@@ -33,6 +33,19 @@ SMALL_CHAPTER = 40  # live declarations: below this a chapter goes in whole
 SOURCE_HEADERS = 640  # render_source's fixed headers and per-section lines, counted against the budget
 MATHLIB_PER_GROUP = 10  # so the first theorem's library names cannot crowd out the next theorem's
 KEY_CHOKEPOINTS = 10  # per chapter, as consumers when finding another chapter's interface
+MAINLINE_SLUG = "main-line"  # the book's main line, built from data/index/landscape/mainline.json (chapter 0)
+MAINLINE_BRANCH_ORDER = ("ceiling", "lifts", "junction", "summit")  # the reading order: inputs first, the summit last
+REMARK_HEADER = ("THE AUTHOR'S REMARK (orientation only. A 4-page note by the archive's author, paraphrased; it is not part "
+                 "of the source. Each milestone below is one of the note's 20 numbered steps, with how closely this Lean "
+                 "matches it: exact = a statement here says it; named = declarations here are named for it; related = "
+                 "related machinery, not the note's own device. Cite only names of this source, and add nothing to a "
+                 "statement because of the note)")
+REMARK_ROLE = "the remark's milestone"  # the role of an anchor `with_remark` adds (never the chapter's own choice)
+REMARK_ANCHORS_MAX = 10  # anchors added to one bundle, at most (the crosswalk already keeps the strongest)
+REMARK_BYTES_MAX = 12_000  # their rendered size, at most; they may go past the profile's budget by this much
+MAINLINE_DEFS = ("UpperTheory.EveryCharacter", "Formalism.Sz", "Formalism.HC.Level.Gm", "Formalism.HC.Level.FormB",
+                 "Formalism.HC.Level.FormBAt", "Formalism.HC.HasWindows", "Formalism.HC.PChar.ZeroFreeAbove",
+                 "Formalism.HC.ZeroFreeAll", "GlobalTheory.EX.HostExW")  # what a reader of the line must have in full
 
 
 @dataclass(frozen=True)
@@ -107,6 +120,10 @@ class Bundle:
     feeds: list[dict[str, Any]]
     key_order: list[str]
     notes: list[str] = field(default_factory=list)
+    # book v3: the milestones of the author's remark this chapter's Lean carries (remark_crosswalk.chapter_entry,
+    # without statements: the anchors themselves are in `decls`). None everywhere else, and then left out of the
+    # JSON, so every earlier bundle keeps its sha.
+    remark: dict[str, Any] | None = None
 
     @property
     def own(self) -> list[SourceDecl]:
@@ -137,6 +154,8 @@ class Bundle:
         out = asdict(self)
         for d in out["decls"]:
             d["lines"] = list(d["lines"])
+        if out.get("remark") is None:
+            out.pop("remark", None)
         return out
 
     @classmethod
@@ -152,14 +171,23 @@ class Bundle:
     # --- the text the model reads ---------------------------------------------------------------
 
     def render_source(self) -> str:
-        lines = ["MATHEMATICAL SOURCE (Lean 4). This is the only ground truth for the chapter."]
-        if self.own:
-            lines += ["", f"Declarations of this chapter (Chapter {self.chapter}):"]
-            lines += [_render_decl(d) for d in self.own]
-        if self.imported:
-            lines += ["", "Results imported from other chapters (cite them by chapter; their proofs are not part of "
-                          "this chapter):"]
-            lines += [_render_decl(d) for d in self.imported]
+        if self.slug == MAINLINE_SLUG:
+            lines = ["MATHEMATICAL SOURCE (Lean 4). This is the only ground truth for the main line."]
+            if self.own:
+                lines += ["", "The results on the main line, in reading order (each names the chapter that proves it):"]
+                lines += [_render_decl(d) for d in self.own]
+            if self.imported:
+                lines += ["", "On the paths between them, and the definitions they use (cite each by its chapter):"]
+                lines += [_render_decl(d) for d in self.imported]
+        else:
+            lines = ["MATHEMATICAL SOURCE (Lean 4). This is the only ground truth for the chapter."]
+            if self.own:
+                lines += ["", f"Declarations of this chapter (Chapter {self.chapter}):"]
+                lines += [_render_decl(d) for d in self.own]
+            if self.imported:
+                lines += ["", "Results imported from other chapters (cite them by chapter; their proofs are not part of "
+                              "this chapter):"]
+                lines += [_render_decl(d) for d in self.imported]
         if self.mathlib:
             rev = f" at revision {self.mathlib_rev[:12]}" if self.mathlib_rev else ""
             lines += ["", f"Mathlib declarations named above (the standard library{rev}; statements, not proofs):"]
@@ -170,6 +198,18 @@ class Bundle:
         return "\n".join(lines)
 
     def render_context(self) -> str:
+        if self.slug == MAINLINE_SLUG:
+            on = ", ".join(str(n["chapter"]) for n in self.builds_on)
+            return "\n".join([
+                "MAIN LINE CONTEXT (orientation only: never quote counts, percentages or other graph statistics)",
+                f"- This is not one chapter: it is the book's main line, the chain of results that carries the proof to the "
+                f"Riemann hypothesis. It runs through Chapters {on} of {self.chapters}.",
+                "- Two branches meet in Chapter 2. The ceiling: a one-sided bound on a smoothed von Mangoldt sum, proved "
+                "from the data of a chain of theta lifts whose length is about the square root of the sum's length, and "
+                "Landau's step from such a bound on windows to the absence of zeros. The theta lifts: each step of the "
+                "chain is positive. From where they meet, the line runs to EveryCharacter and the Riemann hypothesis.",
+                "- The results in reading order: " + ", ".join(self.key_order) + ".",
+                "- You may cite exactly these names with [[lean:…]]: " + ", ".join(sorted(self.names)) + "."])
         lines = ["CHAPTER CONTEXT (orientation only: never quote counts, percentages or other graph statistics)",
                  f"- This is Chapter {self.chapter} of {self.chapters}: {short_title(self.title)} "
                  f"({self.act}, {self.tier_label}). Full title: {self.title}."]
@@ -188,8 +228,32 @@ class Bundle:
         lines.append("- You may cite exactly these names with [[lean:…]]: " + ", ".join(sorted(self.names)) + ".")
         return "\n".join(lines)
 
+    def render_remark(self) -> str:
+        """Book v3: the remark's milestones this Lean carries, with how closely it matches each, and the cautions."""
+        if self.remark is None:
+            return ""
+        lines = [REMARK_HEADER]
+        ms = self.remark.get("milestones") or []
+        if ms:
+            by_n: dict[int, list[dict[str, Any]]] = {}
+            for a in self.remark.get("anchors") or []:
+                by_n.setdefault(a["n"], []).append(a)
+            for m in ms:
+                lines.append(f"- Milestone {m['n']} ({m['status']}): {m['title']}. The remark says: {m['gist']}")
+                for a in by_n.get(m["n"], []):
+                    lines.append(f"  - {a['status']}: [[lean:{a['name']}]] ({a['gloss']})")
+        else:
+            lines.append("- This part of the book carries none of the remark's milestones: do not mention the remark.")
+        for c in self.remark.get("cautions") or []:
+            lines.append(f"- Caution: {c}")
+        if self.remark.get("idea"):
+            lines.append(f"- The remark's central idea, paraphrased (motivation only, never a claim about the Lean): "
+                         f"{self.remark['idea']}")
+        return "\n".join(lines)
+
     def render(self) -> str:
-        return f"{self.render_source()}\n\n{self.render_context()}"
+        remark = self.render_remark()
+        return f"{self.render_source()}\n\n{self.render_context()}" + (f"\n\n{remark}" if remark else "")
 
 
 def _render_decl(d: SourceDecl) -> str:
@@ -488,3 +552,151 @@ def _likely_mathlib(decls: list[SourceDecl]) -> set[str]:
             if ident not in names and any(h in ident for h in _KNOWN_MATHLIB_HINTS):
                 out.add(ident)
     return out
+
+
+def build_mainline_bundle(con: sqlite3.Connection, ml: dict[str, Any], *, profile: str = "ember", mathlib: Any = None,
+                          facts: list[dict[str, Any]] | None = None) -> Bundle:
+    """The source of the book's main line (chapter 0): its anchors in reading order with their full text, the
+    declarations on the exact paths between them (statements only) and the definitions a reader needs in full.
+    `ml` is the $0 main line (`planner.mainline.build_mainline`); `con` is the cone with the index as `idx`."""
+    prof = PROFILES[profile]
+    facts = facts if facts is not None else chapter_facts(con)
+    by_pillar = {x["pillar_id"]: x for x in facts}
+    by_chapter = {x["chapter"]: x for x in facts}
+    reader = SourceReader(con)
+    order = [a for branch in MAINLINE_BRANCH_ORDER for a in reversed(ml["anchors"]) if a["branch"] == branch]
+    anchor_ids = [a["id"] for a in order]
+    via = [v for e in ml["edges"] for v in e["via"] if v not in anchor_ids]
+    defs = [r[0] for r in (con.execute("SELECT id FROM idx.decls WHERE full_name = ?", (n,)).fetchone()
+                           for n in MAINLINE_DEFS) if r is not None]
+    decls: list[SourceDecl] = []
+    mathlib_decls: list[MathlibDecl] = []
+    used = SOURCE_HEADERS
+    skipped = 0
+    seen: set[int] = set()
+
+    def add(decl_id: int, role: str, *, own: bool, statement_only: bool) -> SourceDecl | None:
+        nonlocal used, skipped
+        if decl_id in seen:
+            return None
+        row = reader.row(decl_id)
+        if row is None or not row["full_name"]:
+            return None
+        m = con.execute("SELECT pillar_id FROM decl_metrics WHERE decl_id = ?", (decl_id,)).fetchone()
+        owner = by_pillar.get(m[0]) if m else None
+        text, cut = reader.text(row, cap=prof.body_cap, statement_only=statement_only)
+        entry = SourceDecl(
+            label="L0", id=decl_id, name=row["full_name"], kind=row["kind"], module=row["module"], path=row["path"],
+            lines=(row["start_line"], row["end_line"]), chapter=owner["chapter"] if owner else 0,
+            chapter_title=owner["title"] if owner else "outside the proof cone", role=role, imported=not own, text=text,
+            truncated=cut, context=row["context"])
+        cost = len(_render_decl(entry).encode("utf-8")) + 1
+        if used + cost > prof.budget_bytes:
+            skipped += 1
+            return None
+        used += cost
+        seen.add(decl_id)
+        decls.append(entry)
+        return entry
+
+    labels = {a["id"]: a for a in order}
+    added = []
+    for decl_id in anchor_ids:  # the line itself, in full
+        a = labels[decl_id]
+        e = add(decl_id, f"main line, {a['branch']}", own=True, statement_only=False)
+        if e is not None:
+            added.append(e)
+    for decl_id in defs:  # the definitions it is read with, in full
+        e = add(decl_id, "definition", own=False, statement_only=False)
+        if e is not None:
+            added.append(e)
+    for decl_id in via:  # the steps between anchors, statements only
+        add(decl_id, "on the path", own=False, statement_only=True)
+    for decl_id in anchor_ids:  # then each anchor's own definitions, while the budget lasts
+        for d in _deps(con, decl_id)[: prof.defs_per_decl * 2]:
+            if d["kind"] in DEF_KINDS and len([x for x in decls if x.role == "definition, used"]) < 40:
+                add(d["id"], "definition, used", own=False, statement_only=False)
+    if mathlib is not None and added:
+        names = {d.name for d in decls}
+        opens = _opens(decls)
+        for d in added:
+            for ident in identifiers(d.text.split(":=")[0]):
+                if len(mathlib_decls) >= prof.mathlib_max or ident in names:
+                    continue
+                hit = mathlib.lookup(ident, opens=opens)
+                if hit is None or hit["name"] in {m.name for m in mathlib_decls}:
+                    continue
+                entry = MathlibDecl(label=f"M{len(mathlib_decls) + 1}", name=hit["name"], kind=hit["kind"],
+                                    path=hit["path"], line=hit["line"], doc=hit.get("doc"), text=hit["text"])
+                cost = len(_render_mathlib(entry).encode("utf-8")) + 1
+                if used + cost <= prof.budget_bytes:
+                    used += cost
+                    mathlib_decls.append(entry)
+    decls.sort(key=lambda d: d.imported)
+    for i, d in enumerate(decls, start=1):
+        d.label = f"L{i}"
+    notes = [f"{skipped} declarations left out to stay within {prof.budget_bytes:,} bytes"] if skipped else []
+    on_line = [c for c in ml["chapters_on_line"] if c in by_chapter]
+    return Bundle(
+        slug=MAINLINE_SLUG, chapter=0, chapters=len(facts), title="The main line", tier_label="Main line", act="",
+        profile=profile, budget_bytes=prof.budget_bytes, decls=decls, mathlib=mathlib_decls,
+        mathlib_rev=mathlib.rev if mathlib is not None else None,
+        mathlib_missing=[] if mathlib is not None else sorted(_likely_mathlib(decls)),
+        builds_on=[{"chapter": c, "title": by_chapter[c]["title"], "slug": by_chapter[c]["slug"]} for c in on_line],
+        feeds=[], key_order=[labels[i]["name"] for i in anchor_ids], notes=notes)
+
+
+def with_remark(con: sqlite3.Connection, bundle: Bundle, entry: dict[str, Any] | None, *,
+                idea: str | None = None) -> Bundle:
+    """Book v3: the bundle plus the remark's anchors for this chapter (statements only, or a short definition in
+    full), so the writer and R3 read them and may cite them, and the chapter's milestones and cautions.
+    `entry` is `remark_crosswalk.chapter_entry` (None or empty: no milestones; the bundle still says so).
+    `con` is the cone with the index as `idx`."""
+    from dataclasses import replace
+
+    reader = SourceReader(con)
+    prof = PROFILES[bundle.profile]
+    have = {d.name for d in bundle.decls}
+    decls = list(bundle.decls)
+    added_bytes = 0
+    anchors = list((entry or {}).get("anchors") or [])[:REMARK_ANCHORS_MAX]
+    kept: list[dict[str, Any]] = []
+    for a in anchors:
+        if a["name"] in have:
+            kept.append(a)
+            continue
+        row = reader.row(int(a["id"]))
+        if row is None or row["full_name"] != a["name"]:
+            continue
+        text, cut = reader.text(row, cap=0, statement_only=True)
+        if row["kind"] in DEF_KINDS:
+            full, fcut = reader.text(row, cap=prof.imported_cap, statement_only=False)
+            if not fcut and len(full) <= prof.imported_cap:
+                text, cut = full, False
+        d = SourceDecl(label="L0", id=int(a["id"]), name=a["name"], kind=row["kind"], module=row["module"],
+                       path=row["path"], lines=(row["start_line"], row["end_line"]), chapter=bundle.chapter,
+                       chapter_title=bundle.title, role=f"{REMARK_ROLE} {a['n']} ({a['status']})",
+                       imported=False, text=text, truncated=cut, context=row["context"])
+        cost = len(_render_decl(d).encode("utf-8")) + 1
+        if added_bytes + cost > REMARK_BYTES_MAX:
+            continue
+        added_bytes += cost
+        decls.append(d)
+        have.add(d.name)
+        kept.append(a)
+    decls.sort(key=lambda d: d.imported)
+    out = []
+    for i, d in enumerate(decls, start=1):
+        out.append(replace(d, label=f"L{i}"))
+    ms = [m for m in (entry or {}).get("milestones") or [] if any(a["n"] == m["n"] for a in kept)]
+    remark = {"milestones": [{k: m[k] for k in ("n", "title", "status", "gist")} for m in ms],
+              "anchors": [{k: a[k] for k in ("n", "name", "status", "gloss")} for a in kept],
+              "cautions": list((entry or {}).get("cautions") or [])}
+    if idea:
+        remark["idea"] = idea
+    if (entry or {}).get("example"):
+        remark["example"] = True
+    notes = list(bundle.notes)
+    if kept:
+        notes.append(f"{len(kept)} anchors of the remark's milestones added ({added_bytes:,} bytes)")
+    return replace(bundle, decls=out, remark=remark, notes=notes)

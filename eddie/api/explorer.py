@@ -19,8 +19,8 @@ from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import FileResponse
 
 from eddie import paths
+from eddie.api.atlas import NOT_SUMMARY, witness_json
 from eddie.api.atlas import register as register_atlas
-from eddie.api.atlas import witness_json
 from eddie.api.media import register as register_media
 from eddie.planner import chapters as ch
 
@@ -204,6 +204,11 @@ def create_router() -> APIRouter:
 
     @router.get("/overview")
     def overview() -> dict[str, Any]:
+        from eddie.planner.remark_crosswalk import FILENAME, load_crosswalk, remark_for_chapter
+
+        cw_path = paths.landscape_dir() / FILENAME
+        crosswalk = data.cached("remark_crosswalk", data._mtime(cw_path), lambda: load_crosswalk(cw_path))
+
         def build() -> dict[str, Any]:
             with data.cone_con() as con:
                 meta = dict(con.execute("SELECT key, value FROM cone_meta").fetchall())
@@ -220,6 +225,9 @@ def create_router() -> APIRouter:
                         "decls": r["decls"], "modules": r["modules"],
                         "head": {"id": r["head_decl_id"], "full_name": r["head_name"]},
                         "timeline": json.loads(r["timeline"]),
+                        # the remark's milestones this chapter's Lean carries, checked against live declarations
+                        "remark": [{"n": m["n"], "status": m["status"], "title": m["title"]}
+                                   for m in remark_for_chapter(crosswalk, r["flow_ord"] + 1)],
                         "node_id": con.execute("SELECT id FROM tree_nodes WHERE kind = 'pillar' AND pillar_id = ?", (r["id"],)).fetchone()[0],
                     })
                 cross = con.execute("SELECT source, target, weight FROM pillar_edges ORDER BY weight DESC LIMIT 60").fetchall()
@@ -269,7 +277,7 @@ def create_router() -> APIRouter:
                 "plan": plan,
             }
 
-        return data.cached("overview", data._mtime(data.cone, data.artifacts_db, data.plan), build)
+        return data.cached("overview", data._mtime(data.cone, data.artifacts_db, data.plan, cw_path), build)
 
     @router.get("/map/node/{node_id}")
     def map_node(
@@ -397,7 +405,8 @@ def create_router() -> APIRouter:
                     }
                 out["witnesses"] = [
                     witness_json(w)
-                    for w in con.execute("SELECT * FROM art.witnesses WHERE decl_full_name = ? ORDER BY id", (fn,))
+                    for w in con.execute("SELECT * FROM art.witnesses w WHERE decl_full_name = ? AND "
+                                         f"{NOT_SUMMARY} ORDER BY id", (fn,))
                 ]
                 out["reviews"] = [review_json(v) for v in con.execute(
                     "SELECT * FROM art.reviews WHERE decl_full_name = ? ORDER BY id", (fn,))]
@@ -406,7 +415,8 @@ def create_router() -> APIRouter:
                         {**dict(a), "critique": _json(a["critique"]), "qc": _json(a["qc"])}
                         for a in con.execute(
                             "SELECT attempt, origin, effort, outcome, title, caption, relation, critique, qc, witness_id, source, "
-                            "call_id, response_id FROM art.witness_attempts WHERE decl_full_name = ? ORDER BY attempt, id", (fn,))
+                            "call_id, response_id FROM art.witness_attempts WHERE decl_full_name = ? AND COALESCE(origin, '') NOT LIKE "
+                            "'summary:%' ORDER BY attempt, id", (fn,))
                     ]
                 calls = [x.get("call_id") for x in (out["triage"] or {}, out["intuition"] or {})]
                 calls += [w.get("call_id") for w in out["witnesses"]] + [v.get("call_id") for v in out["reviews"]]

@@ -31,6 +31,8 @@ from eddie.decompile.store import (
     latest_summary,
     row_sha,
     shown_versions,
+    summary_audit_for,
+    summary_sha,
 )
 
 PUBLIC_NAME = "proof_public.sqlite"
@@ -119,7 +121,8 @@ def _copy(w: sqlite3.Connection, table: str, row: dict[str, Any], **override: An
     w.execute(f"INSERT INTO {table} ({', '.join(data)}) VALUES ({', '.join('?' for _ in data)})", tuple(data.values()))
 
 
-def promote(settings: Settings, preview: Path, *, out: Path | None = None, log: Any = print) -> dict[str, Any]:
+def promote(settings: Settings, preview: Path, *, out: Path | None = None, log: Any = print,
+            allow_stale_summary: bool = False) -> dict[str, Any]:
     from eddie.pipeline.orchestrator import audit
 
     preview = Path(preview)
@@ -138,7 +141,8 @@ def promote(settings: Settings, preview: Path, *, out: Path | None = None, log: 
     led.row_factory = sqlite3.Row
     index = sqlite3.connect(f"file:{settings.index_path}?mode=ro", uri=True) if settings.index_path.exists() else None
     tmp = out.parent / f".{out.name}.{os.getpid()}.tmp"
-    info: dict[str, Any] = {"path": str(out), "chapters": 0, "audits": 0, "examples": 0, "summary": None, "left_out": []}
+    info: dict[str, Any] = {"path": str(out), "chapters": 0, "audits": 0, "examples": 0, "summary": None,
+                            "summary_audit": None, "mainline": None, "left_out": []}
     try:
         shown = shown_versions(src, "main", source="ember")
         if not shown:
@@ -165,7 +169,10 @@ def promote(settings: Settings, preview: Path, *, out: Path | None = None, log: 
             _copy(w, "proof_chapters", row, review_md=None, checked_verdict="passing", checks_fingerprint=fp)
             calls.append(row["call_id"])
             promoted[slug] = row_sha(row)
-            info["chapters"] += 1
+            if row["chapter"] == 0:
+                info["mainline"] = row["version"]
+            else:
+                info["chapters"] += 1
             sha = promoted[slug]
             for table, finder, field in (("proof_audits", audit_for, "notes_md"), ("proof_examples", example_for, "example_md")):
                 found = finder(src, "main", sha, source="ember")
@@ -180,9 +187,20 @@ def promote(settings: Settings, preview: Path, *, out: Path | None = None, log: 
         summ = latest_summary(src, "main", source="ember")
         if summ is not None:
             inputs = json.loads(summ["inputs"] or "[]")
-            fresh = all((i.get("kind") != "proof" or (i.get("source") == "ember" and promoted.get(i["slug"]) == i.get("sha")))
-                        for i in inputs)
-            text = "\n".join([summ["arc_md"], summ["outlook_md"], summ["steps"]])
+            fresh = all((i.get("kind") not in ("proof", "mainline") or
+                         (i.get("source") == "ember" and promoted.get(i["slug"]) == i.get("sha"))) for i in inputs)
+            remark = [i for i in inputs if i.get("kind") == "remark"]
+            if remark:  # book v3: written from the crosswalk that ships, or stale
+                from eddie.decompile.run import remark_file
+                from eddie.planner.remark_crosswalk import load_crosswalk
+
+                cw = load_crosswalk(remark_file())
+                fresh = fresh and cw is not None and all(i.get("sha") == cw.get("sha") for i in remark)
+            text = "\n".join([summ["arc_md"], summ["outlook_md"], summ["steps"], summ.get("horizon_md") or ""])
+            if not fresh and not allow_stale_summary:
+                raise PromoteError(f"summary version {summ['version']} was written from chapter versions that are not the "
+                                   "ones promoted: run the summary product again first (or pass --allow-stale-summary "
+                                   "to promote without it)")
             if not fresh:
                 info["left_out"].append("the summary: it was written from chapter versions that are not the ones promoted")
             elif any(verbatim(text, body_lines(json.loads(r["bundle_json"]))) for r in shown.values()):
@@ -191,6 +209,11 @@ def promote(settings: Settings, preview: Path, *, out: Path | None = None, log: 
                 _copy(w, "proof_summaries", summ)
                 calls.append(summ["call_id"])
                 info["summary"] = summ["version"]
+                review = summary_audit_for(src, "main", summary_sha(summ), source="ember")
+                if review is not None:
+                    _copy(w, "summary_audits", review)
+                    calls.append(review["call_id"])
+                    info["summary_audit"] = review["verdict"]
         for call_id in dict.fromkeys(c for c in calls if c):
             receipt = _ledger_receipt(led, call_id)
             if receipt is None:
@@ -224,7 +247,7 @@ def validate_public(path: Path) -> list[str]:
     con.row_factory = sqlite3.Row
     try:
         tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
-        for table in ("proof_chapters", "proof_audits", "proof_examples", "proof_summaries"):
+        for table in ("proof_chapters", "proof_audits", "proof_examples", "proof_summaries", "summary_audits"):
             if table not in tables:
                 continue
             bad = con.execute(f"SELECT COUNT(*) FROM {table} WHERE source <> 'ember'").fetchone()[0]

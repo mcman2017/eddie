@@ -1,7 +1,7 @@
 UV ?= uv
 PY := $(UV) run python
 
-.PHONY: setup test lint fmt hygiene sample fetch index stats cone landscape plan seed dev api web web-build docker compose-up compose-down k8s-validate sandbox-image rehearse narration sync-demo-video
+.PHONY: setup test lint fmt hygiene sample fetch index stats cone landscape mainline crosswalk figures plan seed dev api web web-build docker compose-up compose-down k8s-validate sandbox-image rehearse narration sync-demo-video
 
 setup: ## install Python deps into .venv and web deps into web/node_modules
 	$(UV) sync
@@ -37,6 +37,15 @@ cone: ## $0 declaration graph, live proof cone, pillars and zoom tree (needs the
 
 landscape: ## $0 zeta terrain + proof wave + findings for the 3D critical strip (needs the cone)
 	$(PY) -m eddie.cli build-landscape
+
+mainline: ## $0 the main line: exact reference paths from the theta chain to the Riemann hypothesis (needs the cone)
+	$(PY) -m eddie.cli build-mainline
+
+crosswalk: ## $0 the remark's 20 milestones, each checked against live Lean declarations by chapter (needs the cone)
+	$(PY) -m eddie.cli build-crosswalk
+
+figures: ## $0 data for the summary's figures: ζ in polar form, the √x ceiling, the chain length (mpmath, numpy)
+	$(PY) -m eddie.cli build-figures
 
 plan: ## exact tiered Ember work plan inside $$6.50 ($0: no model calls)
 	$(PY) -m eddie.cli plan-budget --target-usd 6.50

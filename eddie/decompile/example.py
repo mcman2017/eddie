@@ -12,7 +12,7 @@ import re
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 
-from eddie.decompile.bundle import Bundle
+from eddie.decompile.bundle import REMARK_ROLE, Bundle
 from eddie.decompile.checks import BANNED, TELEMETRY, TRIVIAL_WRONG, KatexChecker, _statement
 from eddie.decompile.facts import Facts, matches
 from eddie.decompile.latex import blocks, excerpt, math_segments, prose_text, split_math
@@ -64,8 +64,12 @@ def fingerprint() -> str:
 
 
 def applies(bundle: Bundle) -> bool:
-    """Whether the chapter's own Lean is about zeta, L-functions, characters or the critical strip."""
-    return any(ANALYTIC.search(d.text) for d in bundle.own)
+    """Whether the chapter's own Lean is about zeta, L-functions, characters or the critical strip, or the remark
+    crosswalk opts the chapter in (book v3: chapter 10 states the Chowla–Selberg formula). The remark's anchors added
+    to a bundle never count on their own."""
+    if (bundle.remark or {}).get("example"):
+        return True
+    return any(ANALYTIC.search(d.text) for d in bundle.own if not d.role.startswith(REMARK_ROLE))
 
 
 def cited_statements(bundle: Bundle, proof_md: str) -> str:

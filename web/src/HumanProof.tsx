@@ -1,9 +1,15 @@
-import type { ProofAudit, ProofChapter, WrittenBy } from "./api";
-import { MathProse } from "./MathProse";
+import type { ProofAudit, ProofChapter, RemarkHere, WrittenBy } from "./api";
+import { InlineMath, MathProse } from "./MathProse";
+import { RemarkStrip } from "./RemarkBadge";
 import { Verdict } from "./SummaryView";
 import { money } from "./TopBar";
 
 const TAG = /\[\[lean:([^\]\s]+)\]\]/g;
+
+/** An R3 note: its inline math rendered (about one note in six writes some), plain text otherwise. */
+export function NoteText({ text }: { text: string }) {
+  return text.includes("$") ? <InlineMath text={text} /> : <>{text}</>;
+}
 const ITEM = /^(\d+)\.\s/;
 
 interface Row {
@@ -71,13 +77,19 @@ function notesFor(audit: ProofAudit | null, name: string): ProofAudit["items"] {
  * exact version and, where the chapter's Lean is about zeta or L-functions, a worked example whose
  * numbers were checked against values Eddie computed.
  */
-export function HumanProof({ proof, onSelectDecl }: { proof: ProofChapter; onSelectDecl: (id: number) => void }) {
+export function HumanProof({ proof, onSelectDecl, remark }: {
+  proof: ProofChapter;
+  onSelectDecl: (id: number) => void;
+  /** the remark's milestones this chapter's Lean carries; the strip is left out entirely when there are none */
+  remark?: RemarkHere[];
+}) {
   const main = proof.sections.find((s) => /step-by-step/i.test(s.title)) ?? proof.sections[proof.sections.length - 1];
   const rows = main ? proofRows(main.md) : [];
   const audit = proof.audit;
   const stepNotes = (n: number | null) => (audit && n != null ? audit.items.filter((i) => i.ref === `step:${n}`) : []);
   return (
     <div className="human" data-testid="human-proof">
+      <RemarkStrip remark={remark} onSelectDecl={onSelectDecl} />
       <p className="guide-note">
         The proof as a human reads it, step by step. Beside each step: the Lean statements it cites, and what R3 found when it
         checked them against the Lean.
@@ -89,7 +101,7 @@ export function HumanProof({ proof, onSelectDecl }: { proof: ProofChapter; onSel
               <MathProse text={row.md} refs={proof.refs} onSelectDecl={onSelectDecl} />
               {stepNotes(row.n).map((note, k) => (
                 <p key={k} className={`human-note verdict-${note.verdict}`}>
-                  <Verdict verdict={note.verdict} /> {note.note}
+                  <Verdict verdict={note.verdict} /> <NoteText text={note.note} />
                 </p>
               ))}
             </div>
@@ -116,7 +128,7 @@ export function HumanProof({ proof, onSelectDecl }: { proof: ProofChapter; onSel
                     )}
                     {notesFor(audit, name).map((note, k) => (
                       <p key={k} className={`human-note verdict-${note.verdict}`}>
-                        <Verdict verdict={note.verdict} /> {note.note}
+                        <Verdict verdict={note.verdict} /> <NoteText text={note.note} />
                       </p>
                     ))}
                   </div>
@@ -140,7 +152,7 @@ export function HumanProof({ proof, onSelectDecl }: { proof: ProofChapter; onSel
               {audit.items.map((item, k) => (
                 <li key={k}>
                   <Verdict verdict={item.verdict} />{" "}
-                  <span className="code">{item.ref.startsWith("lean:") ? item.ref.slice(5) : `step ${item.ref.slice(5)}`}</span>: {item.note}
+                  <span className="code">{item.ref.startsWith("lean:") ? item.ref.slice(5) : `step ${item.ref.slice(5)}`}</span>: <NoteText text={item.note} />
                 </li>
               ))}
             </ul>

@@ -1,4 +1,5 @@
 import { lazy, Suspense, useEffect, useState } from "react";
+import { RemarkBadge } from "./RemarkBadge";
 import { api, type ChapterDetail, type ChapterSummary, type ChapterTheorem, type ProofChapter, type Tier } from "./api";
 import { AudioWitness } from "./AudioWitness";
 import { Prose } from "./Prose";
@@ -197,7 +198,7 @@ export function ChapterGuide({ slug, chapters, onChapter, onSelectDecl, cinema =
 
       {proof && showHuman && (
         <Suspense fallback={<p className="muted">Typesetting the proof…</p>}>
-          <HumanProof proof={proof} onSelectDecl={onSelectDecl} />
+          <HumanProof proof={proof} onSelectDecl={onSelectDecl} remark={cinema ? undefined : d.remark} />
         </Suspense>
       )}
 
@@ -263,10 +264,22 @@ export function ChapterGuide({ slug, chapters, onChapter, onSelectDecl, cinema =
         )}
       </section>
 
-      {!reading && d.remark_steps.length > 0 && (
-        <p className="guide-note">
-          Matches the authors' summary PDF by keyword: {d.remark_steps.map((s) => `step ${s.number}, ${s.phrase}`).join("; ")}.
-        </p>
+      {cinema ? (
+        // the capture layout keeps the line the film was recorded with
+        !reading && d.remark_steps.length > 0 && (
+          <p className="guide-note">
+            Matches the authors' summary PDF by keyword: {d.remark_steps.map((s) => `step ${s.number}, ${s.phrase}`).join("; ")}.
+          </p>
+        )
+      ) : (
+        !reading && (d.remark ?? []).length > 0 && (
+          <p className="guide-note guide-remark" data-testid="guide-remark">
+            In Alpöge's remark:{" "}
+            {(d.remark ?? []).map((m) => (
+              <RemarkBadge key={m.n} n={m.n} status={m.status} title={`${m.title}: ${m.gist}`} />
+            ))}
+          </p>
+        )
       )}
     </article>
   );

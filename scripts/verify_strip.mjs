@@ -514,12 +514,116 @@ async function main() {
     check(human.rows > 0 && human.audit && human.errors === 0, `the human proof shows ${human.rows} steps beside ${human.cites} Lean statements, and R3's audit`);
     await shot("25-summary-human");
   }
+  // 6b') book v3: the overview, each step's intuition and key formula, Deep dive, the remark's milestones
+  if (sum.format === "v3") {
+    await open("view=summary");
+    await until(`document.querySelectorAll('[data-testid=summary-step]').length === ${sum.steps.length}`, "the summary's steps (v3)");
+    check(await evaluate("!!document.querySelector('[data-testid=summary-overview]')"), "v3: 'How the proof works' heads the summary");
+    const keyed = sum.steps.filter((s) => s.key_tex).length;
+    await until(`document.querySelectorAll('[data-testid=step-key] .katex').length >= ${keyed}`, "every key formula typeset");
+    const v3 = await evaluate("({ keys: document.querySelectorAll('[data-testid=step-key]').length, keyErrors: document.querySelectorAll('[data-testid=step-key] .katex-error').length, intuitions: document.querySelectorAll('[data-testid=step-intuition]').length, deep: document.querySelectorAll('[data-testid=step-deep-dive]').length, horizon: !!document.querySelector('[data-testid=summary-horizon]') })");
+    check(v3.keys === keyed && v3.keyErrors === 0, `v3: ${v3.keys} key formulas, none with a KaTeX error`);
+    check(v3.intuitions === sum.steps.filter((s) => s.intuition_md).length, `v3: ${v3.intuitions} steps say why they matter`);
+    check(v3.deep === sum.steps.length, "v3: every step has a Deep dive");
+    check(!sum.horizon_md || v3.horizon, "v3: the horizon is on the page");
+    const deep = sum.steps.find((s) => s.has_proof) ?? sum.steps[0];
+    await evaluate(`document.querySelector('[data-testid=summary-step][data-step="${deep.step}"]').scrollIntoView({ block: 'center' })`);
+    await sleep(150);
+    check(await click(`[data-testid=summary-step][data-step="${deep.step}"] [data-testid=step-deep-dive]`), `clicked step ${deep.step}'s Deep dive`);
+    await until("!!document.querySelector('[data-testid=human-proof]') || !!document.querySelector('[data-testid=chapter-guide]')", "the deep dive to open");
+    check((await evaluate("location.hash")).includes("guide=human") && (await evaluate("location.hash")).includes(`chapter=${deep.slug}`),
+      "v3: Deep dive opens the chapter's human proof");
+    await shot("24b-summary-deep-dive");
+  }
+  if (sum.crosswalk) {
+    await open("view=summary");
+    await until("document.querySelectorAll('[data-testid=remark-row]').length > 0", "the remark's milestones");
+    const rows = await evaluate("document.querySelectorAll('[data-testid=remark-row]').length");
+    check(rows === sum.crosswalk.milestones.length, `the remark panel lists its ${sum.crosswalk.milestones.length} milestones (${rows})`);
+    const panelErrors = await evaluate("document.querySelectorAll('[data-testid=remark-panel] .katex-error').length");
+    check(panelErrors === 0, "the milestones' formulas typeset without a KaTeX error");
+    const named = sum.crosswalk.milestones.find((m) => m.chapters.length > 0);
+    if (named) {
+      await evaluate(`document.querySelector('[data-testid=remark-row][data-n="${named.n}"]').scrollIntoView({ block: 'center' })`);
+      await sleep(150);
+      check(await click(`[data-testid=remark-row][data-n="${named.n}"] [data-testid=remark-chapter]`), `clicked milestone ${named.n}'s first chapter`);
+      const slug = sum.steps.find((s) => s.chapter === named.chapters[0])?.slug;
+      await until(`document.querySelector('[data-testid=chapter-guide]')?.dataset.slug === ${JSON.stringify(slug)}`, "the milestone's chapter to open");
+      check(true, `milestone ${named.n} opens chapter ${named.chapters[0]}`);
+      await shot("24c-summary-remark");
+    }
+    const noted = sum.steps.find((s) => (s.remark ?? []).length > 0 && s.has_proof);
+    const bare = sum.steps.find((s) => (s.remark ?? []).length === 0 && s.has_proof);
+    if (noted) {
+      await open(`view=summary&chapter=${noted.slug}&guide=human`);
+      await until("!!document.querySelector('[data-testid=human-proof]')", "the human proof of a chapter with milestones");
+      check(await evaluate("document.querySelectorAll('[data-testid=remark-strip-item]').length") === noted.remark.length,
+        `the human proof of chapter ${noted.chapter} shows where it sits in the remark`);
+    }
+    if (bare) {
+      await open(`view=summary&chapter=${bare.slug}&guide=human`);
+      await until("!!document.querySelector('[data-testid=human-proof]')", "the human proof of a chapter without milestones");
+      check(await evaluate("!document.querySelector('[data-testid=remark-strip]')"), `chapter ${bare.chapter} carries no milestone and shows no empty strip`);
+    }
+  }
+  const remarkLine = await evaluate("fetch('/api/summary/figures').then(r => r.json()).then(d => (d.remark && d.remark.text) || '')");
+  check(!/claude|anthropic|openai/i.test(remarkLine), "the main line's line from the remark names no assistant or company");
+  await open("view=summary");
+  await until(`document.querySelectorAll('[data-testid=summary-step]').length === ${sum.steps.length}`, "the summary again");
   const uses = sum.steps.find((s) => s.uses.length > 0);
   if (uses) {
     await evaluate(`document.querySelector('[data-testid=summary-step][data-step="${uses.step}"]').scrollIntoView({ block: 'center' })`);
     await sleep(150);
     check(await click(`[data-testid=summary-step][data-step="${uses.step}"] [data-testid=summary-uses]`), `clicked a 'Uses' chip of step ${uses.step}`);
     await until(`document.querySelector('[data-testid=summary-step][data-step="${uses.uses[0].chapter}"]')?.classList.contains('step-flash')`, "the used step to be shown");
+  }
+  // 6c) the main line and the summary's figures: the diagram of exact Lean paths, the √x ceiling and ζ in polar
+  // form, each figure moved by a live (unfrozen) control, the step thumbnails and the summary's own R3 verdict
+  if (sum.mainline?.graph) {
+    await open("view=summary");
+    await until("document.querySelectorAll('[data-testid=mainline-node]').length > 0", "the main line's diagram");
+    const nodes = await evaluate("document.querySelectorAll('[data-testid=mainline-node]').length");
+    check(nodes === sum.mainline.graph.anchors.length, `the main line draws its ${sum.mainline.graph.anchors.length} anchors (${nodes})`);
+    if (sum.mainline.text) {
+      if (sum.mainline.text.audit?.verdict) {
+        check(await evaluate("!!document.querySelector('[data-testid=mainline-audit]')"), `the main line shows R3's verdict (${sum.mainline.text.audit.verdict})`);
+      }
+      check(await evaluate("(document.querySelector('[data-testid=mainline-text]')?.textContent ?? '').length > 200"),
+        "the main line's text is on the page");
+    }
+    const figs = await evaluate("fetch('/api/summary/figures').then(r => r.json()).then(d => d.available)");
+    if (figs) {
+      await until("!!document.querySelector('[data-testid=fig-polar]') && !!document.querySelector('[data-testid=fig-ceiling]')", "the summary's figures");
+      await evaluate("document.querySelector('[data-testid=fig-polar]').scrollIntoView({ block: 'center' })");
+      const t0 = Number(await evaluate("document.querySelector('[data-testid=fig-polar]').dataset.t"));
+      check(await click("[data-testid=polar-play]"), "pressed ▶ on the ζ trace");
+      await sleep(1600);
+      const t1 = Number(await evaluate("document.querySelector('[data-testid=fig-polar]').dataset.t"));
+      check(Number.isFinite(t1) && t1 !== t0, `the ζ trace plays on the real clock (t ${t0} -> ${t1})`);
+      await until("Number(document.querySelector('[data-testid=fig-polar]').dataset.zerosPassed) >= 1", "the trace to pass its first zero", 25000);
+      check(true, "the ζ trace counts a zero once it passes the centre");
+      await evaluate(`(() => { const s = document.querySelector('[data-testid=polar-sigma]'); const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set; set.call(s, '2'); s.dispatchEvent(new Event('input', { bubbles: true })); return true; })()`);
+      await until("document.querySelector('[data-testid=fig-polar]').dataset.sigma === '0.6' && !!document.querySelector('[data-testid=polar-closest]')", "σ = 0.6 to show its closest approach");
+      check(/never 0/.test(await evaluate("document.querySelector('[data-testid=polar-closest]').textContent")), "off the line the trace never reaches 0");
+      await shot("26-summary-polar");
+      await evaluate("document.querySelector('[data-testid=fig-ceiling]').scrollIntoView({ block: 'center' })");
+      await evaluate(`(() => { const s = document.querySelector('[data-testid=ceiling-zeros]'); const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set; set.call(s, '4'); s.dispatchEvent(new Event('input', { bubbles: true })); return true; })()`);
+      await until("document.querySelector('[data-testid=fig-ceiling]').dataset.zeros === '30'", "the explicit formula to take 30 zeros");
+      check(true, "the explicit-formula slider moves the √x figure");
+      await shot("27-summary-ceiling");
+    }
+    const thumbs = await evaluate("document.querySelectorAll('[data-testid=step-figure]').length");
+    const withFig = sum.steps.filter((s) => s.figure).length;
+    check(thumbs === withFig, `every step with a figure shows its thumbnail (${thumbs} of ${withFig})`);
+    if (thumbs) {
+      check(await click("[data-testid=step-figure]"), "opened a step's figure");
+      await until("!!document.querySelector('[data-testid=step-lightbox]')", "the figure's lightbox");
+      await press("Escape", 27);
+      await until("!document.querySelector('[data-testid=step-lightbox]')", "Escape to close the lightbox");
+    }
+    if (sum.review?.verdict) check(await evaluate("!!document.querySelector('[data-testid=summary-review]')"), "the summary shows R3's verdict on itself");
+    check(await evaluate("document.querySelectorAll('[data-testid=rail-mainline]').length") === sum.mainline.graph.chapters_on_line.length,
+      "the step rail rings every chapter on the main line");
   }
   await open(`view=summary&chapter=${sum.steps[sum.steps.length - 1].slug}`);
   await until(`document.querySelector('[data-testid=summary-step][data-step="${sum.steps.length}"]')?.classList.contains('step-current')`, "a summary deep link to mark its step");
@@ -532,6 +636,8 @@ async function main() {
   await until(`document.querySelector('[data-testid=chapter-guide]')?.dataset.slug === ${JSON.stringify(last)}`, "cinema: the last chapter in the drawer");
   check(await evaluate("!document.querySelector('[data-testid=guide-view-switch], [data-testid=proof-view], [data-testid=human-proof], [data-testid=read-summary]')"),
     "cinema: the drawer reads as before (no proof tabs, no summary link)");
+  check(await evaluate("!document.querySelector('[data-testid=guide-remark], [data-testid=remark-strip], [data-testid=remark-panel], [data-testid=remark-badge]')"),
+    "cinema: nothing of the remark crosswalk is drawn");
 
   // 7) frame pacing (software GL here: an upper bound on trouble, not a prediction)
   const frames = await evaluate("new Promise((done) => { const t = []; const step = (now) => { t.push(now); if (t.length < 90) requestAnimationFrame(step); else { const d = t.slice(1).map((v, i) => v - t[i]).sort((a, b) => a - b); done({ median: d[Math.floor(d.length / 2)], p95: d[Math.floor(d.length * 0.95)] }); } }; requestAnimationFrame(step); })");

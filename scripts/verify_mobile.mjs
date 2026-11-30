@@ -519,6 +519,19 @@ async function main() {
                open: (() => { const b = __vm.box('[data-testid=summary-step-open]'); return b ? Math.round(b.h) : 0; })() }; })()`);
     check(cards.n === chapters.length && cards.inside === cards.n, `${name}: the summary shows ${cards.n} steps, all inside the screen`);
     if (dev.touch) check(cards.open >= 40, `${name}: a step's open target is ${cards.open} px tall`);
+    // book v3 and the remark crosswalk: the new blocks stay inside the screen, and their targets are tappable
+    const v3 = await evaluate(`(() => {
+      const inside = (sel) => [...document.querySelectorAll(sel)].map((el) => __vm.box(el)).filter((b) => b && b.w > 0)
+        .every((b) => b.x >= -1 && b.right <= innerWidth + 1);
+      const deep = __vm.box('[data-testid=step-deep-dive]');
+      return { keys: document.querySelectorAll('[data-testid=step-key]').length, panel: !!document.querySelector('[data-testid=remark-panel]'),
+               inside: inside('[data-testid=step-intuition]') && inside('[data-testid=remark-row]') && inside('[data-testid=summary-horizon]')
+                 && inside('[data-testid=summary-arc]'),
+               deep: deep ? Math.round(deep.h) : 0 }; })()`);
+    if (v3.keys || v3.panel) {
+      check(v3.inside, `${name}: the overview, the intuitions, the milestones and the horizon stay inside the screen`);
+      if (dev.touch && v3.deep) check(v3.deep >= 36, `${name}: Deep dive is ${v3.deep} px tall`);
+    }
     await shot(`${label}-${name}-summary`);
     const target = chapters[Math.min(2, chapters.length - 1)];
     await evaluate(`__vm.scrollTo('[data-testid=summary-step][data-step="${target.chapter}"]', 'center')`);
@@ -627,7 +640,10 @@ async function main() {
   // CSS ring, which a frozen clock does not stop, is still too)
   if (args["desktop-frames"]) {
     await send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
-    const frames = [["strip", "freeze=12.5"], ["wave", "freeze=12.5&mode=wave"], ["wheel", "view=wheel"], ["chapter", `freeze=12.5&chapter=${last}`], ["cinema", "cinema&freeze=12.5&tour=20.8"]];
+    // #cinema at five points of the 40 s tour, and its drawer on the last chapter (where the guide must read as before)
+    const frames = [["strip", "freeze=12.5"], ["wave", "freeze=12.5&mode=wave"], ["wheel", "view=wheel"], ["chapter", `freeze=12.5&chapter=${last}`], ["cinema", "cinema&freeze=12.5&tour=20.8"],
+      ["cinema-t4", "cinema&freeze=12.5&tour=4"], ["cinema-t12", "cinema&freeze=12.5&tour=12.5"], ["cinema-t30", "cinema&freeze=12.5&tour=30"], ["cinema-t39", "cinema&freeze=12.5&tour=39.5"],
+      ["cinema-drawer", `cinema&freeze=12.5&chapter=${last}`]];
     for (const [w, h] of [[1920, 1080], [1440, 900], [1280, 800]]) {
       await emulate({ width: w, height: h, dpr: 1, touch: false });
       for (const [what, hash] of frames) {
@@ -637,7 +653,7 @@ async function main() {
           await sleep(1200);
         } else {
           await ready();
-          if (what === "chapter") await until(`document.querySelector('[data-testid=chapter-guide]')?.dataset.slug === ${JSON.stringify(last)}`, "the chapter");
+          if (what === "chapter" || what === "cinema-drawer") await until(`document.querySelector('[data-testid=chapter-guide]')?.dataset.slug === ${JSON.stringify(last)}`, "the chapter");
           await sleep(500);
         }
         await shot(`${label}-desk-${w}x${h}-${what}`);

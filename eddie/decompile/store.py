@@ -11,7 +11,16 @@ gemma4 or ember, derived from the backend that answered):
   version that still passes today's checks, else in a preview the newest gemma4 one);
 * `proof_audits`: R3's rigor audit of one exact chapter version (joined by the version's content sha);
 * `proof_examples`: a worked example written for one exact chapter version;
-* `proof_summaries`: the 20-step summary, with the chapter versions it read.
+* `proof_summaries`: the 20-step summary, with the chapter versions it read;
+* `summary_audits`: R3's audit of one exact summary version (joined by the summary's content sha).
+
+The book's main line (the chain from the theta lifts to the Riemann hypothesis, across chapters) is
+stored as chapter 0 under the slug `main-line`: it is written, checked, audited and promoted exactly
+like a chapter, and the API shows it with the summary instead of in the chapter list.
+
+Which version is shown: Ember first, then gemma4, then mock; within a source the version whose newest
+R3 audit says the most (faithful, then needs_fix, then not yet audited, then unfaithful), and among
+those the newest that passes today's checks. A rewrite therefore never replaces a better-audited version.
 
 Triggers refuse a row whose source does not match its backend, ids and cost: an Ember row needs a
 real (non-mock) response id, a call id and a cost; a gemma4 row comes from the dgx lane at $0.
@@ -33,8 +42,10 @@ from typing import Any
 PROVIDERS = ("mock", "local", "ember")  # the lane column (local = the gateway's gemma4)
 SOURCES = ("mock", "gemma4", "ember")
 SOURCE_RANK = {"ember": 0, "gemma4": 1, "mock": 2}
-PRODUCT_TABLES = ("proof_chapters", "proof_audits", "proof_examples", "proof_summaries")
+PRODUCT_TABLES = ("proof_chapters", "proof_audits", "proof_examples", "proof_summaries", "summary_audits")
 VERDICTS = ("faithful", "needs_fix", "unfaithful")
+VERDICT_RANK = {"faithful": 3, "needs_fix": 2, None: 1, "unfaithful": 0}  # None: no passing audit yet
+MAINLINE_SLUG = "main-line"  # the book's main line, stored as chapter 0
 
 _CALL_COLUMNS = """
     source TEXT NOT NULL CHECK (source IN ('mock', 'gemma4', 'ember')),
@@ -139,6 +150,19 @@ CREATE TABLE IF NOT EXISTS proof_summaries (
     warnings TEXT NOT NULL DEFAULT '[]',
     stats TEXT NOT NULL DEFAULT '{{}}',{_CALL_COLUMNS}
 );
+CREATE TABLE IF NOT EXISTS summary_audits (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    summary_version INTEGER NOT NULL,
+    summary_sha TEXT NOT NULL,
+    round INTEGER NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('passing', 'failed')),
+    verdict TEXT CHECK (verdict IS NULL OR verdict IN ('faithful', 'needs_fix', 'unfaithful')),
+    notes_md TEXT NOT NULL,
+    items TEXT NOT NULL DEFAULT '[]',
+    problems TEXT NOT NULL DEFAULT '[]',
+    warnings TEXT NOT NULL DEFAULT '[]',{_CALL_COLUMNS}
+);
+CREATE INDEX IF NOT EXISTS summary_audits_sha ON summary_audits(summary_sha, status);
 """
 
 # Provenance, enforced by the database itself for every product table (new rows and updates).
@@ -209,6 +233,8 @@ def migrate(con: sqlite3.Connection) -> None:
         con.execute("ALTER TABLE proof_chapters ADD COLUMN checks_fingerprint TEXT")
     if "statements_only" not in _columns(con, "proof_bundles"):
         con.execute("ALTER TABLE proof_bundles ADD COLUMN statements_only INTEGER NOT NULL DEFAULT 0")
+    if "horizon_md" not in _columns(con, "proof_summaries"):  # book v3: what the archive formalizes along the way
+        con.execute("ALTER TABLE proof_summaries ADD COLUMN horizon_md TEXT NOT NULL DEFAULT ''")
     for table in PRODUCT_TABLES:
         con.execute(f"CREATE UNIQUE INDEX IF NOT EXISTS {table}_call ON {table}(call_id) WHERE call_id IS NOT NULL")
         for statement in _triggers(table):
@@ -410,10 +436,26 @@ def has_table(con: sqlite3.Connection, schema: str, table: str) -> bool:
         return False
 
 
-def _shown(con: sqlite3.Connection, schema: str, where: str, args: tuple, source: str | None) -> dict[str, dict[str, Any]]:
-    """slug -> the version shown: Ember first, then gemma4, then mock; within a source the newest that
-    passes today's checks (`passes_today`). A promoted row (statements-only bundle) carries the verdict frozen
-    on the host and is trusted as is: rechecking it against a reduced bundle would decide nothing."""
+def verdicts_for(con: sqlite3.Connection, schema: str, shas: set[str], table: str = "proof_audits",
+                 column: str = "chapter_sha") -> dict[str, str | None]:
+    """sha -> the verdict of its newest passing audit (absent when it has none)."""
+    if not shas or not has_table(con, schema, table):
+        return {}
+    out: dict[str, str | None] = {}
+    marks = ",".join("?" for _ in shas)
+    for sha, verdict in con.execute(f"SELECT {column}, verdict FROM {schema}.{table} WHERE status = 'passing' AND "
+                                    f"{column} IN ({marks}) ORDER BY id", tuple(sorted(shas))):
+        out[sha] = verdict  # ordered by id: the newest audit of a version has the last word
+    return out
+
+
+def _shown(con: sqlite3.Connection, schema: str, where: str, args: tuple, source: str | None, *,
+           by_verdict: bool = True) -> dict[str, dict[str, Any]]:
+    """slug -> the version shown: Ember first, then gemma4, then mock; within a source the version whose
+    newest R3 audit says the most (faithful, needs_fix, not audited, unfaithful), then the newest, the first
+    of these that passes today's checks (`passes_today`). `by_verdict=False` skips the audits: the newest
+    passing version, which is what a run audits next. A promoted row (statements-only bundle) carries the
+    verdict frozen on the host and is trusted as is: rechecking it against a reduced bundle would decide nothing."""
     if not has_table(con, schema, "proof_chapters"):
         return {}
     cols = _columns_in(con, schema, "proof_chapters")
@@ -428,9 +470,15 @@ def _shown(con: sqlite3.Connection, schema: str, where: str, args: tuple, source
         f"JOIN {schema}.proof_bundles b ON b.sha256 = c.bundle_sha256 WHERE c.status IN ('passing', 'failed') AND "
         f"length(c.proof_md) > 0 AND {where}{extra}",
         args + ((source,) if extra else ())).fetchall()
+    shas = {r["id"]: version_sha(r["headline"], r["proof_md"], r["bundle_sha256"]) for r in rows}
+    verdicts = verdicts_for(con, schema, set(shas.values())) if by_verdict else {}
+
+    def rank(r: sqlite3.Row) -> tuple:
+        v = VERDICT_RANK.get(verdicts.get(shas[r["id"]]), 1)
+        return (r["pillar_slug"], SOURCE_RANK.get(r["source"], 9), -v, -r["version"])
+
     best: dict[str, dict[str, Any]] = {}
-    ordered = sorted(rows, key=lambda r: (r["pillar_slug"], SOURCE_RANK.get(r["source"], 9), -r["version"]))
-    for r in ordered:
+    for r in sorted(rows, key=rank):
         slug = r["pillar_slug"]
         if slug in best:
             continue
@@ -453,6 +501,22 @@ def latest_passing(con: sqlite3.Connection, slug: str, schema: str = "main", *, 
         return None
 
 
+def newest_passing(con: sqlite3.Connection, slug: str, schema: str = "main", *, source: str | None = None) -> dict[str, Any] | None:
+    """The newest version that passes today's checks, whatever its audits say: the candidate a run audits
+    next (it is shown only once an audit ranks it at least as high as the version shown now)."""
+    try:
+        return _shown(con, schema, "c.pillar_slug = ?", (slug,), source, by_verdict=False).get(slug)
+    except sqlite3.OperationalError:
+        return None
+
+
+def version_row(con: sqlite3.Connection, row_id: int, schema: str = "main") -> dict[str, Any] | None:
+    """One chapter version with its bundle, shaped like `latest_passing`'s rows."""
+    r = con.execute(f"SELECT c.*, b.bundle_json FROM {schema}.proof_chapters c JOIN {schema}.proof_bundles b "
+                    "ON b.sha256 = c.bundle_sha256 WHERE c.id = ?", (row_id,)).fetchone()
+    return dict(r) if r else None
+
+
 def shown_versions(con: sqlite3.Connection, schema: str = "main", *, source: str | None = None) -> dict[str, dict[str, Any]]:
     try:
         return _shown(con, schema, "1", (), source)
@@ -469,7 +533,8 @@ def row_sha(row: dict[str, Any]) -> str:
 
 
 def audit_for(con: sqlite3.Connection, schema: str, sha: str, source: str | None = None) -> dict[str, Any] | None:
-    """The newest passing audit of exactly this chapter version (the re-audit wins over the first)."""
+    """The newest passing audit of exactly this chapter version: a later review (a second opinion at a higher
+    effort, say) has the last word, whatever its round."""
     if not has_table(con, schema, "proof_audits"):
         return None
     sql = f"SELECT * FROM {schema}.proof_audits WHERE chapter_sha = ? AND status = 'passing'"
@@ -477,7 +542,44 @@ def audit_for(con: sqlite3.Connection, schema: str, sha: str, source: str | None
     if source:
         sql += " AND source = ?"
         args += (source,)
-    r = con.execute(sql + " ORDER BY round DESC, id DESC LIMIT 1", args).fetchone()
+    r = con.execute(sql + " ORDER BY id DESC LIMIT 1", args).fetchone()
+    return dict(r) if r else None
+
+
+def audit_effort(row: dict[str, Any]) -> str:
+    """The reasoning effort an audit ran at, from its step key (keys before xhigh existed name none: high)."""
+    m = re.search(r":e=(\w+)", row.get("step_key") or "")
+    return m.group(1) if m else "high"
+
+
+EFFORT_RANK = {"high": 0, "xhigh": 1, "max": 2}
+
+
+def summary_sha(row: dict[str, Any]) -> str:
+    """A summary version's identity by content: what its R3 audit is keyed on. The book-v3 horizon counts only
+    when there is one, so every earlier summary keeps the sha its audits were stored under."""
+    steps = row.get("steps")
+    steps = steps if isinstance(steps, str) else json.dumps(steps, ensure_ascii=False)
+    h = hashlib.sha256()
+    parts = [row.get("title") or "", row.get("arc_md") or "", steps or "[]", row.get("outlook_md") or ""]
+    if row.get("horizon_md"):
+        parts.append(row["horizon_md"])
+    for part in parts:
+        h.update(part.encode("utf-8"))
+        h.update(b"\0")
+    return h.hexdigest()
+
+
+def summary_audit_for(con: sqlite3.Connection, schema: str, sha: str, source: str | None = None) -> dict[str, Any] | None:
+    """The newest passing R3 audit of exactly this summary version."""
+    if not has_table(con, schema, "summary_audits"):
+        return None
+    sql = f"SELECT * FROM {schema}.summary_audits WHERE summary_sha = ? AND status = 'passing'"
+    args: tuple = (sha,)
+    if source:
+        sql += " AND source = ?"
+        args += (source,)
+    r = con.execute(sql + " ORDER BY id DESC LIMIT 1", args).fetchone()
     return dict(r) if r else None
 
 
@@ -494,7 +596,8 @@ def example_for(con: sqlite3.Connection, schema: str, sha: str, source: str | No
 
 
 def latest_summary(con: sqlite3.Connection, schema: str = "main", *, source: str | None = None) -> dict[str, Any] | None:
-    """The newest passing summary, Ember first."""
+    """The summary shown: Ember first; then the one whose newest R3 audit says the most (as for chapters);
+    then the newest passing one."""
     if not has_table(con, schema, "proof_summaries"):
         return None
     sql = f"SELECT * FROM {schema}.proof_summaries WHERE status = 'passing'"
@@ -502,7 +605,10 @@ def latest_summary(con: sqlite3.Connection, schema: str = "main", *, source: str
     if source:
         sql += " AND source = ?"
         args = (source,)
-    rows = con.execute(sql, args).fetchall()
+    rows = [dict(r) for r in con.execute(sql, args).fetchall()]
     if not rows:
         return None
-    return dict(sorted(rows, key=lambda r: (SOURCE_RANK.get(r["source"], 9), -r["version"]))[0])
+    shas = {r["id"]: summary_sha(r) for r in rows}
+    verdicts = verdicts_for(con, schema, set(shas.values()), table="summary_audits", column="summary_sha")
+    return sorted(rows, key=lambda r: (SOURCE_RANK.get(r["source"], 9), -VERDICT_RANK.get(verdicts.get(shas[r["id"]]), 1),
+                                       -r["version"]))[0]

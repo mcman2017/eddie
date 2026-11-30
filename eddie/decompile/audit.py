@@ -50,11 +50,19 @@ Rules:
 - Never mention counts of declarations or modules, percentages or other graph statistics, the software, any model or company."""
 
 
-def instructions() -> str:
-    return INSTRUCTIONS
+AUDIT_V3 = "ra2"  # book v3: the same audit, plus the chapter's claims about the author's remark
+REMARK_RULE = """- the source's THE AUTHOR'S REMARK section, when there is one: every milestone of the note the chapter names must be listed there, worded by its status (exact: "states"; named: "is the archive's version of"; related: "is related to"), and every caution heeded; nothing from the note may be presented as a statement of the Lean. Flag a slip as a step bullet, for example "- Step Goal needs_fix: …";"""
+INSTRUCTIONS_V3 = INSTRUCTIONS.replace(f"{MARKER} {AUDIT_VERSION} · audit", f"{MARKER} {AUDIT_V3} · audit").replace(
+    "- whether an implication is presented as an equivalence,", REMARK_RULE + "\n- whether an implication is presented as an equivalence,")
 
 
-def fingerprint() -> str:
+def instructions(*, remark: bool = False) -> str:
+    return INSTRUCTIONS_V3 if remark else INSTRUCTIONS
+
+
+def fingerprint(*, remark: bool = False) -> str:
+    if remark:
+        return hashlib.sha256(f"{AUDIT_V3}\0{INSTRUCTIONS_V3}".encode()).hexdigest()[:10]
     return hashlib.sha256(f"{AUDIT_VERSION}\0{INSTRUCTIONS}".encode()).hexdigest()[:10]
 
 
@@ -142,14 +150,26 @@ def fix_problems(items: list[dict[str, Any]]) -> list[str]:
 REPLY_PROBLEMS = re.compile(r"^(?:the reply was cut off|the prompt \(|no VERDICT)")
 
 
-def reread(row: dict[str, Any], bundle: Bundle) -> AuditDoc | None:
+def untag_outside(text: str, bundle: Bundle, exists: Any) -> tuple[str, list[str]]:
+    """Tags naming real archive declarations that this chapter's source does not quote become plain `code` names,
+    as in a chapter (the reader could not open them); a tag naming nothing in the archive stays, for the check."""
+    from eddie.decompile.tags import untag_unquoted
+
+    out, n = untag_unquoted(text, bundle.names, exists)
+    return out, ([f"{n} tags named declarations outside this chapter's source; they are plain names now"] if n else [])
+
+
+def reread(row: dict[str, Any], bundle: Bundle, exists: Any = None) -> AuditDoc | None:
     """A stored failed audit, read again with today's parser and checks: its notes are unchanged (the model's
-    words), only what Eddie derived from them is recomputed. None unless it passes now and failed only on rules."""
+    words), only what Eddie derived from them is recomputed (a tag outside the source becomes a plain name, when
+    `exists` says it names a real declaration). None unless it passes now and failed only on rules."""
     import json
 
     problems = json.loads(row["problems"]) if isinstance(row["problems"], str) else row["problems"]
     if row.get("verdict") is None or any(REPLY_PROBLEMS.match(p) for p in problems):
         return None
-    doc = parse_audit(f"VERDICT: {row['verdict']}\n\n{row['notes_md']}")
+    notes, warnings = untag_outside(row["notes_md"], bundle, exists) if exists else (row["notes_md"], [])
+    doc = parse_audit(f"VERDICT: {row['verdict']}\n\n{notes}")
+    doc.warnings += warnings
     check_audit(doc, bundle)
     return None if doc.problems else doc
