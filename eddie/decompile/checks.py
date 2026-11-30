@@ -322,6 +322,16 @@ class CheckReport:
         return not self.problems
 
 
+STATUS_RANK = {"exact": 0, "named": 1, "related": 2}
+
+
+def overclaims(said: str, best: str) -> bool:
+    """Whether a clause claims more than the strongest anchor allows: "states" needs an exact anchor, "the archive's
+    version" a named or exact one; a weaker word than the best is always honest (one anchor may be named where
+    another is exact)."""
+    return STATUS_RANK.get(said, 2) < STATUS_RANK.get(best, 2)
+
+
 def milestone_wording(md: str) -> list[tuple[int, str]]:
     """(milestone, the status its clause claims) for each milestone named with a status word in the same clause: the
     clause is the text between the nearest delimiters (, ; . : and the start or end) around the mention."""
@@ -507,9 +517,9 @@ def check_doc(doc: ProofDoc, bundle: Bundle, *, katex: KatexChecker | None, requ
             rep.problems.append(f"{hit.group(0)!r} comes from the note's other pages: the book never repeats them")
         here = {m["n"]: m["status"] for m in bundle.remark.get("milestones") or []}
         for n, said in milestone_wording(md):
-            if n in here and said != here[n]:
-                rep.problems.append(f"milestone {n} is worded as {said}, but this chapter's Lean is {here[n]} for it: say "
-                                    f"\"{WORDING[here[n]]}\"")
+            if n in here and overclaims(said, here[n]):
+                rep.problems.append(f"milestone {n} is worded as {said}, but this chapter's Lean is at most {here[n]} for "
+                                    f"it: say \"{WORDING[here[n]]}\"")
     if any(TRIVIAL_LEAN.search(x) for x in texts.values()):
         for block in blocks(md):
             if TRIVIAL_WRONG.search(prose_text(block)) or any(TRIVIAL_WRONG.search(s.text) for s in split_math(block)

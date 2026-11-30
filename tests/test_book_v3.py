@@ -299,3 +299,7 @@ def test_a_v3_chapter_words_each_milestone_by_this_chapters_status():
     bad = good.replace("is the archive's version of milestone 9", "states milestone 9")
     assert any("milestone 9 is worded as exact" in p for p in check_doc(parse_reply(bad), b, katex=None,
                                                                          require_katex=False).problems)
+    # a weaker word than the best anchor is honest: chapter 19 calls a named anchor of an exact milestone the
+    # archive's version of it
+    b.remark["milestones"][0]["status"] = "exact"
+    assert not any("worded" in p for p in check_doc(parse_reply(good), b, katex=None, require_katex=False).problems)

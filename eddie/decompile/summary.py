@@ -24,6 +24,7 @@ from eddie.decompile.checks import (
     WORDING,
     KatexChecker,
     milestone_wording,
+    overclaims,
 )
 from eddie.decompile.checks import HYPOTHESIS_WORDS as CHAPTER_HYPOTHESES
 from eddie.decompile.latex import blocks, excerpt, math_segments, prose_text, split_math
@@ -461,9 +462,9 @@ def check_v3(doc: SummaryDoc, inputs: list[StepInput], remark: dict[str, Any] | 
                 doc.problems.append(f"step {k} names milestone {n}, which chapter {s['chapter']} does not carry")
         here = (remark or {}).get("status_here", {}).get(s["chapter"], {})
         for n, said in milestone_wording(f"{it}\n{s['text_md']}"):
-            if n in here and said != here[n]:
-                doc.problems.append(f"step {k} words milestone {n} as {said}, but chapter {s['chapter']}'s Lean is {here[n]} "
-                                    f"for it: say \"{WORDING[here[n]]}\"")
+            if n in here and overclaims(said, here[n]):
+                doc.problems.append(f"step {k} words milestone {n} as {said}, but chapter {s['chapter']}'s Lean is at most "
+                                    f"{here[n]} for it: say \"{WORDING[here[n]]}\"")
     for label, md, (lo, hi) in ((OVERVIEW, doc.arc_md, OVERVIEW_WORDS), (HORIZON, doc.horizon_md, HORIZON_WORDS)):
         w = _words(md)
         if md and not lo <= w <= hi:
