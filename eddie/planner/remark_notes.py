@@ -201,16 +201,17 @@ ANCHORS: tuple[RemarkAnchor, ...] = (
     RemarkAnchor(8, 16, "GlobalTheory.howeDualityReal_holds", "named", "Howe duality at the real places"),
     # 9: Chowla–Selberg, Weyl, Siegel mass
     RemarkAnchor(9, 10, "GlobalTheory.chowla_selberg_eta", "exact",
-                 "the Chowla–Selberg formula: (1/h)Σ_c log(4π Im τ_c |η(τ_c)|⁴) = γ + log(2π/√d) − L′(1, χ)/L(1, χ)"),
+                 "the Chowla–Selberg formula, for discriminant −d with d > 4: (1/h)Σ_c log(4π Im τ_c |η(τ_c)|⁴) = "
+                 "γ + log(2π/√d) − L′(1, χ)/L(1, χ)"),
     RemarkAnchor(9, 10, "GlobalTheory.chowla_selberg_discriminant", "exact",
-                 "the Chowla–Selberg formula in terms of the discriminant g₂³ − 27g₃² of the CM lattices"),
+                 "the Chowla–Selberg formula in terms of the discriminant g₂³ − 27g₃² of the CM lattices (d > 4)"),
     RemarkAnchor(9, 16, "GlobalTheory.T.classMean_log_norm_disc_chowlaSelberg", "named",
                  "the class mean of the log norm discriminant, by Chowla–Selberg"),
     RemarkAnchor(9, 18, "GlobalTheory.T.chowla_selberg_period", "named", "a CM period, by Chowla–Selberg"),
     RemarkAnchor(9, 11, "GlobalTheory.T.mean_log_period_conjugates_eq_chowlaSelberg", "named",
                  "the mean log period over conjugates equals the Chowla–Selberg value"),
     RemarkAnchor(9, 19, "GlobalTheory.WeylDimU.weyl_dimension", "exact",
-                 "the Weyl dimension formula for U(k): dimension = Vandermonde(u)/∏_{i<k} i!"),
+                 "the Weyl dimension formula for U(k), for a Harish-Chandra parameter u: dimension = Vandermonde(u)/∏_{i<k} i!"),
     RemarkAnchor(9, 19, "GlobalTheory.T.termPairCountBound_of_siegelMassRatios", "named",
                  "a pair-count bound from Siegel mass ratios"),
     RemarkAnchor(9, 18, "GlobalTheory.T.local_mass_formula", "named", "a local mass formula"),
@@ -239,8 +240,8 @@ ANCHORS: tuple[RemarkAnchor, ...] = (
                  "uniqueness of the Haar measure for comparing Bessel periods"),
     # 13: the slope inequality
     RemarkAnchor(13, 3, "Formalism.F.SlopeInequality", "exact",
-                 "the slope inequality for Euclidean lattices: an injective φ with ‖φ(x)‖ ≤ C‖x‖ gives "
-                 "slope(L) ≤ μ_max(M) + log C"),
+                 "the slope inequality for Euclidean lattices: for discrete L ≠ 0 and M, an injective φ with ‖φ(x)‖ ≤ C‖x‖ "
+                 "gives slope(L) ≤ μ_max(M) + log C"),
     RemarkAnchor(13, 3, "Formalism.HN.slope_inequality_general", "named",
                  "the slope inequality, proved through Harder–Narasimhan filtrations of lattices"),
     RemarkAnchor(13, 6, "Formalism.L2.GlobalTheoryTheory.TraceIntegrality.slope_inequality_family_four", "named",
@@ -292,7 +293,7 @@ ANCHORS: tuple[RemarkAnchor, ...] = (
 )
 
 # Chapters given a worked example because of an exact anchor whose numbers Eddie computes (facts.py).
-EXAMPLES: tuple[int, ...] = (10,)  # chowla_selberg_eta, checked for d = 3, 4, 7
+EXAMPLES: tuple[int, ...] = (10,)  # chowla_selberg_eta, checked for d = 7, 11, 19
 
 # False friends: words a chapter's Lean shares with a milestone that it does not mean. Given to the writer and R3.
 CAUTIONS: dict[int, tuple[str, ...]] = {

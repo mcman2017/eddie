@@ -139,9 +139,22 @@ def _kronecker(d: int, n: int) -> int:
     return res if m == 1 else 0
 
 
+def _l_values(d: int):
+    """L(1, chi) and L'(1, chi) for chi = (-d/.), in closed form: from the Laurent expansions of the Hurwitz zeta at
+    s = 1, zeta(1 + e, x) = 1/e - digamma(x) - gamma_1(x) e + ..., the poles cancel in the character sum (fast and
+    exact, where mpmath's numerical derivative at s = 1 takes minutes)."""
+    import mpmath as mp
+
+    chi = [_kronecker(-d, a) for a in range(d)]
+    s0 = mp.fsum(chi[a] * -mp.digamma(mp.mpf(a) / d) for a in range(1, d) if chi[a])
+    s1 = mp.fsum(chi[a] * mp.stieltjes(1, mp.mpf(a) / d) for a in range(1, d) if chi[a])
+    lval = s0 / d
+    return lval, -s1 / d - mp.log(d) * lval
+
+
 def chowla_selberg_rows() -> list[Fact]:
-    """Both sides of the Chowla–Selberg formula, as `GlobalTheory.chowla_selberg_eta` states it, for the three
-    imaginary quadratic fields of class number one with d = 4, 3, 7 (one ideal class, one CM point tau):
+    """Both sides of the Chowla–Selberg formula, as `GlobalTheory.chowla_selberg_eta` states it (for discriminant -d
+    with d > 4), for three imaginary quadratic fields of class number one (one ideal class, one CM point tau):
     log(4 pi Im(tau) |eta(tau)|^4) = gamma + log(2 pi / sqrt(d)) - L'(1, chi) / L(1, chi). The table refuses to exist
     if the two sides differ."""
     import mpmath as mp
@@ -153,20 +166,18 @@ def chowla_selberg_rows() -> list[Fact]:
         return mp.exp(2j * mp.pi * tau / 24) * mp.qp(q)
 
     rows = [Fact("Euler–Mascheroni constant gamma", _fmt(mp.euler))]
-    for d, field, label, tau in ((4, "Q(i)", "i", mp.mpc(0, 1)),
-                                 (3, "Q(sqrt(-3))", "(1 + i sqrt(3))/2", mp.mpc(0.5, mp.sqrt(3) / 2)),
-                                 (7, "Q(sqrt(-7))", "(1 + i sqrt(7))/2", mp.mpc(0.5, mp.sqrt(7) / 2))):
-        chi = [_kronecker(-d, n) for n in range(d)]
-        lval, dval = mp.dirichlet(1, chi), mp.dirichlet(1, chi, 1)
+    for d in (7, 11, 19):
+        tau = mp.mpc(0.5, mp.sqrt(d) / 2)
+        lval, dval = _l_values(d)
         e = abs(eta(tau))
         lhs = mp.log(4 * mp.pi * tau.imag * e ** 4)
         rhs = mp.euler + mp.log(2 * mp.pi / mp.sqrt(d)) - dval / lval
         if abs(lhs - rhs) > mp.mpf(10) ** -20:
             raise RuntimeError(f"Chowla–Selberg fails numerically for d = {d}: the table cannot be trusted")
-        k = f"Chowla–Selberg, K = {field}, d = {d} (class number 1)"
+        k = f"Chowla–Selberg, K = Q(sqrt(-{d})), d = {d} > 4 (class number 1)"
         rows += [
             Fact(f"{k}: chi(n) = (-{d}/n) for n = 1, ..., {d}", ", ".join(str(_kronecker(-d, n)) for n in range(1, d + 1))),
-            Fact(f"{k}: CM point tau = {label}, Im(tau)", _fmt(tau.imag)),
+            Fact(f"{k}: CM point tau = (1 + i sqrt({d}))/2, Im(tau)", _fmt(tau.imag)),
             Fact(f"{k}: |eta(tau)|", _fmt(e)),
             Fact(f"{k}: L(1, chi)", _fmt(lval)),
             Fact(f"{k}: L'(1, chi) / L(1, chi)", _fmt(dval / lval)),
