@@ -18,6 +18,7 @@ budgeted before anyone spends a cent.
 from __future__ import annotations
 
 import hashlib
+import json
 import sqlite3
 import statistics
 from dataclasses import dataclass, field
@@ -543,7 +544,14 @@ def forecast_products(settings: Settings, *, provider: str, chapters: tuple[int,
         mainline_file,
         remark_file,
     )
-    from eddie.decompile.store import EFFORT_RANK, audit_effort, audit_for, latest_passing, row_sha
+    from eddie.decompile.store import (
+        EFFORT_RANK,
+        audit_effort,
+        audit_for,
+        latest_passing,
+        newest_passing,
+        row_sha,
+    )
     from eddie.pipeline.orchestrator import phase_spend_nano
     from eddie.planner.mainline import load_mainline
     from eddie.planner.remark_crosswalk import chapter_entry, load_crosswalk, names_entry
@@ -662,7 +670,17 @@ def forecast_products(settings: Settings, *, provider: str, chapters: tuple[int,
                     bound = bounds["refine_bound"] if (k > 1 or v2) else bounds["draft_bound"]
                     rows["chapters"].add(_call(b.chapter, "chapter", bound, max_out, est.ratio, out_e, out_h))
             sha = row_sha(shown) if shown else None
-            if "audit" in products:
+            if "audit" in products and v3 and "chapters" not in products:
+                # book v3 reviews only its own revisions: the newest passing one, as the run picks it (`candidate`);
+                # an older version keeps the audit it has, and no second opinion is paid for
+                cand = newest_passing(shown_con, b.slug, source=provider) if shown_con is not None else None
+                cstats = (cand or {}).get("stats") or "{}"
+                cstats = json.loads(cstats) if isinstance(cstats, str) else cstats
+                if cand is not None and cstats.get("remark"):
+                    audit_rows(b, new_version=False, shown=cand, second=False)
+                elif cand is not None:
+                    rows["audit"].reusable += 1
+            elif "audit" in products:
                 new_version = "chapters" in products and not (shown is not None and f"proof_audits:{sha}" in shas
                                                               and not v2)
                 audit_rows(b, new_version=new_version or (v3 and "chapters" in products), shown=shown,

@@ -242,6 +242,36 @@ def test_book_v3_revises_every_chapter_for_readers_and_writes_the_new_summary(wo
     assert run(settings, v3, log=quiet).calls == 0 and run(settings, summ, log=quiet).calls == 0  # nothing sent twice
 
 
+def test_a_book_v3_audit_forecast_prices_the_revisions_the_run_reviews(world, tmp_path):  # noqa: F811 (the fixture, from test_decompile_products)
+    """`--products audit` in book v3 reviews each chapter's newest passing revision, never the version shown nor a
+    second opinion of an older one: the forecast prices exactly those calls, and nothing once they are reviewed."""
+    from eddie.decompile.estimate import forecast_products
+
+    data, facts = world
+    _write_test_mainline(data)
+    _write_test_crosswalk(data)
+    settings = settings_for(load_settings(), "mock")
+    db = tmp_path / "preview.sqlite"
+    assert run(settings, opts_for(db, "mock", passes=1, products=ALL), log=quiet).stopped is None
+
+    def v3(*products: str) -> RunOptions:
+        return RunOptions(phase="book-v3", concurrency=1, db=db, provider="mock", katex=KATEX, passes=1, r3_fix=1,
+                          r3_effort="xhigh", products=products)
+
+    def audits() -> tuple[int, int]:
+        fc = forecast_products(settings, provider="mock", chapters=None, passes=1, products=("audit",), r3_fix=1,
+                               db=db, cap_nano=10**12, phase="book-v3", r3_effort="xhigh")
+        row = next(r for r in fc.rows if r.product == "audit")
+        return row.calls, row.reusable
+
+    assert audits() == (0, len(facts))  # no revision yet: every version keeps the audit it has, at no cost
+    assert run(settings, v3("chapters"), log=quiet).stopped is None
+    assert audits() == (len(facts), 0)  # each revision waits for its audit
+    done = run(settings, v3("audit"), log=quiet)
+    assert done.stopped is None and done.calls == len(facts)
+    assert audits() == (0, len(facts))
+
+
 def test_book_v3_needs_the_crosswalk(world, tmp_path):  # noqa: F811 (the fixture, from test_decompile_products)
     data, facts = world
     _write_test_mainline(data)
