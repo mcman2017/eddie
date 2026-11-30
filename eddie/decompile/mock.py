@@ -103,11 +103,20 @@ def _summary(text: str) -> str:
         f"\n\n## Where the reduction leads\n\n{outlook}"
 
 
+def _summary_audit(text: str) -> str:
+    steps = sorted({int(n) for n in re.findall(r"^## Step (\d+)", text, re.M)}) or [1]
+    bullets = "\n".join(f"- Step {k} faithful: [mock] the step was read against its chapter's material." for k in steps)
+    return (f"VERDICT: faithful\n\n## Notes\n\n{bullets}\n- Arc faithful: [mock] read against the main line.\n"
+            "- Outlook faithful: [mock] read against the final theorems.")
+
+
 def respond(body: dict[str, Any]) -> str:
     text = _user_text(body)
     marker = (body.get("instructions") or "").split(" ", 1)[0]
     if marker == "EDDIE-DECOMPILE-AUDIT":
         return _audit(text)
+    if marker == "EDDIE-DECOMPILE-SUMMARY-AUDIT":
+        return _summary_audit(text)
     if marker == "EDDIE-DECOMPILE-EXAMPLE":
         out = _example(text)
         return ("## Review\n\n- [mock] checked.\n\n" + out) if "· refine" in (body.get("instructions") or "") else out

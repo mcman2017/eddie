@@ -23,6 +23,8 @@ if TYPE_CHECKING:
     from eddie.api.explorer import ExplorerData
 
 LANDSCAPE_HINT = "landscape not built: run `uv run python -m eddie.cli build-landscape`"
+# figures drawn for the 20-step summary are shown there only (never in a chapter drawer, so #cinema cannot change)
+NOT_SUMMARY = "COALESCE(w.origin, '') NOT LIKE 'summary:%'"
 LIST_KEYS = ("pillar_id", "slug", "title", "category", "tier", "tier_label", "chapter", "chapters", "modules", "decls", "live",
              "dead", "ref_in", "ref_out", "net", "max_dom_share", "remark_steps", "prev", "next")
 
@@ -131,7 +133,8 @@ def register(router: APIRouter, data: ExplorerData) -> None:
             if data.has_artifacts():
                 witnessed = dict(con.execute(
                     "SELECT m.pillar_id, COUNT(*) FROM art.witnesses w JOIN idx.decls d ON d.full_name = w.decl_full_name "
-                    "JOIN decl_metrics m ON m.decl_id = d.id WHERE w.status = 'verified' GROUP BY m.pillar_id").fetchall())
+                    "JOIN decl_metrics m ON m.decl_id = d.id WHERE w.status = 'verified' AND "
+                    f"{NOT_SUMMARY} GROUP BY m.pillar_id").fetchall())
         out = []
         for f in rows:
             text = written.get(f["slug"])
@@ -177,7 +180,8 @@ def register(router: APIRouter, data: ExplorerData) -> None:
             if data.has_artifacts():
                 out["witnesses"] = [witness_json(w) for w in con.execute(
                     "SELECT w.*, d.id AS decl_id FROM art.witnesses w JOIN idx.decls d ON d.full_name = w.decl_full_name "
-                    "JOIN decl_metrics m ON m.decl_id = d.id WHERE m.pillar_id = ? ORDER BY w.id", (f["pillar_id"],))]
+                    f"JOIN decl_metrics m ON m.decl_id = d.id WHERE m.pillar_id = ? AND {NOT_SUMMARY} ORDER BY w.id",
+                    (f["pillar_id"],))]
                 ids = [w["id"] for w in out["witnesses"]]
                 if ids:
                     marks = ", ".join("?" for _ in ids)

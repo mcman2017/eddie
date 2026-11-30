@@ -17,6 +17,7 @@ budgeted before anyone spends a cent.
 
 from __future__ import annotations
 
+import hashlib
 import sqlite3
 import statistics
 from dataclasses import dataclass, field
@@ -410,6 +411,7 @@ class ProductForecast:
     committed_nano: int | None
     lifetime_headroom_nano: int | None
     daily_headroom_nano: int | None
+    phase: str = "decompile"
 
     @property
     def expected_nano(self) -> int:
@@ -449,11 +451,11 @@ class ProductForecast:
     def refusal(self) -> str | None:
         if self.expected_with_retries_nano > self.remaining_nano:
             return (f"the expected cost {usd(self.expected_with_retries_nano)} (with the retry allowance) exceeds what "
-                    f"the decompile phase has left ({usd(self.remaining_nano)})")
+                    f"the {self.phase} phase has left ({usd(self.remaining_nano)})")
         hold, product = self.largest_hold
         if hold > self.remaining_nano:
             return (f"the largest call ({product}) holds {usd(hold)} while it runs (its input upper bound at max_output), "
-                    f"more than the {usd(self.remaining_nano)} the decompile phase has left, so the governor would "
+                    f"more than the {usd(self.remaining_nano)} the {self.phase} phase has left, so the governor would "
                     "refuse it")
         return None
 
@@ -503,68 +505,144 @@ def _done_steps(db: Path | None, source: str) -> tuple[set[str], set[str]]:
         con.close()
 
 
+XHIGH = (1.6, 2.2)  # R3 reasoning at xhigh against high: expected and high factors (until the ledger has measured it)
+SECOND_OPINION = (0.3, 0.6, 1.0)  # book v2: the version shown is still the old one and gets its own second opinion
+
+
+def _round_shares(first: tuple[float, float, float], rounds: int) -> list[tuple[float, float, float]]:
+    """The weight of fix round 1..rounds when the first is taken with weight `first`: each later round is taken
+    only after the round before it did not end faithful (half as likely expected, 0.7 as likely high, always worst)."""
+    out, w = [], first
+    for _ in range(rounds):
+        out.append(w)
+        w = (w[0] * 0.5, w[1] * 0.7, 1.0)
+    return out
+
+
 def forecast_products(settings: Settings, *, provider: str, chapters: tuple[int, ...] | None, passes: int,
                       products: tuple[str, ...], r3_fix: int, db: Path | None, cap_nano: int,
-                      profile: str | None = None) -> ProductForecast:
+                      profile: str | None = None, phase: str = "decompile", r3_effort: str = "high") -> ProductForecast:
     """What a decompile run would send and cost, product by product, computed before any call ($0)."""
     from eddie.decompile import audit as audit_mod
     from eddie.decompile import example as example_mod
     from eddie.decompile import summary as summary_mod
+    from eddie.decompile import summary_audit as summary_audit_mod
+    from eddie.decompile.bundle import MAINLINE_SLUG, build_mainline_bundle
     from eddie.decompile.provider import slot_tag
-    from eddie.decompile.run import AUDIT_EFFORT, AUDIT_MAX_OUTPUT, AUDIT_REGION, EFFORT, MAX_OUTPUT
-    from eddie.decompile.store import latest_passing, row_sha
+    from eddie.decompile.run import (
+        AUDIT_EFFORT,
+        AUDIT_MAX_OUTPUT,
+        AUDIT_REGION,
+        EFFORT,
+        MAX_OUTPUT,
+        fix_round,
+        mainline_file,
+    )
+    from eddie.decompile.store import EFFORT_RANK, audit_effort, audit_for, latest_passing, row_sha
     from eddie.pipeline.orchestrator import phase_spend_nano
+    from eddie.planner.mainline import load_mainline
 
     est = estimate(settings, chapters=chapters, max_passes=max(1, passes), local_db=db, deep_dive_lemmas=0)
     out_e, out_h = est.visible_tokens + est.reasoning[0], est.visible_tokens + est.reasoning[1]
     r3 = _r3_reasoning(settings)
+    if r3_effort != AUDIT_EFFORT:
+        r3 = (int(r3[0] * XHIGH[0]), int(r3[1] * XHIGH[1]))
     max_out = MAX_OUTPUT[provider]
+    a_max = AUDIT_MAX_OUTPUT[provider]
     profile = profile or ("ember" if provider == "ember" else "local")
     who = slot_tag(provider, settings, EFFORT[provider])
     done, shas = _done_steps(db, provider)
-    rows = {p: ProductRow(p) for p in ("chapters", "audit", "fix round", "examples", "summary")}
+    v2 = phase == "book-v2"
+    rows = {p: ProductRow(p) for p in ("main line", "chapters", "audit", "fix round", "examples", "summary",
+                                        "summary audit")}
     data = settings.data_dir
     con = open_cone(data / "index" / "eddie_cone.sqlite", settings.index_path)
     shown_con = sqlite3.connect(f"file:{db}?mode=ro", uri=True) if db is not None and db.exists() else None
     if shown_con is not None:
         shown_con.row_factory = sqlite3.Row
+    chapter_chars = est.visible_tokens * 3
+
+    def audit_rows(b: Bundle, *, new_version: bool, shown: dict[str, Any] | None, second: bool) -> None:
+        """The R3 calls one chapter (or the main line) may cost: an audit of the version a run reviews, then up to
+        r3_fix fix rounds (each a refine and a re-audit), weighted by how likely each is."""
+        text = audit_mod.audit_input(b, version=1, headline="x" * 80, proof_md=_placeholder(chapter_chars))
+        bound = _bound(audit_mod.instructions(), text, max_out=a_max, effort=r3_effort, region=AUDIT_REGION)
+        audit_call = _call(b.chapter, "audit", bound, a_max, est.ratio, AUDIT_VISIBLE + r3[0], AUDIT_VISIBLE + r3[1])
+        refine_text = prompts.refine_input(b, headline="x" * 80, markdown=_placeholder(chapter_chars),
+                                           problems=["x" * 160] * 8, warnings=["x" * 80] * 5, version=1,
+                                           earlier=["x" * 160] * 12)
+        fix_call = _call(b.chapter, "fix", _bound(prompts.refine_instructions(), refine_text, max_out=max_out), max_out,
+                         est.ratio, out_e, out_h)
+        first, k0 = FLAG_RATE, 0
+        if new_version:
+            rows["audit"].add(audit_call)
+        else:
+            current = audit_for(shown_con, "main", row_sha(shown), source=provider) if shown and shown_con else None
+            k0 = fix_round(shown) if shown else 0
+            if current is None or (current["verdict"] == "faithful" and
+                                   EFFORT_RANK.get(audit_effort(current), 0) < EFFORT_RANK.get(r3_effort, 0)):
+                rows["audit"].add(audit_call)
+            elif current["verdict"] == "faithful":
+                rows["audit"].reusable += 1
+                return
+            else:
+                rows["audit"].reusable += 1
+                first = (1.0, 1.0, 1.0)  # its findings are known: the first fix round will be taken
+        for share in _round_shares(first, max(0, r3_fix - k0)):
+            rows["fix round"].add(fix_call, share)
+            rows["fix round"].add(audit_call, share)
+        if second:  # the version shown before this run may stay shown and get its own second opinion
+            for share in [SECOND_OPINION] + _round_shares((SECOND_OPINION[0] * 0.4, SECOND_OPINION[1] * 0.7, 1.0),
+                                                          r3_fix):
+                rows["audit"].add(audit_call, share)
+                if share is not SECOND_OPINION:
+                    rows["fix round"].add(fix_call, share)
+
     try:
         facts = chapter_facts(con)
         wanted = set(chapters) if chapters else {f["chapter"] for f in facts}
         mathlib = MathlibIndex.load(data)
         main = next(x for x in facts if x["chapter"] == x["chapters"])
         consumers = key_consumers(con, main["pillar_id"])
-        chapter_chars = est.visible_tokens * 3
+        ml = load_mainline(mainline_file()) if (v2 or "mainline" in products) else None
+        if "mainline" in products and ml is not None:
+            mb = build_mainline_bundle(con, ml, profile=profile, mathlib=mathlib, facts=facts)
+            draft = _bound(prompts.draft_instructions(), prompts.draft_input(mb), max_out=max_out)
+            refine = _bound(prompts.refine_instructions(), prompts.refine_input(
+                mb, headline="x" * 80, markdown=_placeholder(chapter_chars), problems=["x" * 80] * 3,
+                warnings=["x" * 80] * 5, version=1), max_out=max_out)
+            for k in range(1, passes + 1):
+                rows["main line"].add(_call(0, "main line", draft if k == 1 else refine, max_out, est.ratio, out_e, out_h))
+            if "audit" in products:
+                audit_rows(mb, new_version=True, shown=None, second=False)
+        ml_row = latest_passing(shown_con, MAINLINE_SLUG, source=provider) if (v2 and shown_con is not None) else None
         for f in facts:
             if f["chapter"] not in wanted:
                 continue
             b = build_bundle(con, f["slug"], profile=profile, mathlib=mathlib, facts=facts, consumers=consumers)
             bounds = next(c for c in est.chapters if c["slug"] == f["slug"])
             fp = prompts.fingerprint()
+            block_known = False
+            if v2:
+                if ml_row is not None and ml is not None:  # the block this run would give, exactly as the run builds it
+                    block = prompts.mainline_block(ml_row["headline"], summary_mod._sections(ml_row["proof_md"]).get(
+                        prompts.SECTIONS[0], ""), ml.get("roles", {}).get(str(b.chapter)))
+                    fp += ":m" + hashlib.sha256(block.encode()).hexdigest()[:8]
+                    block_known = "mainline" not in products  # a main line written by this run may change the block
+            shown = latest_passing(shown_con, b.slug, source=provider) if shown_con is not None else None
             if "chapters" in products:
                 for k in range(1, passes + 1):
                     key = f"dc:{b.slug}:{b.sha256[:12]}:{fp}:p{k}:{who}"
-                    if key in done:
+                    if (not v2 or block_known) and key in done:
                         rows["chapters"].reusable += 1
                         continue
-                    bound = bounds["draft_bound"] if k == 1 else bounds["refine_bound"]
+                    bound = bounds["refine_bound"] if (k > 1 or v2) else bounds["draft_bound"]
                     rows["chapters"].add(_call(b.chapter, "chapter", bound, max_out, est.ratio, out_e, out_h))
-            shown = latest_passing(shown_con, b.slug, source=provider) if shown_con is not None else None
             sha = row_sha(shown) if shown else None
             if "audit" in products:
-                text = audit_mod.audit_input(b, version=1, headline="x" * 80, proof_md=_placeholder(chapter_chars))
-                bound = _bound(audit_mod.instructions(), text, max_out=AUDIT_MAX_OUTPUT[provider], effort=AUDIT_EFFORT,
-                               region=AUDIT_REGION)
-                audit_call = _call(b.chapter, "audit", bound, AUDIT_MAX_OUTPUT[provider], est.ratio,
-                                   AUDIT_VISIBLE + r3[0], AUDIT_VISIBLE + r3[1])
-                if sha and f"proof_audits:{sha}" in shas and "chapters" not in products:
-                    rows["audit"].reusable += 1
-                else:
-                    rows["audit"].add(audit_call)
-                    if r3_fix:
-                        rows["fix round"].add(_call(b.chapter, "fix", bounds["refine_bound"], max_out, est.ratio, out_e,
-                                                    out_h), FLAG_RATE)
-                        rows["fix round"].add(audit_call, FLAG_RATE)
+                new_version = "chapters" in products and not (shown is not None and f"proof_audits:{sha}" in shas
+                                                              and not v2)
+                audit_rows(b, new_version=new_version, shown=shown, second=v2 and "chapters" in products)
             if "examples" in products and example_mod.applies(b):
                 text = example_mod.example_input(b, version=1, headline="x" * 80, proof_md=_placeholder(chapter_chars),
                                                  facts=_facts_stub())
@@ -576,14 +654,27 @@ def forecast_products(settings: Settings, *, provider: str, chapters: tuple[int,
                                  EXAMPLE_VISIBLE + est.reasoning[1])
                     rows["examples"].add(call)
                     rows["examples"].add(call, (0.0, 0.5, 1.0))  # its retry, when the first reply fails a check
-        if "summary" in products:
-            n = len(facts)
-            text = "x" * (n * 2_900 + 2_000)
-            bound = _bound(summary_mod.instructions(n), text, max_out=max_out)
-            call = _call(0, "summary", bound, max_out, est.ratio, SUMMARY_VISIBLE + est.reasoning[0],
+        n = len(facts)
+        text = "x" * (n * 2_900 + 2_000 + (4_000 if ml is not None else 0))
+        sum_bound = _bound(summary_mod.instructions(n, mainline=ml is not None), text, max_out=max_out)
+        sum_call = _call(0, "summary", sum_bound, max_out, est.ratio, SUMMARY_VISIBLE + est.reasoning[0],
                          SUMMARY_VISIBLE + est.reasoning[1])
-            rows["summary"].add(call)
-            rows["summary"].add(call, (0.0, 0.5, 1.0))
+        if "summary" in products:
+            rows["summary"].add(sum_call)
+            rows["summary"].add(sum_call, (0.0, 0.5, 1.0))
+        if "summary-audit" in products:
+            a_text = "x" * (n * 2_900 + 2_000 + 4_000 + n * 700)
+            a_bound = _bound(summary_audit_mod.instructions(n), a_text, max_out=a_max, effort=r3_effort,
+                             region=AUDIT_REGION)
+            a_call = _call(0, "summary audit", a_bound, a_max, est.ratio, AUDIT_VISIBLE * 2 + r3[0],
+                           AUDIT_VISIBLE * 2 + r3[1])
+            fix_call = _call(0, "summary fix", _bound(summary_mod.instructions(n, mainline=ml is not None),
+                                                      text + "x" * (n * 700 + 3_000), max_out=max_out),
+                             max_out, est.ratio, SUMMARY_VISIBLE + est.reasoning[0], SUMMARY_VISIBLE + est.reasoning[1])
+            rows["summary audit"].add(a_call)
+            for share in _round_shares(FLAG_RATE, r3_fix):
+                rows["summary audit"].add(fix_call, share)
+                rows["summary audit"].add(a_call, share)
     finally:
         con.close()
         if shown_con is not None:
@@ -591,11 +682,11 @@ def forecast_products(settings: Settings, *, provider: str, chapters: tuple[int,
     if provider != "ember":  # a $0 provider: shadow prices only
         for r in rows.values():
             r.note = "$0 (shadow price shown)"
-    spent = phase_spend_nano(settings.ledger_path, "decompile") if provider == "ember" else 0
+    spent = phase_spend_nano(settings.ledger_path, phase) if provider == "ember" else 0
     daily, lifetime = headroom(settings)
     return ProductForecast(provider=provider, rows=[r for r in rows.values() if r.calls or r.reusable],
                            phase_spent_nano=spent, cap_nano=cap_nano, committed_nano=est.committed_nano,
-                           lifetime_headroom_nano=lifetime, daily_headroom_nano=daily)
+                           lifetime_headroom_nano=lifetime, daily_headroom_nano=daily, phase=phase)
 
 
 def _facts_stub() -> Any:
@@ -614,12 +705,12 @@ def render_products(fc: ProductForecast) -> list[str]:
     lines.append(f"  {'total':<12} {sum(r.calls for r in fc.rows):>5} {sum(r.reusable for r in fc.rows):>6} "
                  f"{usd(fc.expected_nano):>10} {usd(fc.expected_with_retries_nano):>10} {usd(fc.high_nano):>10} "
                  f"{usd(fc.worst_nano):>10}")
-    lines.append("  fix-round rows assume R3 flags 40% (expected), 70% (high) or every chapter (worst); worst = every call at "
-                 "max_output with the input upper bound")
+    lines.append("  fix rounds: the first is weighted 40% (expected), 70% (high) or taken (worst) unless R3's findings are "
+                 "already known; each later round half as likely; worst = every call at max_output with the input upper bound")
     if not paid:
         lines.append("  this provider costs $0: the figures are what Ember would have charged")
         return lines
-    lines.append(f"  phase decompile: spent {usd(fc.phase_spent_nano)} so far; cap {usd(fc.cap_nano)}; "
+    lines.append(f"  phase {fc.phase}: spent {usd(fc.phase_spent_nano)} so far; cap {usd(fc.cap_nano)}; "
                  f"left {usd(fc.remaining_nano)}")
     if fc.committed_nano is not None:
         lines.append(f"  ledger {usd(fc.committed_nano)} committed; lifetime headroom {usd(fc.lifetime_headroom_nano or 0)}; "

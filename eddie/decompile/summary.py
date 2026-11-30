@@ -93,16 +93,44 @@ def gather(facts: list[dict[str, Any]], shown: dict[str, dict[str, Any]], atlas:
     return out
 
 
-def inputs_sha(inputs: list[StepInput]) -> str:
-    data = json.dumps([asdict(i) for i in inputs], sort_keys=True, ensure_ascii=False).encode()
+def inputs_sha(inputs: list[StepInput], mainline: dict[str, Any] | None = None) -> str:
+    items: list[Any] = [asdict(i) for i in inputs]
+    if mainline is not None:  # a summary without a main line keeps the hash it always had
+        items.append({"mainline": mainline})
+    data = json.dumps(items, sort_keys=True, ensure_ascii=False).encode()
     return hashlib.sha256(data).hexdigest()
+
+
+def mainline_input(row: dict[str, Any], roles: dict[str, str]) -> dict[str, Any]:
+    """What the summary (and its audit) read of the main line: the shown version's headline and goal, with tags as
+    plain names (a summary step tags only its own chapter's names), and each chapter's place on the line."""
+    goal = _clip(_sections(row["proof_md"]).get(CHAPTER_SECTIONS[0], ""), GOAL_CHARS * 2)
+    plain = re.sub(r"\[\[lean:([^\]\s]+)\]\]", lambda m: f"`{m.group(1)}`", goal)
+    return {"headline": row["headline"], "goal": plain, "roles": {k: roles[k] for k in sorted(roles, key=int)},
+            "origin": {"kind": "mainline", "version": row["version"], "sha": row_sha(row), "source": row["source"]}}
+
+
+def mainline_text(ml: dict[str, Any]) -> str:
+    lines = ["MAIN LINE (the chain of results that carries the proof; it was written and checked as its own part of "
+             "the book)", f"HEADLINE: {ml['headline'] or '(none)'}", f"GOAL:\n{ml['goal']}", "EACH CHAPTER'S PLACE:"]
+    lines += [f"- {v}" for v in ml["roles"].values()]
+    return "\n".join(lines)
 
 
 def allowed_names(inputs: list[StepInput]) -> set[str]:
     return {n for i in inputs for n in i.names}
 
 
-def instructions(n: int) -> str:
+MAINLINE_RULE = """
+6. The MAIN LINE is the backbone of the story. The arc follows it: where the chain of theta lifts and the ceiling enter, how Landau's step turns the ceiling into nonvanishing, where the two branches meet, and how the line ends at the Riemann hypothesis. A step whose chapter EACH CHAPTER'S PLACE puts on the main line says, in one clause, what that chapter contributes to the line. Say nothing about the main line that its text does not say, and tag only names in the NAMES YOU MAY TAG list."""
+
+
+def instructions(n: int, *, mainline: bool = False) -> str:
+    return _instructions(n).replace("\n\n{FORMATTING_MARK}", MAINLINE_RULE + "\n\n" if mainline else "\n\n") \
+        .replace("{FORMATTING_MARK}", "")
+
+
+def _instructions(n: int) -> str:
     return f"""{MARKER} {SUMMARY_VERSION} · summary
 
 You write the opening summary of a book that explains a formally verified Lean 4 proof of the Riemann hypothesis, in {n} chapters. You get, for each chapter, its number, act and title, its headline, its goal section, its main statements, and the chapters it builds on. Write the whole proof as one human-readable progression of {n} steps, one per chapter and in chapter order, so a reader sees the big arc and how each step builds on the others.
@@ -114,7 +142,7 @@ Rules (these override everything else):
 4. The closing section "{OUTLOOK}" (80 to 200 words) says only what the final theorems state and which areas of mathematics the chapters join on the way. It claims no consequence the chapters do not state, predicts nothing, and says nothing about how anyone has received the proof.
 5. Tags [[lean:FullName]] only for names in the NAMES YOU MAY TAG list, at most two per step. Trivial zeros are $-2(n+1)$ for $n \\in \\mathbb{{N}}$, never $-2n$. Never mention counts of declarations or modules, percentages or other graph statistics, the software, any model or company.
 
-{FORMATTING}
+{{FORMATTING_MARK}}{FORMATTING}
 
 Output format (exactly this, with nothing before or after):
 TITLE: <at most 12 words>
@@ -132,12 +160,14 @@ Uses: none
 <the outlook>"""
 
 
-def fingerprint(n: int) -> str:
-    return hashlib.sha256(f"{SUMMARY_VERSION}\0{instructions(n)}".encode()).hexdigest()[:10]
+def fingerprint(n: int, *, mainline: bool = False) -> str:
+    return hashlib.sha256(f"{SUMMARY_VERSION}\0{instructions(n, mainline=mainline)}".encode()).hexdigest()[:10]
 
 
-def summary_input(inputs: list[StepInput]) -> str:
+def summary_input(inputs: list[StepInput], mainline: dict[str, Any] | None = None) -> str:
     lines = [f"BOOK: {len(inputs)} chapters, in the order the proof is built.", ""]
+    if mainline is not None:
+        lines += [mainline_text(mainline), ""]
     for i in inputs:
         lines.append(f"CHAPTER {i.chapter} of {len(inputs)} · {i.act} · {i.title}")
         lines.append(f"HEADLINE: {i.headline or '(none yet)'}")
@@ -302,3 +332,16 @@ def check_summary(doc: SummaryDoc, inputs: list[StepInput], *, katex: KatexCheck
     doc.stats["steps"] = len(doc.steps)
     doc.problems = list(dict.fromkeys(doc.problems))
     return doc
+
+
+def as_markdown(row: dict[str, Any]) -> str:
+    """A stored summary as the text a fix round revises and R3 reads."""
+    steps = row["steps"] if isinstance(row["steps"], list) else json.loads(row["steps"] or "[]")
+    doc = SummaryDoc(title=row.get("title"), arc_md=row.get("arc_md") or "", steps=steps, outlook_md=row.get("outlook_md") or "")
+    return f"TITLE: {row.get('title') or ''}\n\n{doc.markdown}"
+
+
+def fix_input(base: str, row: dict[str, Any], findings: list[str]) -> str:
+    return (base.rsplit("Write the summary now.", 1)[0] + f"YOUR CURRENT SUMMARY (version {row['version']})\n\n"
+            f"{as_markdown(row)}\n\nR3 FOUND THESE PROBLEMS (fix every one; keep everything else that is right):\n"
+            + "\n".join(f"- {f}" for f in findings) + "\n\nWrite the corrected summary now, in the same format.")

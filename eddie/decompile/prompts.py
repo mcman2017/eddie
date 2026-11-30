@@ -9,10 +9,11 @@ where a model is most tempted to "improve" a statement beyond what the Lean says
 from __future__ import annotations
 
 import hashlib
+import re
 from functools import lru_cache
 from pathlib import Path
 
-from eddie.decompile.bundle import Bundle
+from eddie.decompile.bundle import MAINLINE_SLUG, Bundle
 from eddie.decompile.parse import SECTIONS
 
 DECOMPILE_VERSION = "dc1"
@@ -111,20 +112,57 @@ Do two things, in this order:
 
 
 def chapter_line(bundle: Bundle) -> str:
+    if bundle.slug == MAINLINE_SLUG:
+        on = ", ".join(str(n["chapter"]) for n in bundle.builds_on)
+        return f"MAIN LINE: the chain of results that carries the proof, across Chapters {on} of {bundle.chapters}"
     return f"CHAPTER: Chapter {bundle.chapter} of {bundle.chapters}, {bundle.title}"
 
 
-def draft_input(bundle: Bundle) -> str:
-    return f"{chapter_line(bundle)}\n\n{bundle.render()}\n\nWrite the chapter now."
+# What the main line's own input adds (it is written with the chapter instructions, as chapter 0).
+MAINLINE_TASK = """\
+THE TASK: this is the book's main line, not one chapter. Write it in the same four sections:
+- Goal: what the line establishes, from its inputs to the Riemann hypothesis, and the chapter that proves each link.
+- Definitions: the objects the line needs: the smoothed von Mangoldt sum, the windows, the ranks with the chain length, EveryCharacter.
+- Key lemmas: the ceiling and the theorem that proves it, Landau's step from a ceiling on windows to the absence of zeros, the positivity of each step of the chain of theta lifts, and the junction where the two branches meet.
+- Main theorem: the Riemann hypothesis, with a numbered proof that follows the line link by link, citing the chapter of every result it uses.
+Every result here is proved in its own chapter: state it exactly as its Lean statement says, cite its chapter, and never prove it again."""
+
+# How a chapter of book v2 is told about the main line (its input, never its instructions: the prompt
+# fingerprint stays the one of the chapters it revises, and the block's hash is part of the step key).
+MAINLINE_NOTE = """\
+MAIN LINE (orientation only. It is the book's chain of results from the theta lifts to the Riemann hypothesis, written in another part of the book; cite in [[lean:…]] tags only names of THIS chapter's source, and add nothing to a statement because of it)"""
+
+MAINLINE_ASK = ("In the Goal section, add one or two sentences on this chapter's place on the main line, as the line "
+                "above says it; change nothing else unless a check or an R3 finding below asks for it.")
+
+
+def mainline_block(headline: str | None, goal_md: str, role: str | None) -> str:
+    """The text a book-v2 chapter is given about the main line: its headline and goal (tags become plain names,
+    so a chapter never cites another chapter's declarations), and the chapter's own place on it."""
+    plain = re.sub(r"\[\[lean:([^\]\s]+)\]\]", lambda m: f"`{m.group(1)}`", goal_md or "").strip()
+    out = [MAINLINE_NOTE, f"HEADLINE: {headline or '(none)'}", plain]
+    if role:
+        out += ["", f"THIS CHAPTER ON THE MAIN LINE: {role}", MAINLINE_ASK]
+    return "\n".join(out)
+
+
+def draft_input(bundle: Bundle, *, block: str | None = None) -> str:
+    task = f"\n\n{MAINLINE_TASK}" if bundle.slug == MAINLINE_SLUG else ""
+    extra = f"\n\n{block}" if block else ""
+    return f"{chapter_line(bundle)}\n\n{bundle.render()}{task}{extra}\n\nWrite the chapter now."
 
 
 def refine_input(bundle: Bundle, *, headline: str | None, markdown: str, problems: list[str], warnings: list[str],
-                 version: int) -> str:
+                 version: int, block: str | None = None, earlier: list[str] | None = None) -> str:
     checks = [f"- PROBLEM: {p}" for p in problems] + [f"- warning: {w}" for w in warnings[:20]]
-    return (f"{chapter_line(bundle)}\n\n{bundle.render()}\n\n"
+    task = f"\n\n{MAINLINE_TASK}" if bundle.slug == MAINLINE_SLUG else ""
+    extra = f"\n\n{block}" if block else ""
+    kept = ("\n\nEARLIER R3 FINDINGS (fixed in earlier versions of this chapter: make sure the corrected chapter "
+            "still gets each one right)\n" + "\n".join(f"- {e}" for e in earlier)) if earlier else ""
+    return (f"{chapter_line(bundle)}\n\n{bundle.render()}{task}{extra}\n\n"
             f"CURRENT CHAPTER (version {version})\nHEADLINE: {headline or '(missing)'}\n\n{markdown}\n\n"
             f"AUTOMATIC CHECKS\n" + ("\n".join(checks) if checks else "- none: still read every statement against "
-                                     "its Lean source") + "\n\nWrite the review, then the corrected chapter.")
+                                     "its Lean source") + kept + "\n\nWrite the review, then the corrected chapter.")
 
 
 TIGHT = ("\n\nIMPORTANT: the previous reply was cut off at the output limit. Think briefly, keep any ## Review under "

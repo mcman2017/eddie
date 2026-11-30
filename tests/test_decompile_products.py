@@ -131,6 +131,7 @@ def test_an_audit_that_is_never_satisfied_gets_one_fix_round_and_one_reaudit(wor
         return f"VERDICT: needs_fix\n\n## Notes\n\n- [[lean:{name}]] needs_fix: [mock] a hypothesis differs from the Lean."
 
     monkeypatch.setattr(dc_mock, "_audit", strict)
+    _distinct_revisions(monkeypatch)  # a fix that rewrites nothing is not re-audited (test_a_fix_that_changes_nothing...)
     settings = settings_for(load_settings(), "mock")
     db = tmp_path / "preview.sqlite"
     picked = (facts[-1]["chapter"],)
@@ -416,19 +417,26 @@ def test_the_summary_endpoint_falls_back_to_structure_then_serves_the_written_on
     slug = facts[-1]["slug"]
     chapter = client.get(f"/api/chapters/{slug}").json()["proof"]
     assert chapter["written_by"]["source"] == "mock" and chapter["audit"]["verdict"] == "faithful"
-    # a newer chapter version (new content: staleness is by content, not by version number) makes the summary
-    # stale until it is written again
+    # a newer chapter version (new content: staleness is by content, not by version number) is shown once R3 has
+    # found it at least as faithful as the one shown now, and from then on the summary is stale until written again
     store = ProofStore(db)
     con = sqlite3.connect(db)
     con.row_factory = sqlite3.Row
     shown = latest_passing(con, slug)
     con.close()
-    store.add_version(slug=slug, chapter=shown["chapter"], title=shown["title"], pass_=9, status="passing", source="mock",
-                      provider="mock", backend="mock", model="mock", headline=shown["headline"] + " (revised)",
-                      proof_md=shown["proof_md"], review_md=None, problems=[], warnings=[], stats={},
-                      bundle_sha256=shown["bundle_sha256"], step_key=None, call_id=None, response_id=None, finish="completed",
-                      input_tokens=1, output_tokens=1, reasoning_tokens=0, cost_nano=0, shadow_nano=0, latency_ms=1,
-                      prompt_version="test")
+    v = store.add_version(slug=slug, chapter=shown["chapter"], title=shown["title"], pass_=9, status="passing", source="mock",
+                          provider="mock", backend="mock", model="mock", headline=shown["headline"] + " (revised)",
+                          proof_md=shown["proof_md"], review_md=None, problems=[], warnings=[], stats={},
+                          bundle_sha256=shown["bundle_sha256"], step_key=None, call_id=None, response_id=None,
+                          finish="completed", input_tokens=1, output_tokens=1, reasoning_tokens=0, cost_nano=0, shadow_nano=0,
+                          latency_ms=1, prompt_version="test")
+    assert TestClient(create_app()).get("/api/summary").json()["provenance"]["stale"] is False  # not audited yet
+    store.add_product("proof_audits", {
+        "pillar_slug": slug, "chapter": shown["chapter"], "chapter_version": v.version, "chapter_sha": v.sha, "round": 1,
+        "status": "passing", "verdict": "faithful", "notes_md": "- ok", "items": [], "problems": [], "warnings": [],
+        "source": "mock", "provider": "mock", "backend": "mock", "model": "mock", "step_key": None, "call_id": None,
+        "response_id": None, "finish": "completed", "input_tokens": 1, "output_tokens": 1, "reasoning_tokens": 0,
+        "cost_nano": 0, "shadow_nano": 0, "latency_ms": 1, "prompt_version": "test"})
     assert TestClient(create_app()).get("/api/summary").json()["provenance"]["stale"] is True
 
 
@@ -656,3 +664,231 @@ def test_a_named_hypothesis_is_a_prop_and_may_be_named_by_the_block_referred_to(
     unnamed = "**Theorem 4.** [[lean:Demo.t4]] Under a condition, the claim holds for all inputs here."
     assert len(_hyp_problems(unnamed, "**Theorem 5.** [[lean:Demo.t5]] Assume the same hypothesis as Theorem 4. Then it holds.")) == 2
     assert len(_hyp_problems(named, "**Theorem 5.** [[lean:Demo.t5]] Assume the same hypothesis as Theorem 9. Then it holds.")) == 1
+
+
+# --- Ember pass 2: fix rounds, second opinions, the main line and book v2 (all on the $0 mock) ----------------
+
+
+def _audit_by_version(needs_fix_until: int):
+    """A mock R3 that finds a problem in every version up to `needs_fix_until` and is satisfied after."""
+    def audit(text: str) -> str:
+        version = int(re.search(r"CHAPTER TO AUDIT \(version (\d+)\)", text).group(1))
+        name = re.findall(r"^\[L\d+\] \w+ (\S+)", text, re.M)[0]
+        if version <= needs_fix_until:
+            return (f"VERDICT: needs_fix\n\n## Notes\n\n- [[lean:{name}]] needs_fix: [mock] finding on version {version}: "
+                    "a hypothesis differs from the Lean.")
+        return f"VERDICT: faithful\n\n## Notes\n\n- [[lean:{name}]] faithful: [mock] read against its Lean source."
+    return audit
+
+
+def _distinct_revisions(monkeypatch):
+    """Mock refines that differ from the version they revise (the plain mock writes the same chapter every time)."""
+    real = dc_mock.respond
+
+    def respond(body):
+        out = real(body)
+        m = re.search(r"CURRENT CHAPTER \(version (\d+)\)", dc_mock._user_text(body))
+        return out.replace("HEADLINE: [mock]", f"HEADLINE: [mock] revision of version {m.group(1)},", 1) if m else out
+
+    monkeypatch.setattr(dc_mock, "respond", respond)
+
+
+def test_fix_rounds_run_until_r3_is_satisfied_and_a_rerun_sends_nothing(world, tmp_path, monkeypatch):
+    data, facts = world
+    monkeypatch.setattr(dc_mock, "_audit", _audit_by_version(2))  # v1 and v2 need a fix; v3 is faithful
+    _distinct_revisions(monkeypatch)
+    settings = settings_for(load_settings(), "mock")
+    db = tmp_path / "preview.sqlite"
+    picked = (facts[-1]["chapter"],)
+    opts = opts_for(db, "mock", passes=1, chapters=picked, products=("chapters", "audit"), r3_fix=3)
+    assert run(settings, opts, log=quiet).stopped is None
+    assert rows(db, "SELECT round, verdict FROM proof_audits ORDER BY id") == [(1, "needs_fix"), (2, "needs_fix"),
+                                                                              (2, "faithful")]
+    assert [(p, json.loads(s).get("fix_round")) for p, s in rows(db, "SELECT pass, stats FROM proof_chapters ORDER BY version")] \
+        == [(1, None), (2, 1), (3, 2)]  # the draft, then fix rounds 1 and 2 (pass = passes + round)
+    slug = facts[-1]["slug"]
+    con = sqlite3.connect(db)
+    con.row_factory = sqlite3.Row
+    assert latest_passing(con, slug)["version"] == 3  # the faithful one is shown
+    con.close()
+    assert run(settings, opts, log=quiet).calls == 0  # faithful: nothing more to do, and nothing is paid twice
+
+
+def test_the_rounds_stop_at_the_cap_counted_across_runs(world, tmp_path, monkeypatch):
+    data, facts = world
+    monkeypatch.setattr(dc_mock, "_audit", _audit_by_version(99))  # never satisfied
+    _distinct_revisions(monkeypatch)
+    settings = settings_for(load_settings(), "mock")
+    db = tmp_path / "preview.sqlite"
+    picked = (facts[-1]["chapter"],)
+    run(settings, opts_for(db, "mock", passes=1, chapters=picked, products=("chapters", "audit"), r3_fix=1), log=quiet)
+    assert len(rows(db, "SELECT id FROM proof_audits")) == 2  # an audit, one fix, its re-audit
+    again = run(settings, opts_for(db, "mock", passes=1, chapters=picked, products=("audit",), r3_fix=2), log=quiet)
+    assert again.calls == 2  # one more round: the fix of the shown version and its re-audit
+    assert rows(db, "SELECT MAX(json_extract(stats, '$.fix_round')) FROM proof_chapters")[0][0] == 2
+    assert run(settings, opts_for(db, "mock", passes=1, chapters=picked, products=("audit",), r3_fix=2),
+               log=quiet).calls == 0  # two rounds stand behind the shown version: none is added
+
+
+def test_a_fix_that_changes_nothing_ends_the_rounds(world, tmp_path, monkeypatch):
+    data, facts = world
+    monkeypatch.setattr(dc_mock, "_audit", _audit_by_version(99))  # never satisfied, and the plain mock never changes
+    settings = settings_for(load_settings(), "mock")
+    db = tmp_path / "preview.sqlite"
+    picked = (facts[-1]["chapter"],)
+    out = run(settings, opts_for(db, "mock", passes=1, chapters=picked, products=("chapters", "audit"), r3_fix=3), log=quiet)
+    assert out.stopped is None and out.calls <= 6  # draft, audit, fix 1, re-audit, fix 2 (the same text): then it stops
+
+
+def test_a_fix_is_reminded_of_every_earlier_finding(world, tmp_path, monkeypatch):
+    data, facts = world
+    monkeypatch.setattr(dc_mock, "_audit", _audit_by_version(2))
+    _distinct_revisions(monkeypatch)
+    sent: list[str] = []
+    real = dc_mock.respond
+
+    def spy(body):
+        sent.append(dc_mock._user_text(body))
+        return real(body)
+
+    monkeypatch.setattr(dc_mock, "respond", spy)
+    settings = settings_for(load_settings(), "mock")
+    db = tmp_path / "preview.sqlite"
+    picked = (facts[-1]["chapter"],)
+    run(settings, opts_for(db, "mock", passes=1, chapters=picked, products=("chapters", "audit"), r3_fix=3), log=quiet)
+    fixes = [t for t in sent if "CURRENT CHAPTER" in t]
+    assert len(fixes) == 2
+    assert "finding on version 1" in fixes[0] and "EARLIER R3 FINDINGS" not in fixes[0]
+    assert "PROBLEM: R3 audit (needs_fix)" in fixes[1] and "finding on version 2" in fixes[1]
+    assert "EARLIER R3 FINDINGS" in fixes[1] and "finding on version 1" in fixes[1].split("EARLIER R3 FINDINGS")[1]
+
+
+def test_a_second_opinion_at_xhigh_reaudits_a_version_found_faithful_at_high(world, tmp_path):
+    data, facts = world
+    settings = settings_for(load_settings(), "mock")
+    db = tmp_path / "preview.sqlite"
+    picked = (facts[-1]["chapter"],)
+    run(settings, opts_for(db, "mock", passes=1, chapters=picked, products=("chapters", "audit")), log=quiet)
+    again = run(settings, opts_for(db, "mock", passes=1, chapters=picked, products=("audit",), r3_effort="xhigh"),
+                log=quiet)
+    assert again.calls == 1
+    keys = [k for (k,) in rows(db, "SELECT step_key FROM proof_audits ORDER BY id")]
+    assert ":e=" not in keys[0] and keys[1].endswith(":e=xhigh")
+    assert run(settings, opts_for(db, "mock", passes=1, chapters=picked, products=("audit",), r3_effort="xhigh"),
+               log=quiet).calls == 0
+
+
+def test_a_newer_version_never_replaces_a_better_audited_one(tmp_path):
+    from eddie.decompile.store import audit_for, newest_passing
+
+    store = ProofStore(tmp_path / "p.sqlite")
+    store.put_bundle("b" * 64, "s", "ember", {"decls": [], "mathlib": []})
+
+    def version(n: int, call: str):
+        v = store.add_version(**_row(headline=f"h{n}", proof_md=f"## x\n\nbody {n}", call_id=call, response_id=f"resp_{call}",
+                                     step_key=f"k{n}"))
+        with sqlite3.connect(store.path) as w:  # trusted as checked (as a promoted row is): this test is about R3's say
+            w.execute("UPDATE proof_chapters SET checked_verdict = 'passing' WHERE id = ?", (v.id,))
+        return v
+
+    def audit(v, verdict: str, call: str):
+        store.add_product("proof_audits", {
+            "pillar_slug": "s", "chapter": 1, "chapter_version": v.version, "chapter_sha": v.sha, "round": 1,
+            "status": "passing", "verdict": verdict, "notes_md": "- x", "items": [], "problems": [], "warnings": [],
+            "source": "ember", "provider": "ember", "backend": "ember", "model": "muse-ember-1.0", "step_key": f"a{call}",
+            "call_id": call, "response_id": f"resp_{call}", "finish": "completed", "input_tokens": 1, "output_tokens": 1,
+            "reasoning_tokens": 0, "cost_nano": 5, "shadow_nano": 5, "latency_ms": 1, "prompt_version": "t"})
+
+    v1 = version(1, "c1")
+    audit(v1, "faithful", "a1")
+    v2 = version(2, "c2")
+    con = sqlite3.connect(store.path)
+    con.row_factory = sqlite3.Row
+    assert latest_passing(con, "s")["version"] == 1  # v2 is not audited yet
+    assert newest_passing(con, "s")["version"] == 2  # but it is what a run audits next
+    audit(v2, "needs_fix", "a2")
+    assert latest_passing(con, "s")["version"] == 1  # a worse verdict never replaces a better one
+    audit(v2, "faithful", "a3")
+    assert latest_passing(con, "s")["version"] == 2  # an equal one does: the newest wins
+    assert audit_for(con, "main", v2.sha)["call_id"] == "a3"  # the newest audit of a version has the last word
+    con.close()
+
+
+def _write_test_mainline(data: Path) -> None:
+    from eddie.planner.mainline import Anchor, build_mainline, write_mainline
+
+    con = open_cone(data / "index" / "eddie_cone.sqlite", data / "index" / "eddie_index.sqlite")
+    try:
+        ml = build_mainline(con, anchors=(
+            Anchor("riemannHypothesis", "the Riemann hypothesis", "summit"),
+            Anchor("Development.Spectral.Trace.critical_line_of_trace", "the trace route", "ceiling"),
+            Anchor("Lemmata.Bounds.explicit_bound_contradiction", "the bound", "ceiling")), links=(
+            ("riemannHypothesis", "Development.Spectral.Trace.critical_line_of_trace"),
+            ("Development.Spectral.Trace.critical_line_of_trace", "Lemmata.Bounds.explicit_bound_contradiction")))
+    finally:
+        con.close()
+    write_mainline(ml, data / "index" / "landscape")
+
+
+def test_book_v2_writes_the_main_line_then_revises_every_chapter_around_it(world, tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from eddie.api.app import create_app
+
+    data, facts = world
+    _write_test_mainline(data)
+    settings = settings_for(load_settings(), "mock")
+    db = tmp_path / "preview.sqlite"
+    first = run(settings, opts_for(db, "mock", passes=1, products=ALL), log=quiet)  # the book as it stands
+    assert first.stopped is None
+    v2 = RunOptions(phase="book-v2", concurrency=1, db=db, provider="mock", katex=KATEX, passes=1, r3_fix=3,
+                    r3_effort="xhigh", products=("mainline", "chapters", "audit", "summary", "summary-audit"))
+    done = run(settings, v2, log=quiet)
+    assert done.stopped is None, done
+    (ch0,) = rows(db, "SELECT chapter, status FROM proof_chapters WHERE pillar_slug = 'main-line'")
+    assert ch0 == (0, "passing")
+    keys = [k for (k,) in rows(db, "SELECT step_key FROM proof_chapters WHERE pillar_slug <> 'main-line'")]
+    revised = [k for k in keys if re.search(r":m[0-9a-f]{8}:p1:", k)]
+    assert len(revised) == len(facts)  # every chapter revised with the main line in its input (the block's hash in its key)
+    assert rows(db, "SELECT COUNT(*) FROM proof_audits WHERE step_key LIKE '%:e=xhigh'")[0][0] >= len(facts) + 1
+    (inputs,) = rows(db, "SELECT inputs FROM proof_summaries ORDER BY version DESC LIMIT 1")[0]
+    assert any(i["kind"] == "mainline" for i in json.loads(inputs))
+    assert rows(db, "SELECT verdict, status FROM summary_audits") == [("faithful", "passing")]
+    monkeypatch.setenv("EDDIE_PROOF_DB", str(db))
+    got = TestClient(create_app()).get("/api/summary").json()
+    assert got["provenance"]["stale"] is False and got["review"]["verdict"] == "faithful"
+    assert got["mainline"]["text"]["headline"] and got["mainline"]["graph"]["chapters_on_line"]
+    assert run(settings, v2, log=quiet).calls == 0  # nothing is sent twice
+
+
+def test_book_v2_refuses_to_revise_without_a_main_line(world, tmp_path):
+    data, facts = world
+    _write_test_mainline(data)
+    settings = settings_for(load_settings(), "mock")
+    db = tmp_path / "preview.sqlite"
+    v2 = RunOptions(phase="book-v2", concurrency=1, db=db, provider="mock", katex=KATEX, passes=1,
+                    products=("chapters",))
+    out = run(settings, v2, log=quiet)
+    assert out.stopped and "main line" in out.stopped and out.calls == 0
+
+
+def test_summary_figures_stay_out_of_chapter_drawers(world, tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from eddie.api.app import create_app
+    from eddie.state.artifacts import ArtifactStore
+
+    data, facts = world
+    art = ArtifactStore(data / "state" / "eddie_artifacts.sqlite")
+    name = "riemannHypothesis"
+    with art.tx() as con:  # a test fixture row
+        for origin in ("atlas", "summary:20"):
+            con.execute("INSERT INTO witnesses (decl_full_name, kind, title, artifact_sha256, ext, status, source, created_at, "
+                        "origin) VALUES (?, 'plot', ?, ?, 'png', 'verified', 'seed', 0, ?)",
+                        (name, f"from {origin}", origin.replace(":", "_").ljust(64, "0"), origin))
+    client = TestClient(create_app())
+    slug = next(f["slug"] for f in facts if f["chapter"] == f["chapters"])
+    drawer = client.get(f"/api/chapters/{slug}").json()["witnesses"]
+    assert [w["origin"] for w in drawer] == ["atlas"]
+    steps = client.get("/api/summary").json()["steps"]
+    assert steps[-1]["verified_witnesses"] == 0  # seed rows never count as Ember

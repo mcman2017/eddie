@@ -33,6 +33,11 @@ SMALL_CHAPTER = 40  # live declarations: below this a chapter goes in whole
 SOURCE_HEADERS = 640  # render_source's fixed headers and per-section lines, counted against the budget
 MATHLIB_PER_GROUP = 10  # so the first theorem's library names cannot crowd out the next theorem's
 KEY_CHOKEPOINTS = 10  # per chapter, as consumers when finding another chapter's interface
+MAINLINE_SLUG = "main-line"  # the book's main line, built from data/index/landscape/mainline.json (chapter 0)
+MAINLINE_BRANCH_ORDER = ("ceiling", "lifts", "junction", "summit")  # the reading order: inputs first, the summit last
+MAINLINE_DEFS = ("UpperTheory.EveryCharacter", "Formalism.Sz", "Formalism.HC.Level.Gm", "Formalism.HC.Level.FormB",
+                 "Formalism.HC.Level.FormBAt", "Formalism.HC.HasWindows", "Formalism.HC.PChar.ZeroFreeAbove",
+                 "Formalism.HC.ZeroFreeAll", "GlobalTheory.EX.HostExW")  # what a reader of the line must have in full
 
 
 @dataclass(frozen=True)
@@ -152,14 +157,23 @@ class Bundle:
     # --- the text the model reads ---------------------------------------------------------------
 
     def render_source(self) -> str:
-        lines = ["MATHEMATICAL SOURCE (Lean 4). This is the only ground truth for the chapter."]
-        if self.own:
-            lines += ["", f"Declarations of this chapter (Chapter {self.chapter}):"]
-            lines += [_render_decl(d) for d in self.own]
-        if self.imported:
-            lines += ["", "Results imported from other chapters (cite them by chapter; their proofs are not part of "
-                          "this chapter):"]
-            lines += [_render_decl(d) for d in self.imported]
+        if self.slug == MAINLINE_SLUG:
+            lines = ["MATHEMATICAL SOURCE (Lean 4). This is the only ground truth for the main line."]
+            if self.own:
+                lines += ["", "The results on the main line, in reading order (each names the chapter that proves it):"]
+                lines += [_render_decl(d) for d in self.own]
+            if self.imported:
+                lines += ["", "On the paths between them, and the definitions they use (cite each by its chapter):"]
+                lines += [_render_decl(d) for d in self.imported]
+        else:
+            lines = ["MATHEMATICAL SOURCE (Lean 4). This is the only ground truth for the chapter."]
+            if self.own:
+                lines += ["", f"Declarations of this chapter (Chapter {self.chapter}):"]
+                lines += [_render_decl(d) for d in self.own]
+            if self.imported:
+                lines += ["", "Results imported from other chapters (cite them by chapter; their proofs are not part of "
+                              "this chapter):"]
+                lines += [_render_decl(d) for d in self.imported]
         if self.mathlib:
             rev = f" at revision {self.mathlib_rev[:12]}" if self.mathlib_rev else ""
             lines += ["", f"Mathlib declarations named above (the standard library{rev}; statements, not proofs):"]
@@ -170,6 +184,18 @@ class Bundle:
         return "\n".join(lines)
 
     def render_context(self) -> str:
+        if self.slug == MAINLINE_SLUG:
+            on = ", ".join(str(n["chapter"]) for n in self.builds_on)
+            return "\n".join([
+                "MAIN LINE CONTEXT (orientation only: never quote counts, percentages or other graph statistics)",
+                f"- This is not one chapter: it is the book's main line, the chain of results that carries the proof to the "
+                f"Riemann hypothesis. It runs through Chapters {on} of {self.chapters}.",
+                "- Two branches meet in Chapter 2. The ceiling: a one-sided bound on a smoothed von Mangoldt sum, proved "
+                "from the data of a chain of theta lifts whose length is about the square root of the sum's length, and "
+                "Landau's step from such a bound on windows to the absence of zeros. The theta lifts: each step of the "
+                "chain is positive. From where they meet, the line runs to EveryCharacter and the Riemann hypothesis.",
+                "- The results in reading order: " + ", ".join(self.key_order) + ".",
+                "- You may cite exactly these names with [[lean:…]]: " + ", ".join(sorted(self.names)) + "."])
         lines = ["CHAPTER CONTEXT (orientation only: never quote counts, percentages or other graph statistics)",
                  f"- This is Chapter {self.chapter} of {self.chapters}: {short_title(self.title)} "
                  f"({self.act}, {self.tier_label}). Full title: {self.title}."]
@@ -488,3 +514,95 @@ def _likely_mathlib(decls: list[SourceDecl]) -> set[str]:
             if ident not in names and any(h in ident for h in _KNOWN_MATHLIB_HINTS):
                 out.add(ident)
     return out
+
+
+def build_mainline_bundle(con: sqlite3.Connection, ml: dict[str, Any], *, profile: str = "ember", mathlib: Any = None,
+                          facts: list[dict[str, Any]] | None = None) -> Bundle:
+    """The source of the book's main line (chapter 0): its anchors in reading order with their full text, the
+    declarations on the exact paths between them (statements only) and the definitions a reader needs in full.
+    `ml` is the $0 main line (`planner.mainline.build_mainline`); `con` is the cone with the index as `idx`."""
+    prof = PROFILES[profile]
+    facts = facts if facts is not None else chapter_facts(con)
+    by_pillar = {x["pillar_id"]: x for x in facts}
+    by_chapter = {x["chapter"]: x for x in facts}
+    reader = SourceReader(con)
+    order = [a for branch in MAINLINE_BRANCH_ORDER for a in reversed(ml["anchors"]) if a["branch"] == branch]
+    anchor_ids = [a["id"] for a in order]
+    via = [v for e in ml["edges"] for v in e["via"] if v not in anchor_ids]
+    defs = [r[0] for r in (con.execute("SELECT id FROM idx.decls WHERE full_name = ?", (n,)).fetchone()
+                           for n in MAINLINE_DEFS) if r is not None]
+    decls: list[SourceDecl] = []
+    mathlib_decls: list[MathlibDecl] = []
+    used = SOURCE_HEADERS
+    skipped = 0
+    seen: set[int] = set()
+
+    def add(decl_id: int, role: str, *, own: bool, statement_only: bool) -> SourceDecl | None:
+        nonlocal used, skipped
+        if decl_id in seen:
+            return None
+        row = reader.row(decl_id)
+        if row is None or not row["full_name"]:
+            return None
+        m = con.execute("SELECT pillar_id FROM decl_metrics WHERE decl_id = ?", (decl_id,)).fetchone()
+        owner = by_pillar.get(m[0]) if m else None
+        text, cut = reader.text(row, cap=prof.body_cap, statement_only=statement_only)
+        entry = SourceDecl(
+            label="L0", id=decl_id, name=row["full_name"], kind=row["kind"], module=row["module"], path=row["path"],
+            lines=(row["start_line"], row["end_line"]), chapter=owner["chapter"] if owner else 0,
+            chapter_title=owner["title"] if owner else "outside the proof cone", role=role, imported=not own, text=text,
+            truncated=cut, context=row["context"])
+        cost = len(_render_decl(entry).encode("utf-8")) + 1
+        if used + cost > prof.budget_bytes:
+            skipped += 1
+            return None
+        used += cost
+        seen.add(decl_id)
+        decls.append(entry)
+        return entry
+
+    labels = {a["id"]: a for a in order}
+    added = []
+    for decl_id in anchor_ids:  # the line itself, in full
+        a = labels[decl_id]
+        e = add(decl_id, f"main line, {a['branch']}", own=True, statement_only=False)
+        if e is not None:
+            added.append(e)
+    for decl_id in defs:  # the definitions it is read with, in full
+        e = add(decl_id, "definition", own=False, statement_only=False)
+        if e is not None:
+            added.append(e)
+    for decl_id in via:  # the steps between anchors, statements only
+        add(decl_id, "on the path", own=False, statement_only=True)
+    for decl_id in anchor_ids:  # then each anchor's own definitions, while the budget lasts
+        for d in _deps(con, decl_id)[: prof.defs_per_decl * 2]:
+            if d["kind"] in DEF_KINDS and len([x for x in decls if x.role == "definition, used"]) < 40:
+                add(d["id"], "definition, used", own=False, statement_only=False)
+    if mathlib is not None and added:
+        names = {d.name for d in decls}
+        opens = _opens(decls)
+        for d in added:
+            for ident in identifiers(d.text.split(":=")[0]):
+                if len(mathlib_decls) >= prof.mathlib_max or ident in names:
+                    continue
+                hit = mathlib.lookup(ident, opens=opens)
+                if hit is None or hit["name"] in {m.name for m in mathlib_decls}:
+                    continue
+                entry = MathlibDecl(label=f"M{len(mathlib_decls) + 1}", name=hit["name"], kind=hit["kind"],
+                                    path=hit["path"], line=hit["line"], doc=hit.get("doc"), text=hit["text"])
+                cost = len(_render_mathlib(entry).encode("utf-8")) + 1
+                if used + cost <= prof.budget_bytes:
+                    used += cost
+                    mathlib_decls.append(entry)
+    decls.sort(key=lambda d: d.imported)
+    for i, d in enumerate(decls, start=1):
+        d.label = f"L{i}"
+    notes = [f"{skipped} declarations left out to stay within {prof.budget_bytes:,} bytes"] if skipped else []
+    on_line = [c for c in ml["chapters_on_line"] if c in by_chapter]
+    return Bundle(
+        slug=MAINLINE_SLUG, chapter=0, chapters=len(facts), title="The main line", tier_label="Main line", act="",
+        profile=profile, budget_bytes=prof.budget_bytes, decls=decls, mathlib=mathlib_decls,
+        mathlib_rev=mathlib.rev if mathlib is not None else None,
+        mathlib_missing=[] if mathlib is not None else sorted(_likely_mathlib(decls)),
+        builds_on=[{"chapter": c, "title": by_chapter[c]["title"], "slug": by_chapter[c]["slug"]} for c in on_line],
+        feeds=[], key_order=[labels[i]["name"] for i in anchor_ids], notes=notes)

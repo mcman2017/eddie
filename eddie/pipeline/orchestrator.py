@@ -70,7 +70,8 @@ from eddie.pipeline.witness import WitnessJob, run_witness
 from eddie.planner.chapters import chapter_facts, short_title
 from eddie.state.artifacts import ArtifactStore
 
-PHASES = ("calibrate", "full-atlas", "repair", "expand", "decompile")
+PHASES = ("calibrate", "full-atlas", "repair", "expand", "decompile", "book-v2")
+DECOMPILE_PHASES = ("decompile", "book-v2")  # the decompiler's phases: each its own budget, the same products
 REPAIR_ATTEMPTS = 3  # high-effort attempts the repair phase adds for a flagship with no verified witness
 TRIAGE_MAX = 4_096
 ARBITER_MAX = 8_192
@@ -120,7 +121,8 @@ class RunOptions:
     profile: str | None = None  # local | ember (the bundle's size)
     katex: bool = True  # the KaTeX render check is required (a test may switch it off)
     products: tuple[str, ...] | None = None  # chapters, audit, examples, summary (None: all; summary only on all chapters)
-    r3_fix: int = 1  # fix rounds after an R3 audit that is not faithful (0 or 1)
+    r3_fix: int = 1  # fix rounds behind a version at most, after R3 audits that are not faithful (0..3)
+    r3_effort: str = "high"  # R3's reasoning effort for new audits (high | xhigh)
 
 
 @dataclass
@@ -356,7 +358,7 @@ class RunContext:
             phase=self.opts.phase, step_key=slot_key, tag=make_tag(self.opts.phase, slot_key, 0), kind="call",
             source=self.source))
         k = int(slot["attempts"])
-        if k == 0 and self.opts.phase == "decompile" and slot_key not in self._reused:
+        if k == 0 and self.opts.phase in DECOMPILE_PHASES and slot_key not in self._reused:
             k, recovered = await self._from_ledger(slot_key, schema)
             if recovered is not None:
                 self._reused.add(slot_key)
@@ -371,7 +373,7 @@ class RunContext:
                 return recovered
         if self.stopping:
             raise StopRun(self.stopping, hard=self.hard)
-        if self.opts.phase == "decompile" and k >= MAX_SLOT_ATTEMPTS:
+        if self.opts.phase in DECOMPILE_PHASES and k >= MAX_SLOT_ATTEMPTS:
             raise StepFailed(f"slot {slot_key} was already tried {k} times across runs; it is not paid for again")
         if self.opts.max_calls is not None and self.calls >= self.opts.max_calls:
             self.stop(f"--max-calls {self.opts.max_calls} reached", hard=False)
@@ -1019,7 +1021,7 @@ async def run_pillar(ctx: RunContext, plan: PillarPlan, *, calibrate: bool) -> N
 
 
 async def execute(ctx: RunContext) -> None:
-    if ctx.opts.phase == "decompile":
+    if ctx.opts.phase in DECOMPILE_PHASES:
         from eddie.decompile.run import run_decompile
 
         await run_decompile(ctx)
@@ -1085,11 +1087,11 @@ async def run_phase(settings: Settings, opts: RunOptions, *, sandbox: Any = None
             if done is None or done["status"] != "done":
                 raise StopRun("full-atlas waits for a finished calibrate (chapter 20's R4 chapter); pass --force to skip",
                               hard=True)
-        if opts.phase == "decompile" and not live:
+        if opts.phase in DECOMPILE_PHASES and not live:
             # $0 providers price their calls on the shadow ledger only; an unsettled shadow call must not
             # eat a "budget" that buys nothing (the Ember run of this phase keeps the real phase budget)
             spent, remaining = 0, settings.run_cap_nano
-            log(f"phase decompile on {settings.backend}: $0 (shadow-priced only), no phase budget")
+            log(f"phase {opts.phase} on {settings.backend}: $0 (shadow-priced only), no phase budget")
         else:
             spent = phase_spend_nano(ledger_path_for(settings), opts.phase)
             remaining = settings.run_cap_nano - spent
@@ -1105,7 +1107,7 @@ async def run_phase(settings: Settings, opts: RunOptions, *, sandbox: Any = None
             await gateway.aclose()
             raise StopRun("the key came through META_API_KEY; run live through scripts/ember-live.sh (pipe hand-off)",
                           hard=True)
-        if sandbox is None and opts.phase != "decompile":  # the decompiler renders no witnesses
+        if sandbox is None and opts.phase not in DECOMPILE_PHASES:  # the decompiler renders no witnesses
             sandbox = _default_sandbox(settings, opts, live=live)
         stored = store.meta("pipeline.structured")
         structured = opts.structured if opts.structured is not None else (stored != "0")
@@ -1209,7 +1211,8 @@ AUDITED = (("triage", "decl_full_name"), ("intuitions", "decl_full_name"), ("wit
            ("chapters", "pillar_slug"), ("witness_attempts", "id"))
 # the decompiler's tables (eddie/decompile/store.py), with the region every one of their calls must carry
 PROOF_AUDITED = (("proof_chapters", ("R4.consolidator",)), ("proof_audits", ("R3.arbiter",)),
-                 ("proof_examples", ("R4.consolidator",)), ("proof_summaries", ("R4.consolidator",)))
+                 ("proof_examples", ("R4.consolidator",)), ("proof_summaries", ("R4.consolidator",)),
+                 ("summary_audits", ("R3.arbiter",)))
 SLOT_SUFFIXES = 4  # a decompile step's calls are its slots `<step>:call0` .. `<step>:call3`
 
 
@@ -1252,7 +1255,7 @@ def _audit_proofs(art: sqlite3.Connection, led: sqlite3.Connection | None, probl
                 problems.append(f"{where}: call {call_id} is {billed['state']} (billable={billed['billable']})")
             elif billed["response_id"] != row["response_id"]:
                 problems.append(f"{where}: response id differs from the ledger's")
-            elif not _own_tag(billed["tag"], "decompile", row["step_key"]):
+            elif not any(_own_tag(billed["tag"], ph, row["step_key"]) for ph in DECOMPILE_PHASES):
                 problems.append(f"{where}: call {call_id}'s tag {billed['tag']} is not one of this row's own call slots")
             elif billed["region"] not in regions:
                 problems.append(f"{where}: call {call_id} ran in {billed['region']}, not {' or '.join(regions)}")

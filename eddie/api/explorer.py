@@ -19,8 +19,8 @@ from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import FileResponse
 
 from eddie import paths
+from eddie.api.atlas import NOT_SUMMARY, witness_json
 from eddie.api.atlas import register as register_atlas
-from eddie.api.atlas import witness_json
 from eddie.api.media import register as register_media
 from eddie.planner import chapters as ch
 
@@ -397,7 +397,8 @@ def create_router() -> APIRouter:
                     }
                 out["witnesses"] = [
                     witness_json(w)
-                    for w in con.execute("SELECT * FROM art.witnesses WHERE decl_full_name = ? ORDER BY id", (fn,))
+                    for w in con.execute("SELECT * FROM art.witnesses w WHERE decl_full_name = ? AND "
+                                         f"{NOT_SUMMARY} ORDER BY id", (fn,))
                 ]
                 out["reviews"] = [review_json(v) for v in con.execute(
                     "SELECT * FROM art.reviews WHERE decl_full_name = ? ORDER BY id", (fn,))]
@@ -406,7 +407,8 @@ def create_router() -> APIRouter:
                         {**dict(a), "critique": _json(a["critique"]), "qc": _json(a["qc"])}
                         for a in con.execute(
                             "SELECT attempt, origin, effort, outcome, title, caption, relation, critique, qc, witness_id, source, "
-                            "call_id, response_id FROM art.witness_attempts WHERE decl_full_name = ? ORDER BY attempt, id", (fn,))
+                            "call_id, response_id FROM art.witness_attempts WHERE decl_full_name = ? AND COALESCE(origin, '') NOT LIKE "
+                            "'summary:%' ORDER BY attempt, id", (fn,))
                     ]
                 calls = [x.get("call_id") for x in (out["triage"] or {}, out["intuition"] or {})]
                 calls += [w.get("call_id") for w in out["witnesses"]] + [v.get("call_id") for v in out["reviews"]]

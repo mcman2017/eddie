@@ -530,6 +530,45 @@ def cmd_build_landscape(args: argparse.Namespace) -> int:
     return 0
 
 
+# --- build-mainline and build-figures ----------------------------------------------------------
+
+
+def cmd_build_mainline(args: argparse.Namespace) -> int:
+    from eddie.pipeline.select import open_cone
+    from eddie.planner.mainline import MainlineError, build_mainline, write_mainline
+
+    settings = load_settings()
+    cone = Path(args.cone) if args.cone else settings.data_dir / "index" / "eddie_cone.sqlite"
+    index = Path(args.index) if args.index else settings.index_path
+    for need in (cone, index):
+        if not need.exists():
+            raise ConfigError(f"missing {need}: build the index and the cone first (make cone)")
+    con = open_cone(cone, index)
+    try:
+        data = build_mainline(con)
+    except MainlineError as exc:
+        raise ConfigError(str(exc)) from exc
+    finally:
+        con.close()
+    out = write_mainline(data, Path(args.out) if args.out else paths.landscape_dir())
+    names = {n["id"]: n["name"] for n in data["nodes"]}
+    for e in data["edges"]:
+        _out(f"  {names[e['from']]} -> {names[e['to']]}: {e['hops']} step(s)" + (" (weak)" if e["weak"] else ""))
+    _out(f"main line $0: {len(data['anchors'])} anchors, {len(data['nodes'])} declarations, chapters "
+         f"{', '.join(str(c) for c in data['chapters_on_line'])}; wrote {out} (sha {data['sha'][:12]})")
+    return 0
+
+
+def cmd_build_figures(args: argparse.Namespace) -> int:
+    from eddie.planner.summary_figures import build_figures, write_figures
+
+    settings = load_settings()
+    data = build_figures(settings, quick=args.quick, log=_out)
+    out = write_figures(data, Path(args.out) if args.out else paths.landscape_dir())
+    _out(f"summary figures $0 (mpmath, numpy; no model): wrote {out} ({out.stat().st_size:,} bytes)")
+    return 0
+
+
 # --- seed-demo --------------------------------------------------------------------------------
 
 
@@ -719,7 +758,7 @@ def _decompile_dry_run(args: argparse.Namespace, provider: str, db: Path, opts: 
     cap = parse_usd(args.max_spend_usd, name="--max-spend-usd") if args.max_spend_usd else DEFAULT_RUN_CAP_USD
     fc = forecast_products(settings, provider=provider, chapters=opts.chapters, passes=opts.passes,
                            products=products_for(opts), r3_fix=opts.r3_fix, db=db, cap_nano=usd_to_nano(cap),
-                           profile=opts.profile)
+                           profile=opts.profile, phase=opts.phase, r3_effort=opts.r3_effort)
     for line in render_products(fc):
         _out(line)
     return 0 if (provider != "ember" or fc.fits) else 3
@@ -738,11 +777,18 @@ def cmd_decompile_run(args: argparse.Namespace) -> int:
         raise ConfigError("--passes must be within 1..6")
     if args.max_minutes is not None and not 0 < args.max_minutes <= 240:
         raise ConfigError("--max-minutes must be within (0, 240]")
-    if args.r3_fix not in (0, 1):
-        raise ConfigError("--r3-fix must be 0 or 1 (a fix round is never repeated)")
-    opts = RunOptions(phase="decompile", concurrency=1, db=db, chapters=_chapter_list(args.chapters), passes=args.passes,
+    from eddie.decompile.run import AUDIT_EFFORTS, DECOMPILE_PHASES, MAX_FIX_ROUNDS
+
+    if not 0 <= args.r3_fix <= MAX_FIX_ROUNDS:
+        raise ConfigError(f"--r3-fix must be within 0..{MAX_FIX_ROUNDS} (fix rounds behind a version, counted across runs)")
+    if args.r3_effort not in AUDIT_EFFORTS:
+        raise ConfigError(f"--r3-effort must be one of {', '.join(AUDIT_EFFORTS)}")
+    if args.phase not in DECOMPILE_PHASES:
+        raise ConfigError(f"--phase must be one of {', '.join(DECOMPILE_PHASES)}")
+    opts = RunOptions(phase=args.phase, concurrency=1, db=db, chapters=_chapter_list(args.chapters), passes=args.passes,
                       provider=provider, profile=args.profile, katex=not args.no_katex, max_calls=args.max_calls,
-                      max_minutes=args.max_minutes, products=_products(args.products), r3_fix=args.r3_fix)
+                      max_minutes=args.max_minutes, products=_products(args.products), r3_fix=args.r3_fix,
+                      r3_effort=args.r3_effort)
     if args.dry_run:
         return _decompile_dry_run(args, provider, db, opts)
     check_lock(provider, os.environ, key_held=key_is_held())
@@ -766,7 +812,7 @@ def cmd_decompile_run(args: argparse.Namespace) -> int:
 
         fc = forecast_products(settings, provider=provider, chapters=opts.chapters, passes=opts.passes,
                                products=products_for(opts), r3_fix=opts.r3_fix, db=db, cap_nano=settings.run_cap_nano,
-                               profile=opts.profile)
+                               profile=opts.profile, phase=opts.phase, r3_effort=opts.r3_effort)
         for line in render_products(fc):
             _out(line)
         if not fc.fits:
@@ -914,11 +960,14 @@ def cmd_decompile_promote(args: argparse.Namespace) -> int:
     settings = load_settings()
     preview = Path(args.src).expanduser()
     try:
-        info = promote(settings, preview, out=Path(args.out).expanduser() if args.out else None, log=_out)
+        info = promote(settings, preview, out=Path(args.out).expanduser() if args.out else None, log=_out,
+                       allow_stale_summary=args.allow_stale_summary)
     except PromoteError as exc:
         raise ConfigError(str(exc)) from exc
     _out(f"promoted {info['chapters']} Ember chapters, {info['audits']} R3 audits, {info['examples']} worked examples"
-         + (f" and summary version {info['summary']}" if info["summary"] else " (no summary)") + f" -> {info['path']}")
+         + (f", the main line (version {info['mainline']})" if info["mainline"] else "")
+         + (f" and summary version {info['summary']}" if info["summary"] else " (no summary)")
+         + (f" with its R3 audit ({info['summary_audit']})" if info["summary_audit"] else "") + f" -> {info['path']}")
     _out("  statements only; receipts rebuilt from the ledger; the next `release build` ships it")
     return 0
 
@@ -958,6 +1007,15 @@ def cmd_decompile_products(args: argparse.Namespace) -> int:
                      f"({len(json.loads(r['steps']))} steps)")
                 for p_ in json.loads(r["problems"])[:6]:
                     _out(f"      PROBLEM  {p_}")
+        if "summary_audits" in tables:
+            _out("R3 audits of the summary")
+            for r in con.execute("SELECT * FROM summary_audits ORDER BY id"):
+                findings = [i for i in json.loads(r["items"]) if i["verdict"] != "faithful"]
+                _out(f"  v{r['summary_version']:<3} round {r['round']} {r['status']:<8} {r['source']:<7} "
+                     f"{r['verdict'] or '-':<11} {len(json.loads(r['items']))} items, {len(findings)} findings")
+                if args.text and r["status"] == "passing":
+                    for line in (r["notes_md"] or "").splitlines():
+                        _out(f"      {line}")
     finally:
         con.close()
     return 0
@@ -1136,6 +1194,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--surrogates", type=int, help="torus surrogates for the chance baseline (default 199, 0 skips)")
     p.set_defaults(func=cmd_build_landscape)
 
+    p = sub.add_parser("build-mainline", help="$0 the main line: exact reference paths from the theta chain to RH")
+    p.add_argument("--index")
+    p.add_argument("--cone")
+    p.add_argument("--out", help="output directory (default data/index/landscape)")
+    p.set_defaults(func=cmd_build_mainline)
+
+    p = sub.add_parser("build-figures", help="$0 data for the summary's figures: ζ in polar form and the √x ceiling")
+    p.add_argument("--out", help="output directory (default data/index/landscape)")
+    p.add_argument("--quick", action="store_true", help="small grids (seconds); for smoke tests")
+    p.set_defaults(func=cmd_build_figures)
+
     p = sub.add_parser("seed-demo", help="$0 sandbox witnesses for the explorer (labeled seed, never Ember)")
     p.add_argument("--cone")
     p.add_argument("--quick", action="store_true", help="small grids (seconds); for smoke tests")
@@ -1190,8 +1259,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-calls", type=int)
     p.add_argument("--max-minutes", type=float)
     p.add_argument("--no-katex", action="store_true", help="mock rehearsals only: skip the KaTeX render check")
-    p.add_argument("--products", help="chapters,audit,examples,summary (default all; the summary only with --chapters all)")
-    p.add_argument("--r3-fix", type=int, default=1, help="fix rounds after an R3 audit that is not faithful (0 or 1)")
+    p.add_argument("--products", help="mainline,chapters,audit,examples,summary,summary-audit (default chapters,audit,"
+                                      "examples,summary; the summary only with --chapters all)")
+    p.add_argument("--r3-fix", type=int, default=1,
+                   help="fix rounds behind a version at most, after R3 audits that are not faithful (0..3)")
+    p.add_argument("--r3-effort", default="high", help="R3's effort for new audits: high or xhigh (a second opinion "
+                                                       "re-audits a version found faithful at a lower effort)")
+    p.add_argument("--phase", default="decompile", help="the budget phase: decompile, or book-v2 (the chapters revised "
+                                                        "around the main line)")
     p.add_argument("--dry-run", action="store_true",
                    help="$0: what each product would send and cost; builds no gateway and reads no key")
     p.set_defaults(func=cmd_decompile_run)
@@ -1222,6 +1297,8 @@ def build_parser() -> argparse.ArgumentParser:
     p = dc.add_parser("promote", help="write data/state/proof_public.sqlite: audit-clean Ember rows only, statements only")
     p.add_argument("--from", dest="src", required=True, help="the preview database")
     p.add_argument("--out", help="default: data/state/proof_public.sqlite")
+    p.add_argument("--allow-stale-summary", action="store_true",
+                   help="promote even when the summary was written from other chapter versions (it is then left out)")
     p.set_defaults(func=cmd_decompile_promote)
 
     p = dc.add_parser("mathlib-fetch", help="download the pinned Mathlib folders the bundles quote (data/raw/mathlib-refs)")
