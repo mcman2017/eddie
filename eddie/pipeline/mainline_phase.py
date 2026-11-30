@@ -330,7 +330,13 @@ def forecast_lines(fc: Any, req: Any, con: sqlite3.Connection, done: set[str], o
         return
     art = sqlite3.connect(f"file:{opts.db}?mode=ro", uri=True) if opts.db and Path(opts.db).exists() else None
     glossed = {r[0] for r in art.execute("SELECT decl_full_name FROM triage WHERE source = 'ember'")} if art else set()
+    drawn: dict[str, int] = {}  # figure step -> its verified witness (a drawn figure still owes its caption check)
     if art:
+        for key, result in art.execute("SELECT step_key, result FROM pipeline_steps WHERE step_key LIKE 'figure:summary:%' "
+                                       "AND status = 'done'"):
+            wid = json.loads(result or "{}").get("verified")
+            if wid:
+                drawn[key] = int(wid)
         art.close()
     plans = deep_read_plans(con, ml, limit=opts.mainline_triage, glossed=glossed, hops=opts.mainline_hops)
     size = max(1, opts.batch_size)
@@ -343,7 +349,14 @@ def forecast_lines(fc: Any, req: Any, con: sqlite3.Connection, done: set[str], o
             fc.add("R1.triage", req("R1.triage", opts.triage_effort, TRIAGE_MAX, prompts.TRIAGE, text, "triage"), TRIAGE_MAX)
     targets = step_targets(con, ml, summary_steps(data_dir), chapter_facts(con)) if opts.mainline_figures else []
     for t in targets:
-        if f"figure:summary:{t['step']}" in done:
+        key = f"figure:summary:{t['step']}"
+        if key in done:
+            wid = drawn.get(key)
+            if wid and f"caption:{wid}" not in done:  # drawn, but R3 has not checked its caption yet
+                tc = card(con, t["decl_id"])
+                check = "\n".join([render(tc, with_context=False), f"brief: {t['brief']}", f"caption: {FILL_WORDS}"])
+                fc.add("R3.arbiter", req("R3.arbiter", opts.arbiter_effort, CAPTION_MAX, CAPTION_CHECK, check, TEXT,
+                                         summary="concise"), CAPTION_MAX)
             continue
         tc, nbs = card(con, t["decl_id"]), neighbours(con, t["decl_id"])
         base = "\n".join([render(tc, label="target"), f"brief: {t['brief']}", f"gloss: {FILL_WORDS}",
