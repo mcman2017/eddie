@@ -68,8 +68,10 @@ SYMBOLS = (  # (TeX pattern, Lean words, any of which the source should contain)
 )
 NUMBER = re.compile(r"(?<![\w.])(\d{2,})(?![\w.])")
 # words in a statement that each require a matching hypothesis in the Lean it cites
-HYPOTHESIS_WORDS = (("primitive", r"\bprimitive\b(?!\s+(?:\w+\s+)?(?:roots?|elements?|ideals?|idempotents?|vectors?|"
-                                    r"polynomials?|parts?|forms?|subgroups?))", r"[Pp]rimitive"),)  # (word, in the prose, in the Lean)
+# (word, in the prose, in the Lean): "primitive" adds a hypothesis only when it qualifies a character (a primitive root,
+# frame or element is other mathematics); a narrowing of the old rule, which caught any "primitive"
+HYPOTHESIS_WORDS = (("primitive", r"\bprimitive\s+(?:\w+\s+)?(?:characters?\b|χ|\$?\\chi)|(?:χ|\\chi\$?)\s+(?:is\s+)?primitive\b|"
+                                  r"\bcharacters?\s+(?:\w+\s+){0,2}(?:are|is)\s+primitive\b", r"[Pp]rimitive"),)
 EQUIV_PROSE = re.compile(r"\b(?:equivalent|if and only if|iff)\b", re.I)
 EQUIV_TEX = re.compile(r"\\(?:iff|Leftrightarrow|Longleftrightarrow|leftrightarrow)\b")
 EQUIV_LEAN = re.compile(r"↔|\bIff\b|_iff\b|\biff\b")

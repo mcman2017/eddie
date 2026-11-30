@@ -97,6 +97,8 @@ def test_richer_mathematics_is_not_mistaken_for_statistics_or_slips():
     assert not TRIVIAL_WRONG.search(r"\sum_{n \ge 1} \frac{x^{-2n}}{2n}") and TRIVIAL_WRONG.search("zeros at $-2n$")
     said = HYPOTHESIS_WORDS[0][1]
     assert not re.search(said, "a primitive root of unity", re.I) and re.search(said, "a primitive character", re.I)
+    assert not re.search(said, "A local primitive frame and a change of representative", re.I)  # chapter 9 said this
+    assert re.search(said, "if $\\chi$ is primitive", re.I) and re.search(said, "for primitive $\\chi$", re.I)
 
 
 def test_a_remark_anchor_never_makes_a_chapter_analytic_but_the_crosswalk_may_opt_it_in():
