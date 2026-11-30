@@ -519,6 +519,19 @@ async function main() {
                open: (() => { const b = __vm.box('[data-testid=summary-step-open]'); return b ? Math.round(b.h) : 0; })() }; })()`);
     check(cards.n === chapters.length && cards.inside === cards.n, `${name}: the summary shows ${cards.n} steps, all inside the screen`);
     if (dev.touch) check(cards.open >= 40, `${name}: a step's open target is ${cards.open} px tall`);
+    // book v3 and the remark crosswalk: the new blocks stay inside the screen, and their targets are tappable
+    const v3 = await evaluate(`(() => {
+      const inside = (sel) => [...document.querySelectorAll(sel)].map((el) => __vm.box(el)).filter((b) => b && b.w > 0)
+        .every((b) => b.x >= -1 && b.right <= innerWidth + 1);
+      const deep = __vm.box('[data-testid=step-deep-dive]');
+      return { keys: document.querySelectorAll('[data-testid=step-key]').length, panel: !!document.querySelector('[data-testid=remark-panel]'),
+               inside: inside('[data-testid=step-intuition]') && inside('[data-testid=remark-row]') && inside('[data-testid=summary-horizon]')
+                 && inside('[data-testid=summary-arc]'),
+               deep: deep ? Math.round(deep.h) : 0 }; })()`);
+    if (v3.keys || v3.panel) {
+      check(v3.inside, `${name}: the overview, the intuitions, the milestones and the horizon stay inside the screen`);
+      if (dev.touch && v3.deep) check(v3.deep >= 36, `${name}: Deep dive is ${v3.deep} px tall`);
+    }
     await shot(`${label}-${name}-summary`);
     const target = chapters[Math.min(2, chapters.length - 1)];
     await evaluate(`__vm.scrollTo('[data-testid=summary-step][data-step="${target.chapter}"]', 'center')`);

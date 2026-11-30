@@ -514,6 +514,62 @@ async function main() {
     check(human.rows > 0 && human.audit && human.errors === 0, `the human proof shows ${human.rows} steps beside ${human.cites} Lean statements, and R3's audit`);
     await shot("25-summary-human");
   }
+  // 6b') book v3: the overview, each step's intuition and key formula, Deep dive, the remark's milestones
+  if (sum.format === "v3") {
+    await open("view=summary");
+    await until(`document.querySelectorAll('[data-testid=summary-step]').length === ${sum.steps.length}`, "the summary's steps (v3)");
+    check(await evaluate("!!document.querySelector('[data-testid=summary-overview]')"), "v3: 'How the proof works' heads the summary");
+    const keyed = sum.steps.filter((s) => s.key_tex).length;
+    await until(`document.querySelectorAll('[data-testid=step-key] .katex').length >= ${keyed}`, "every key formula typeset");
+    const v3 = await evaluate("({ keys: document.querySelectorAll('[data-testid=step-key]').length, keyErrors: document.querySelectorAll('[data-testid=step-key] .katex-error').length, intuitions: document.querySelectorAll('[data-testid=step-intuition]').length, deep: document.querySelectorAll('[data-testid=step-deep-dive]').length, horizon: !!document.querySelector('[data-testid=summary-horizon]') })");
+    check(v3.keys === keyed && v3.keyErrors === 0, `v3: ${v3.keys} key formulas, none with a KaTeX error`);
+    check(v3.intuitions === sum.steps.filter((s) => s.intuition_md).length, `v3: ${v3.intuitions} steps say why they matter`);
+    check(v3.deep === sum.steps.length, "v3: every step has a Deep dive");
+    check(!sum.horizon_md || v3.horizon, "v3: the horizon is on the page");
+    const deep = sum.steps.find((s) => s.has_proof) ?? sum.steps[0];
+    await evaluate(`document.querySelector('[data-testid=summary-step][data-step="${deep.step}"]').scrollIntoView({ block: 'center' })`);
+    await sleep(150);
+    check(await click(`[data-testid=summary-step][data-step="${deep.step}"] [data-testid=step-deep-dive]`), `clicked step ${deep.step}'s Deep dive`);
+    await until("!!document.querySelector('[data-testid=human-proof]') || !!document.querySelector('[data-testid=chapter-guide]')", "the deep dive to open");
+    check((await evaluate("location.hash")).includes("guide=human") && (await evaluate("location.hash")).includes(`chapter=${deep.slug}`),
+      "v3: Deep dive opens the chapter's human proof");
+    await shot("24b-summary-deep-dive");
+  }
+  if (sum.crosswalk) {
+    await open("view=summary");
+    await until("document.querySelectorAll('[data-testid=remark-row]').length > 0", "the remark's milestones");
+    const rows = await evaluate("document.querySelectorAll('[data-testid=remark-row]').length");
+    check(rows === sum.crosswalk.milestones.length, `the remark panel lists its ${sum.crosswalk.milestones.length} milestones (${rows})`);
+    const panelErrors = await evaluate("document.querySelectorAll('[data-testid=remark-panel] .katex-error').length");
+    check(panelErrors === 0, "the milestones' formulas typeset without a KaTeX error");
+    const named = sum.crosswalk.milestones.find((m) => m.chapters.length > 0);
+    if (named) {
+      await evaluate(`document.querySelector('[data-testid=remark-row][data-n="${named.n}"]').scrollIntoView({ block: 'center' })`);
+      await sleep(150);
+      check(await click(`[data-testid=remark-row][data-n="${named.n}"] [data-testid=remark-chapter]`), `clicked milestone ${named.n}'s first chapter`);
+      const slug = sum.steps.find((s) => s.chapter === named.chapters[0])?.slug;
+      await until(`document.querySelector('[data-testid=chapter-guide]')?.dataset.slug === ${JSON.stringify(slug)}`, "the milestone's chapter to open");
+      check(true, `milestone ${named.n} opens chapter ${named.chapters[0]}`);
+      await shot("24c-summary-remark");
+    }
+    const noted = sum.steps.find((s) => (s.remark ?? []).length > 0 && s.has_proof);
+    const bare = sum.steps.find((s) => (s.remark ?? []).length === 0 && s.has_proof);
+    if (noted) {
+      await open(`view=summary&chapter=${noted.slug}&guide=human`);
+      await until("!!document.querySelector('[data-testid=human-proof]')", "the human proof of a chapter with milestones");
+      check(await evaluate("document.querySelectorAll('[data-testid=remark-strip-item]').length") === noted.remark.length,
+        `the human proof of chapter ${noted.chapter} shows where it sits in the remark`);
+    }
+    if (bare) {
+      await open(`view=summary&chapter=${bare.slug}&guide=human`);
+      await until("!!document.querySelector('[data-testid=human-proof]')", "the human proof of a chapter without milestones");
+      check(await evaluate("!document.querySelector('[data-testid=remark-strip]')"), `chapter ${bare.chapter} carries no milestone and shows no empty strip`);
+    }
+  }
+  const remarkLine = await evaluate("fetch('/api/summary/figures').then(r => r.json()).then(d => (d.remark && d.remark.text) || '')");
+  check(!/claude|anthropic|openai/i.test(remarkLine), "the main line's line from the remark names no assistant or company");
+  await open("view=summary");
+  await until(`document.querySelectorAll('[data-testid=summary-step]').length === ${sum.steps.length}`, "the summary again");
   const uses = sum.steps.find((s) => s.uses.length > 0);
   if (uses) {
     await evaluate(`document.querySelector('[data-testid=summary-step][data-step="${uses.step}"]').scrollIntoView({ block: 'center' })`);
@@ -580,6 +636,8 @@ async function main() {
   await until(`document.querySelector('[data-testid=chapter-guide]')?.dataset.slug === ${JSON.stringify(last)}`, "cinema: the last chapter in the drawer");
   check(await evaluate("!document.querySelector('[data-testid=guide-view-switch], [data-testid=proof-view], [data-testid=human-proof], [data-testid=read-summary]')"),
     "cinema: the drawer reads as before (no proof tabs, no summary link)");
+  check(await evaluate("!document.querySelector('[data-testid=guide-remark], [data-testid=remark-strip], [data-testid=remark-panel], [data-testid=remark-badge]')"),
+    "cinema: nothing of the remark crosswalk is drawn");
 
   // 7) frame pacing (software GL here: an upper bound on trouble, not a prediction)
   const frames = await evaluate("new Promise((done) => { const t = []; const step = (now) => { t.push(now); if (t.length < 90) requestAnimationFrame(step); else { const d = t.slice(1).map((v, i) => v - t[i]).sort((a, b) => a - b); done({ median: d[Math.floor(d.length / 2)], p95: d[Math.floor(d.length * 0.95)] }); } }; requestAnimationFrame(step); })");
