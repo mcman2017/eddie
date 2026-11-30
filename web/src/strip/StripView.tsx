@@ -252,6 +252,11 @@ export default function StripView({ active, chapter, onChapter, cinema, compact,
 
   const ready = status === "ready" && land != null;
 
+  // the voice-over is fetched as soon as the view is up, so Play starts it at once (a capture fetches nothing)
+  useEffect(() => {
+    if (ready && !blocked) void narrator().preload();
+  }, [ready, blocked]); // eslint-disable-line react-hooks/exhaustive-deps
+
   useEffect(() => {
     const host = hostRef.current;
     if (!host || !ready) return;
@@ -413,8 +418,16 @@ export default function StripView({ active, chapter, onChapter, cinema, compact,
       return;
     }
     lastShot.current = -1;
-    // inside the click (or key press): the only moment a browser lets a page start sound
-    if (!blockedRef.current) narrator().prime();
+    // Inside the click (or key press): the only moment a browser lets a page start sound. The first
+    // shot's clip starts here rather than when the clock does: on a moved camera the clock first waits
+    // for the flight back to the opening frame (up to 2.2 s), and the voice would wait with it. A clip
+    // that starts early also ends early, so the next shot never cuts it off.
+    if (!blockedRef.current) {
+      const n = narrator();
+      n.prime();
+      lastShot.current = 0;
+      void n.play(0, 0);
+    }
     engine.playTour();
     reveal();
   };

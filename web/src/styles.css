@@ -77,10 +77,13 @@ pre {
   min-width: 0;
 }
 
+/* a link home that looks exactly like the plain title it was */
 .brand {
   font-size: 22px;
   font-weight: 700;
   letter-spacing: -0.01em;
+  color: inherit;
+  text-decoration: none;
 }
 
 .brand-sub {
@@ -451,9 +454,10 @@ pre {
   color: var(--ink);
 }
 
+/* the pointer's readout stays above every box on the view, the open findings card (3) included */
 .tooltip {
   position: absolute;
-  z-index: 2;
+  z-index: 4;
   display: grid;
   gap: 2px;
   max-width: 340px;

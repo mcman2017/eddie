@@ -150,8 +150,7 @@ const note = (what) => console.log(`note ${what}`);
 async function connect() {
   for (let i = 0; i < 60; i++) {
     try {
-      const target = await (await fetch(`http://127.0.0.1:${port}/json/new?about:blank`, { method: "PUT" })).json();
-      return target.webSocketDebuggerUrl;
+      return await (await fetch(`http://127.0.0.1:${port}/json/new?about:blank`, { method: "PUT" })).json();
     } catch {
       await sleep(250);
     }
@@ -160,15 +159,28 @@ async function connect() {
 }
 
 async function main() {
-  const ws = new WebSocket(await connect());
-  await new Promise((r, j) => {
-    ws.onopen = r;
-    ws.onerror = j;
-  });
+  // the checks drive one tab at a time; attach() opens a new one and closes the last (see freshTab)
+  let ws = null;
+  let tab = null;
+  const attach = async () => {
+    const target = await connect();
+    const sock = new WebSocket(target.webSocketDebuggerUrl);
+    await new Promise((r, j) => {
+      sock.onopen = r;
+      sock.onerror = j;
+    });
+    sock.onmessage = onMessage;
+    const [old, oldTab] = [ws, tab];
+    [ws, tab] = [sock, target.id];
+    if (old) {
+      old.close();
+      await fetch(`http://127.0.0.1:${port}/json/close/${oldTab}`).catch(() => undefined);
+    }
+  };
   let next = 0;
   const waiting = new Map();
   const errors = [];
-  ws.onmessage = (m) => {
+  const onMessage = (m) => {
     const msg = JSON.parse(m.data);
     if (msg.id && waiting.has(msg.id)) {
       const { ok, bad } = waiting.get(msg.id);
@@ -179,6 +191,7 @@ async function main() {
     else if (msg.method === "Runtime.consoleAPICalled" && msg.params.type === "error") errors.push(msg.params.args.map((a) => a.value ?? a.description).join(" "));
     else if (msg.method === "Log.entryAdded" && msg.params.entry.level === "error") errors.push(`${msg.params.entry.text} ${msg.params.entry.url ?? ""}`);
   };
+  await attach();
   const send = (method, params = {}) => new Promise((ok, bad) => {
     const id = ++next;
     waiting.set(id, { ok, bad });
@@ -274,10 +287,22 @@ async function main() {
   };
   const dist = (a, b) => Math.hypot(...a.map((v, i) => v - b[i]));
 
-  await send("Page.enable");
-  await send("Runtime.enable");
-  await send("Log.enable");
-  await send("Page.addScriptToEvaluateOnNewDocument", { source: HELPERS });
+  const setup = async () => {
+    await send("Page.enable");
+    await send("Runtime.enable");
+    await send("Log.enable");
+    await send("Page.addScriptToEvaluateOnNewDocument", { source: HELPERS });
+  };
+  await setup();
+  // Headless Chrome's emulated touch breaks a tab after a two-finger pinch on a phone-sized screen once the site
+  // has a favicon: from the next page on, a tap reaches the page as a bare click, with no touch or pointer events,
+  // so nothing drawn on a canvas can be tapped. The same build with no favicon (or a fresh tab) is not affected,
+  // and the app's code plays no part in it, so each page after a pinch is opened in a fresh tab.
+  const freshTab = async (dev) => {
+    await attach();
+    await setup();
+    await emulate(dev);
+  };
 
   const chapters = await (await fetch(`${base}/api/chapters`)).json().then((j) => j.chapters);
   const last = chapters[chapters.length - 1].slug;
@@ -427,7 +452,8 @@ async function main() {
       const y1 = await evaluate("window.scrollY");
       check(y1 > y0 + 60, `${name}: a swipe beside the view scrolls the page (${Math.round(y0)} to ${Math.round(y1)})`);
 
-      // a tap on a zero reads it out (touch has no hover), inside the view
+      // a tap on a zero reads it out (touch has no hover), inside the view (a fresh tab after the pinch: see freshTab)
+      await freshTab(dev);
       await open("freeze=12.5");
       await ready();
       await evaluate("__vm.scrollTo('.strip-host', 'start')");
@@ -475,6 +501,13 @@ async function main() {
       check(s1 > s0 * 1.3, `${name}: two fingers zoom the wheel (scale ${s0.toFixed(2)} to ${s1.toFixed(2)})`);
     }
     await shot(`${label}-${name}-wheel-touched`);
+    if (dev.touch) {
+      // after the pinch, the search runs on the wheel in a fresh tab (see freshTab)
+      await freshTab(dev);
+      await open("view=wheel");
+      await until("!!window.__eddieMap && !!__vm.box('.map-canvas')", `${name}: the wheel again, in a fresh tab`);
+      await sleep(700);
+    }
     check(await press(dev, ".search input"), `${name}: tapped the search box`);
     await send("Input.insertText", { text: "allChi" });
     await until("!!__vm.box('.search-hits')", `${name}: search results`);

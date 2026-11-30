@@ -1,7 +1,7 @@
 UV ?= uv
 PY := $(UV) run python
 
-.PHONY: setup test lint fmt hygiene sample fetch index stats cone landscape mainline crosswalk figures plan seed dev api web web-build docker compose-up compose-down k8s-validate sandbox-image rehearse narration sync-demo-video
+.PHONY: setup test lint fmt hygiene sample fetch index stats cone landscape mainline crosswalk figures plan seed dev api web web-build docker compose-up compose-down k8s-validate sandbox-image rehearse narration favicon sync-demo-video
 
 setup: ## install Python deps into .venv and web deps into web/node_modules
 	$(UV) sync
@@ -63,6 +63,9 @@ rehearse: ## $0 end-to-end calibrate on the mock backend, into data/state/rehear
 VOICE ?= am_michael
 narration: ## render the visual tour's voice-over to web/public/audio/tour/ (Kokoro, local CPU, $0)
 	$(UV) run --group voice python scripts/build_tour_narration.py --voice $(VOICE) --audition
+
+favicon: ## the E-for-Ember icon (favicon.svg, favicon.ico, apple-touch-icon.png) in web/public/ (Pillow, $0)
+	$(PY) scripts/build_favicon.py
 
 sync-demo-video: ## copy the latest film from ~/eddie-demo/out into data/media/ (read-only there)
 	scripts/sync_demo_video.sh

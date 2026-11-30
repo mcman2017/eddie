@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 // Drives headless Chrome over the DevTools protocol to check the 3D critical strip end to end:
 // WebGL comes up on a light sky, every mode and camera preset renders, a beacon click opens its
-// chapter, the visual tour and its five shots land on their frames, the capture layout puts the
-// drawer away, and nothing logs an error. Loopback only; needs Node 22+ (built-in
+// chapter, the visual tour and its five shots land on their frames (and the tour and its voice start
+// with the click), the findings card opens on top, Eddie in the top bar goes home, the capture layout
+// puts the drawer away, and nothing logs an error. Loopback only; needs Node 22+ (built-in
 // WebSocket and fetch) and a running app (make api after npm --prefix web run build, or make dev).
 //
 //   node scripts/verify_strip.mjs [--base http://127.0.0.1:8765] [--out data/verify] [--port 9333]
@@ -125,6 +126,25 @@ async function main() {
     }
     return true;
   };
+  // Stamps the next click on Play inside the page: when it landed, the first frame after it, and how many
+  // frames ran before the tour's clock first stepped. Software GL here can stall every frame (or the whole
+  // page) for a second after a click, so the tour is judged against frames, never against wall time alone.
+  const probeTourClick = () => evaluate(`(() => { const m = window.__tourStart = { click: 0, frame: 0, moved: 0, held: 0 };
+    document.querySelector('[data-testid=tour-play]').addEventListener('click', () => { m.click = performance.now(); }, { capture: true, once: true });
+    const loop = () => {
+      if (m.click && !m.frame) m.frame = performance.now();
+      if (m.click && window.__eddieStrip.tour().t > 0) { m.moved = performance.now(); return; }
+      if (m.click) m.held++;
+      requestAnimationFrame(loop);
+    };
+    requestAnimationFrame(loop); })()`);
+  // a short left-button drag across the canvas from (x, y): the camera turns, as under a hand
+  const drag = async (x, y) => {
+    await send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y, button: "none" });
+    await send("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", clickCount: 1 });
+    for (let k = 1; k <= 6; k++) await send("Input.dispatchMouseEvent", { type: "mouseMoved", x: x + 25 * k, y: y + 6 * k, button: "left", buttons: 1 });
+    await send("Input.dispatchMouseEvent", { type: "mouseReleased", x: x + 150, y: y + 36, button: "left", clickCount: 1 });
+  };
 
   await send("Page.enable");
   await send("Runtime.enable");
@@ -191,6 +211,37 @@ async function main() {
   check(await click("[data-testid=findings-toggle]"), "closed the findings card");
   await sleep(100);
   await shot("01-strip-overview");
+
+  // 1b) below about 1900 px wide the findings card opens over the caption (and below about 1520 over
+  //     the film card): it must be the box on top. The caption takes no pointer events, so it is given
+  //     them for the probe only; elementFromPoint then names whichever box is painted on top.
+  await send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+  await open("freeze=12.5");
+  await ready();
+  check(await click("[data-testid=findings-toggle]"), "opened the findings card at 1440x900");
+  await sleep(150);
+  const onTop = await evaluate(`(() => {
+    const c = document.querySelector('.strip-card')?.getBoundingClientRect();
+    if (!c) return { caption: 'no card', film: 'no card' };
+    const probe = (sel) => {
+      const el = document.querySelector(sel);
+      if (!el) return 'absent';
+      const r = el.getBoundingClientRect();
+      const x0 = Math.max(c.left, r.left), x1 = Math.min(c.right, r.right), y0 = Math.max(c.top, r.top), y1 = Math.min(c.bottom, r.bottom);
+      if (x1 - x0 < 4 || y1 - y0 < 4) return 'apart';
+      const was = el.style.pointerEvents;
+      el.style.pointerEvents = 'auto';
+      const hit = document.elementFromPoint((x0 + x1) / 2, (y0 + y1) / 2);
+      el.style.pointerEvents = was;
+      return hit?.closest('.strip-card') ? 'card' : hit?.closest(sel) ? 'the other box' : (hit?.tagName ?? 'nothing').toLowerCase();
+    };
+    return { caption: probe('.strip-caption'), film: probe('.film-card, .film-pill') };
+  })()`);
+  check(onTop.caption === "card", `at 1440 px the findings card opens over the caption (at their overlap: ${onTop.caption})`);
+  check(onTop.film === "card" || onTop.film === "apart" || onTop.film === "absent", `at 1440 px the findings card opens over the film card (${onTop.film})`);
+  await shot("21b-findings-1440");
+  check(await click("[data-testid=findings-toggle]"), "closed the findings card at 1440x900");
+  await send("Emulation.setDeviceMetricsOverride", { width: 1920, height: 1080, deviceScaleFactor: 1, mobile: false });
 
   // 2) every deterministic state
   const shots = [
@@ -299,6 +350,24 @@ async function main() {
   await until("/Zero 2 of 12/.test(document.querySelector('.strip-hud')?.textContent ?? '')", "the second partial to enter");
   check(await click("[data-testid=harmonics-play]"), "stopped the chord");
 
+  // 5a) Eddie in the top bar goes home: the bare page, freshly loaded, so an open proof, the wave and
+  //     a camera moved by hand all come back to where a new visit starts (a live page, never frozen)
+  await open(`chapter=${last}&mode=wave${lastDetail.proof ? "&guide=human" : ""}`);
+  await ready();
+  if (lastDetail.proof) await until("!!document.querySelector('[data-testid=human-proof]')", "the human proof, before going home");
+  await drag(400, 620);
+  await sleep(300);
+  const away = await evaluate("window.__eddieStrip.state()");
+  check(away.morph === 1 && Math.hypot(...away.camera.map((v, i) => v - before[i])) > 1, "away from the start: a chapter open, the wave on, the camera moved by hand");
+  check((await evaluate("document.querySelector('[data-testid=brand-home]')?.getAttribute('href')")) === "/", "Eddie in the top bar links to the bare page");
+  check(await click("[data-testid=brand-home]"), "clicked Eddie in the top bar");
+  await until("location.hash === '' && !!document.querySelector('[data-testid=atlas-contents]') && document.documentElement.dataset.strip === 'ready' && window.__eddieStrip.settled()", "Eddie to load the start page");
+  const home = await evaluate("({ s: window.__eddieStrip.state(), url: location.pathname + location.search + location.hash, tab: document.querySelector('.view-tabs [role=tab][aria-selected=true]')?.textContent ?? '' })");
+  const homeOff = Math.hypot(...home.s.camera.map((v, i) => v - before[i]));
+  check(home.url === "/" && home.s.morph === 0 && /3D/.test(home.tab) && homeOff < 0.01,
+    `Eddie opens the start page: no chapter, the zeta strip, the opening camera (${homeOff.toFixed(3)} from a fresh load's)`);
+  await shot("11b-home-after-eddie");
+
   // 5b) the visual tour, frame by frame. A frozen page can be put on any frame of the tour, so
   //     each shot is captured exactly, and each pill must land on its shot's key frame.
   await open("freeze=12.5");
@@ -331,9 +400,14 @@ async function main() {
   //     opening the last chapter on the zeta strip.
   await open("");
   await ready();
+  // a clock held by the tour itself shows as frames that ran without it
+  await probeTourClick();
   check(await click("[data-testid=tour-play]"), "started the visual tour");
   await until("window.__eddieStrip.tour().playing && window.__eddieStrip.tour().t > 0.3", "the tour's clock to start");
   const t0 = [Date.now(), (await evaluate("window.__eddieStrip.tour().t"))];
+  const start = await evaluate("window.__tourStart");
+  check(start.moved > 0 && start.held <= 1,
+    `on a fresh page the tour's clock starts on the first frame after the click (${start.held} frames held, ${((start.moved - start.click) / 1000).toFixed(2)} s; an idle 0-to-0 morph held it for 1.7 s)`);
   await sleep(2500);
   const t1 = [Date.now(), (await evaluate("window.__eddieStrip.tour().t"))];
   const pace = (t1[1] - t0[1]) / ((t1[0] - t0[0]) / 1000);
@@ -379,8 +453,16 @@ async function main() {
   await ready();
   const nar = "window.__eddieNarration?.state()";
   check(await evaluate("!!document.querySelector('[data-testid=tour-sound]')"), "the voice switch sits beside Play Visual Tour");
+  const fetchedClips = "performance.getEntriesByType('resource').filter((e) => /\\/audio\\/tour\\/shot_\\d+\\.mp3$/.test(e.name)).length";
+  if (await until(`${fetchedClips} === 5`, "the voice-over to be fetched before Play is pressed")) check(true, "the five clips are fetched while the page waits, before Play is pressed");
+  await probeTourClick();
   check(await click("[data-testid=tour-play]"), "started the tour with the voice on");
-  await until(`${nar}?.playing === 0 && ${nar}?.source === 'file'`, "the first shot's clip to play from its file", 30000);
+  await until(`${nar}?.playing === 0 && ${nar}?.source === 'file' && window.__tourStart.frame > 0`, "the first shot's clip to play from its file", 30000);
+  // when the clip began, on the page's clock: now, less how far into the clip the audio clock is
+  const heard = await evaluate(`(() => { const s = window.__eddieNarration.state(), m = window.__tourStart, began = performance.now() - (s.position ?? 0) * 1000;
+    return { click: (began - m.click) / 1000, frame: (began - m.frame) / 1000 }; })()`);
+  check(heard.frame < 0.3,
+    `the voice starts with the click: its clip began ${heard.click.toFixed(2)} s after it, ${heard.frame.toFixed(2)} s from the first frame after it (it used to wait about 1.8 s)`);
   check(await click("[data-testid=tour-sound]"), "muted the voice mid-shot");
   await until(`${nar}?.muted === true && ${nar}?.playing === 0`, "the muted clip to keep running in silence");
   check(await click("[data-testid=tour-sound]"), "turned the voice back on");
@@ -389,11 +471,19 @@ async function main() {
   await until(`${nar}?.playing === null`, "Escape to stop the narration");
   check(await click('[data-testid=shot-pill][data-shot="morph"]'), "clicked pill 3");
   await until(`${nar}?.playing === 2`, "pill 3 to tell its own shot");
-  await send("Input.dispatchMouseEvent", { type: "mouseMoved", x: 900, y: 620, button: "none" });
-  await send("Input.dispatchMouseEvent", { type: "mousePressed", x: 900, y: 620, button: "left", clickCount: 1 });
-  for (let k = 1; k <= 6; k++) await send("Input.dispatchMouseEvent", { type: "mouseMoved", x: 900 + 25 * k, y: 620 + 6 * k, button: "left", buttons: 1 });
-  await send("Input.dispatchMouseEvent", { type: "mouseReleased", x: 1050, y: 656, button: "left", clickCount: 1 });
+  await drag(900, 620);
   await until(`${nar}?.playing === null`, "a camera drag to stop the narration");
+  // a take from a moved camera: the clock first waits for the flight back to the opening frame
+  // (and here the morph back from the wave), but the voice starts with the click
+  const again = Date.now();
+  check(await click("[data-testid=tour-play]"), "played the tour again from the moved camera");
+  await until(`${nar}?.playing === 0`, "the first shot's clip on the second take");
+  const retake = await evaluate(`({ t: window.__eddieStrip.tour().t, at: ${nar}?.position ?? 0 })`);
+  const retakeLag = (Date.now() - again) / 1000 - retake.at;
+  check(retake.t === 0,
+    `from a moved camera the voice starts with the click (${retakeLag.toFixed(2)} s after it) while the camera is still flying back (tour clock ${retake.t})`);
+  await press("Escape", 27);
+  await until(`window.__eddieStrip.tour().t === null && ${nar}?.playing === null`, "Escape to stop the second take");
   const manifest = await evaluate("fetch('/audio/tour/narration.json').then((r) => r.json())");
   const cueList = (await evaluate("window.__eddieStrip.tour()")).cues;
   const windows = manifest.shots.map((clip) => {
@@ -409,6 +499,7 @@ async function main() {
   check(await click("[data-testid=tour-play]"), "cinema: started the tour");
   await until("window.__eddieStrip.tour().playing && window.__eddieStrip.tour().t > 1.5", "cinema: the tour's clock to run");
   check(await evaluate(`(${nar}?.playing ?? null) === null`), "cinema: the tour plays in silence (capture scripts hear nothing)");
+  check((await evaluate(fetchedClips)) === 0, "cinema: no voice-over is fetched");
   await press("Escape", 27);
 
   // 9) the film card and its lightbox

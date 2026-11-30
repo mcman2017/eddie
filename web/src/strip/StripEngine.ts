@@ -886,7 +886,9 @@ export class StripEngine {
     const start = Math.min(this.course.duration, Math.max(0, from));
     if (start === 0 && !this.still) {
       this.fly(this.preset("overview"));
-      this.setMorph(0, true);
+      // only a surface that is not already the zeta strip morphs back: an animated morph from 0 to 0
+      // is invisible, but the clock waits for it, so every take used to open on 1.7 s of stillness
+      if (this.morph !== 0 || this.morphTo !== 0) this.setMorph(0, true);
       this.setPopulation("live");
       this.setBandCount(this.land.bands);
     }
