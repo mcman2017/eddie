@@ -640,7 +640,10 @@ async function main() {
   // CSS ring, which a frozen clock does not stop, is still too)
   if (args["desktop-frames"]) {
     await send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
-    const frames = [["strip", "freeze=12.5"], ["wave", "freeze=12.5&mode=wave"], ["wheel", "view=wheel"], ["chapter", `freeze=12.5&chapter=${last}`], ["cinema", "cinema&freeze=12.5&tour=20.8"]];
+    // #cinema at five points of the 40 s tour, and its drawer on the last chapter (where the guide must read as before)
+    const frames = [["strip", "freeze=12.5"], ["wave", "freeze=12.5&mode=wave"], ["wheel", "view=wheel"], ["chapter", `freeze=12.5&chapter=${last}`], ["cinema", "cinema&freeze=12.5&tour=20.8"],
+      ["cinema-t4", "cinema&freeze=12.5&tour=4"], ["cinema-t12", "cinema&freeze=12.5&tour=12.5"], ["cinema-t30", "cinema&freeze=12.5&tour=30"], ["cinema-t39", "cinema&freeze=12.5&tour=39.5"],
+      ["cinema-drawer", `cinema&freeze=12.5&chapter=${last}`]];
     for (const [w, h] of [[1920, 1080], [1440, 900], [1280, 800]]) {
       await emulate({ width: w, height: h, dpr: 1, touch: false });
       for (const [what, hash] of frames) {
@@ -650,7 +653,7 @@ async function main() {
           await sleep(1200);
         } else {
           await ready();
-          if (what === "chapter") await until(`document.querySelector('[data-testid=chapter-guide]')?.dataset.slug === ${JSON.stringify(last)}`, "the chapter");
+          if (what === "chapter" || what === "cinema-drawer") await until(`document.querySelector('[data-testid=chapter-guide]')?.dataset.slug === ${JSON.stringify(last)}`, "the chapter");
           await sleep(500);
         }
         await shot(`${label}-desk-${w}x${h}-${what}`);
