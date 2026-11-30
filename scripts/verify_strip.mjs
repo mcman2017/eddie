@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 // Drives headless Chrome over the DevTools protocol to check the 3D critical strip end to end:
 // WebGL comes up on a light sky, every mode and camera preset renders, a beacon click opens its
-// chapter, the visual tour and its five shots land on their frames, the capture layout puts the
-// drawer away, and nothing logs an error. Loopback only; needs Node 22+ (built-in
+// chapter, the visual tour and its five shots land on their frames (and the tour and its voice start
+// with the click), the findings card opens on top, Eddie in the top bar goes home, the capture layout
+// puts the drawer away, and nothing logs an error. Loopback only; needs Node 22+ (built-in
 // WebSocket and fetch) and a running app (make api after npm --prefix web run build, or make dev).
 //
 //   node scripts/verify_strip.mjs [--base http://127.0.0.1:8765] [--out data/verify] [--port 9333]
@@ -348,6 +349,24 @@ async function main() {
   await until("/Zero 1 of 12: t = 14\\.1347, sounding at 372 Hz/.test(document.querySelector('.strip-hud')?.textContent ?? '')", "the first zero to sound at its mapped pitch");
   await until("/Zero 2 of 12/.test(document.querySelector('.strip-hud')?.textContent ?? '')", "the second partial to enter");
   check(await click("[data-testid=harmonics-play]"), "stopped the chord");
+
+  // 5a) Eddie in the top bar goes home: the bare page, freshly loaded, so an open proof, the wave and
+  //     a camera moved by hand all come back to where a new visit starts (a live page, never frozen)
+  await open(`chapter=${last}&mode=wave${lastDetail.proof ? "&guide=human" : ""}`);
+  await ready();
+  if (lastDetail.proof) await until("!!document.querySelector('[data-testid=human-proof]')", "the human proof, before going home");
+  await drag(400, 620);
+  await sleep(300);
+  const away = await evaluate("window.__eddieStrip.state()");
+  check(away.morph === 1 && Math.hypot(...away.camera.map((v, i) => v - before[i])) > 1, "away from the start: a chapter open, the wave on, the camera moved by hand");
+  check((await evaluate("document.querySelector('[data-testid=brand-home]')?.getAttribute('href')")) === "/", "Eddie in the top bar links to the bare page");
+  check(await click("[data-testid=brand-home]"), "clicked Eddie in the top bar");
+  await until("location.hash === '' && !!document.querySelector('[data-testid=atlas-contents]') && document.documentElement.dataset.strip === 'ready' && window.__eddieStrip.settled()", "Eddie to load the start page");
+  const home = await evaluate("({ s: window.__eddieStrip.state(), url: location.pathname + location.search + location.hash, tab: document.querySelector('.view-tabs [role=tab][aria-selected=true]')?.textContent ?? '' })");
+  const homeOff = Math.hypot(...home.s.camera.map((v, i) => v - before[i]));
+  check(home.url === "/" && home.s.morph === 0 && /3D/.test(home.tab) && homeOff < 0.01,
+    `Eddie opens the start page: no chapter, the zeta strip, the opening camera (${homeOff.toFixed(3)} from a fresh load's)`);
+  await shot("11b-home-after-eddie");
 
   // 5b) the visual tour, frame by frame. A frozen page can be put on any frame of the tour, so
   //     each shot is captured exactly, and each pill must land on its shot's key frame.

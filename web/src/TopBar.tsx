@@ -50,10 +50,12 @@ export function TopBar({ overview }: { overview: Overview | null }) {
 
   return (
     <header className="topbar">
-      <div className="brand">
+      {/* Home is the bare page: a fresh load puts every view, panel, camera and scroll back where it
+          starts, with no reset code to keep in step with each component (saved preferences stay). */}
+      <a className="brand" href={import.meta.env.BASE_URL} title="Back to the start" data-testid="brand-home">
         Eddie
         <span className="brand-sub">Lean proof decompiler</span>
-      </div>
+      </a>
       <div className="stats">
         <span className="stat">
           <b>{a ? a.files.toLocaleString() : "—"}</b> Lean files
