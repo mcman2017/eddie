@@ -527,3 +527,40 @@ def test_a_time_cap_stops_before_the_next_call_and_the_run_resumes(world):
     resumed = run(settings, RunOptions(phase="calibrate"), sandbox=runner, gateway_factory=factory, log=quiet)
     assert resumed.stopped is None, resumed
 
+
+
+def test_the_mainline_phase_draws_a_figure_per_summary_step_scoped_away_from_the_chapters(world):
+    """R1 reads the main line's neighbourhood, R1 draws and R2 looks at one figure per summary step, R3 checks each
+    caption; the figures carry the origin summary:<step>, so no chapter drawer and no flagship run ever sees them."""
+    from eddie.pipeline.select import open_cone
+    from eddie.planner.mainline import Anchor, build_mainline, write_mainline
+
+    data, runner = world
+    con = open_cone(data / "index" / "eddie_cone.sqlite", data / "index" / "eddie_index.sqlite")
+    try:
+        write_mainline(build_mainline(con, anchors=(
+            Anchor("riemannHypothesis", "the Riemann hypothesis", "summit"),
+            Anchor("Development.Spectral.Trace.critical_line_of_trace", "the trace route", "ceiling")),
+            links=(("riemannHypothesis", "Development.Spectral.Trace.critical_line_of_trace"),)),
+            data / "index" / "landscape")
+    finally:
+        con.close()
+    fake = FakeEmber()
+    settings, factory = live(fake, EDDIE_DATA_DIR=data)
+    opts = RunOptions(phase="mainline", mainline_triage=20, mainline_hops=2)
+    fc = forecast(settings, opts)  # $0 first
+    assert fc.lines["R1.worker"].calls >= 3 and fc.lines["R3.arbiter"].calls >= 1
+    summary = run(settings, opts, sandbox=runner, gateway_factory=factory, log=quiet)
+    assert summary.stopped is None, summary
+    db = data / "state" / "eddie_artifacts.sqlite"
+    figures = rows(db, "SELECT origin, status FROM witnesses WHERE origin LIKE 'summary:%'")
+    assert figures and all(s == "verified" for _, s in figures)
+    assert not rows(db, "SELECT 1 FROM witnesses WHERE origin NOT LIKE 'summary:%'")  # nothing else was drawn
+    assert rows(db, "SELECT COUNT(*) FROM reviews WHERE region = 'R3.arbiter'")[0][0] == len(figures)
+    assert rows(db, "SELECT COUNT(*) FROM triage WHERE source = 'ember'")[0][0] >= 1
+    prompts_sent = [b for b in fake.bodies if "WHAT THE FIGURE MUST SHOW" in json.dumps(b)]
+    assert len(prompts_sent) >= len(figures)  # every worker was told what its figure must show
+    assert audit(settings) == []  # every Ember row has its ledger receipt
+    before = len(fake.bodies)
+    assert run(settings, opts, sandbox=runner, gateway_factory=factory, log=quiet).calls == 0
+    assert len(fake.bodies) == before

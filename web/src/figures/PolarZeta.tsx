@@ -19,7 +19,7 @@ const R_VIEW = 3.6; // |ζ| at the edge of the plot
 const PLAY_SECONDS = 14;
 
 function size(compact: boolean): number {
-  return compact ? 300 : 360;
+  return compact ? Math.max(240, Math.min(300, window.innerWidth - 84)) : 360;
 }
 
 export default function PolarZeta({ data, compact }: Props) {

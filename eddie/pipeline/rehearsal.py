@@ -66,6 +66,8 @@ def respond(body: dict[str, Any]) -> str:
         from eddie.decompile.mock import respond as decompile_respond
 
         return decompile_respond(body)
+    if (body.get("instructions") or "").startswith("EDDIE-CAPTION-CHECK"):
+        return "VERDICT: faithful\n- [mock] the caption was read against the Lean statement and the brief."
     schema = _schema_name(body)
     text = _user_text(body)
     draft = "Write a short Python script" in (body.get("instructions") or "")

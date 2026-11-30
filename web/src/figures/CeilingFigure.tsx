@@ -22,7 +22,8 @@ const ZEROS = ["0", "1", "3", "10", "30", "100"];
 const LOG_X: [number, number] = [1, 7];
 
 function dims(compact: boolean): [number, number] {
-  return compact ? [320, 210] : [380, 240];
+  // on a phone the figure sits inside the summary's padding, the main line's card and its own: about 84 px in all
+  return compact ? [Math.max(240, Math.min(320, window.innerWidth - 84)), 200] : [380, 240];
 }
 
 function setup(c: HTMLCanvasElement | null, w: number, h: number): CanvasRenderingContext2D | null {

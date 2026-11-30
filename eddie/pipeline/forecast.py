@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import sqlite3
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -199,6 +199,15 @@ def forecast(settings: Settings, opts: RunOptions) -> Forecast:
                           max_output=max_out, instructions=instructions, parts=parts, schema=schema, summary=summary)
         return bound_tokens(r) + (PNG_BOUND if image else 0)
 
+    if phase == "mainline":
+        from eddie.pipeline.mainline_phase import forecast_lines
+
+        con = open_cone(paths_.cone, paths_.index)
+        try:
+            forecast_lines(fc, req, con, done, replace(opts, db=paths_.db), settings.data_dir)
+        finally:
+            con.close()
+        return fc
     if phase in ("repair", "expand"):
         con = open_cone(paths_.cone, paths_.index)
         try:

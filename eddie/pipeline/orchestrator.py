@@ -70,7 +70,7 @@ from eddie.pipeline.witness import WitnessJob, run_witness
 from eddie.planner.chapters import chapter_facts, short_title
 from eddie.state.artifacts import ArtifactStore
 
-PHASES = ("calibrate", "full-atlas", "repair", "expand", "decompile", "book-v2")
+PHASES = ("calibrate", "full-atlas", "repair", "expand", "mainline", "decompile", "book-v2")
 DECOMPILE_PHASES = ("decompile", "book-v2")  # the decompiler's phases: each its own budget, the same products
 REPAIR_ATTEMPTS = 3  # high-effort attempts the repair phase adds for a flagship with no verified witness
 TRIAGE_MAX = 4_096
@@ -114,6 +114,9 @@ class RunOptions:
     max_minutes: float | None = None  # stop sending at this wall-clock deadline, then drain (any phase)
     expand_triage: int = 30  # expand: declarations per chapter beyond the first PER_PILLAR
     expand_witnesses: int = 2  # expand: new flagships per chapter
+    mainline_triage: int = 2_000  # mainline: declarations R1 glosses on and around the main line, at most
+    mainline_hops: int = 2  # mainline: how many dependency steps out from the main line R1 reads (1..4)
+    mainline_figures: bool = True  # mainline: draw (and check) the summary's figures; False glosses only
     # decompile (eddie/decompile/): which chapters, how many passes, who wrote it, which source budget
     chapters: tuple[int, ...] | None = None
     passes: int = 2
@@ -431,19 +434,24 @@ class RunContext:
 
     # --- reads and writes for steps -------------------------------------------------------------
 
-    async def attempts(self, decl: str) -> list[sqlite3.Row]:
+    async def attempts(self, decl: str, *, scope: str | None = None) -> list[sqlite3.Row]:
+        """A declaration's witness attempts: a scoped job's own (origin = its scope), else every unscoped one."""
+        where = "origin = ?" if scope else "COALESCE(origin, '') NOT LIKE 'summary:%'"
+
         def read() -> list[sqlite3.Row]:
             with self.store.read() as con:
-                return con.execute("SELECT * FROM witness_attempts WHERE decl_full_name = ? AND source = ? ORDER BY attempt, id",
-                                   (decl, self.source)).fetchall()
+                return con.execute(f"SELECT * FROM witness_attempts WHERE decl_full_name = ? AND source = ? AND {where} "
+                                   "ORDER BY attempt, id", (decl, self.source, *((scope,) if scope else ()))).fetchall()
 
         return await self.write(read)
 
-    async def last_witness(self, decl: str) -> int | None:
+    async def last_witness(self, decl: str, *, scope: str | None = None) -> int | None:
+        where = "origin = ?" if scope else "COALESCE(origin, '') NOT LIKE 'summary:%'"
+
         def read() -> int | None:
             with self.store.read() as con:
-                row = con.execute("SELECT MAX(id) FROM witnesses WHERE decl_full_name = ? AND source = ?",
-                                  (decl, self.source)).fetchone()
+                row = con.execute(f"SELECT MAX(id) FROM witnesses WHERE decl_full_name = ? AND source = ? AND {where}",
+                                  (decl, self.source, *((scope,) if scope else ()))).fetchone()
             return row[0] if row else None
 
         return await self.write(read)
@@ -1031,6 +1039,11 @@ async def execute(ctx: RunContext) -> None:
         return
     if ctx.opts.phase == "expand":
         await expand(ctx)
+        return
+    if ctx.opts.phase == "mainline":
+        from eddie.pipeline.mainline_phase import mainline
+
+        await mainline(ctx)
         return
     calibrate = ctx.opts.phase == "calibrate"
     probe_keys = [s["step_key"] for s in ctx.store.steps("calibrate") if s["kind"] == "call" and s["step_key"].startswith("probe:")

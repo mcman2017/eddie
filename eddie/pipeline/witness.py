@@ -45,6 +45,8 @@ class WitnessJob:
     gloss: str | None
     neighbours: list[Card]
     calibration_draft: bool = False
+    brief: str | None = None  # what the figure must show (a summary step's figure), told to R1 and to R2
+    scope: str | None = None  # "summary:<step>": its own attempts and witnesses, stored with this origin
 
 
 def schedule(calibration_draft: bool) -> list[tuple[str, str, int]]:
@@ -57,6 +59,8 @@ def worker_prompt(job: WitnessJob, previous_code: str | None, critique: list[str
                   history: list[str] | None = None) -> str:
     """The R1.worker prompt. A repair-pass attempt also gets the hint and every earlier defect (`history`)."""
     parts = ["Declaration to illustrate:", render(job.target, label="target")]
+    if job.brief:
+        parts += ["", f"WHAT THE FIGURE MUST SHOW (it opens one step of the book's summary): {job.brief}"]
     if job.gloss:
         parts += ["", f"First reader's plain-English gloss: {job.gloss}"]
     if job.neighbours:
@@ -77,6 +81,7 @@ def critic_prompt(job: WitnessJob, out: Any, qc: dict[str, Any]) -> str:
     return "\n".join([
         "Declaration the plot is meant to illustrate:", render(job.target, label="target", with_context=False),
         f"First reader's gloss: {job.gloss or '(none)'}",
+        *([f"What the figure was asked to show: {job.brief}"] if job.brief else []),
         f"Title: {out.title}", f"Caption: {out.caption}", f"Claimed relation: {out.relation}",
         f"Eddie's automatic image checks: {json.dumps({k: qc.get(k) for k in ('width', 'height', 'luminance_std', 'defects')})}",
         "The rendered plot is attached.",
@@ -160,8 +165,8 @@ async def run_witness(ctx: RunContext, job: WitnessJob, *, extra: int = 0) -> di
     `extra` adds that many high-effort repair attempts after the usual schedule (the repair phase); they
     see every defect of every earlier attempt.
     """
-    decl = job.target.full_name
-    prior = await ctx.attempts(decl)
+    decl, scope = job.target.full_name, job.scope
+    prior = await ctx.attempts(decl, scope=scope)
     if any(a["outcome"] == "verified" for a in prior):
         return {"verified": next(a["witness_id"] for a in prior if a["outcome"] == "verified"), "attempts": len(prior)}
     previous_code: str | None = None
@@ -181,10 +186,11 @@ async def run_witness(ctx: RunContext, job: WitnessJob, *, extra: int = 0) -> di
             return {"verified": last["witness_id"], "attempts": len(prior)}
         critique = [*verdict.defects, *(f"fix: {f}" for f in verdict.fixes)] or None  # repaired as usual
     plan = schedule(job.calibration_draft) + [("repair", "high", WORKER_MAX_HIGH)] * extra
-    history = defects_of(await ctx.attempts(decl)) if extra else []
+    history = defects_of(await ctx.attempts(decl, scope=scope)) if extra else []
     for n in range(len(prior), len(plan)):
         origin, effort, max_out = plan[n]
         draft = origin == "calibration_draft"
+        stored_origin = scope or origin  # a scoped job's rows carry its scope, so no chapter drawer ever shows them
         if origin == "repair" and critique:
             history = list(dict.fromkeys([*history, *critique]))
         await ctx.activity("R1.worker", decl, f"writing witness attempt {n + 1} for {decl}")
@@ -196,14 +202,14 @@ async def run_witness(ctx: RunContext, job: WitnessJob, *, extra: int = 0) -> di
         res = await ctx.call_slot(f"{job.step_key}:w{n}", **req_kwargs)
         if not res.ok:
             critique = [f"your reply could not be used ({res.status}: {res.error}); return the JSON object with the whole script"]
-            await ctx.write_attempt(decl=decl, attempt=n, origin=origin, effort=effort, outcome="invalid_output",
+            await ctx.write_attempt(decl=decl, attempt=n, origin=stored_origin, effort=effort, outcome="invalid_output",
                                     critique=critique, res=res)
             continue
         out = res.data
         problems = check_script(out.python_source)
         if problems:
             critique = problems
-            await ctx.write_attempt(decl=decl, attempt=n, origin=origin, effort=effort, outcome="rejected_static", out=out,
+            await ctx.write_attempt(decl=decl, attempt=n, origin=stored_origin, effort=effort, outcome="rejected_static", out=out,
                                     critique=critique, res=res)
             previous_code = out.python_source
             continue
@@ -215,7 +221,7 @@ async def run_witness(ctx: RunContext, job: WitnessJob, *, extra: int = 0) -> di
             if sbx.violations:
                 tail = "sandbox refused: " + "; ".join(f"{v.get('event')}: {v.get('detail')}" for v in sbx.violations[:3]) + "\n" + tail
             critique = [f"the script failed in the sandbox ({sbx.status}):\n{tail}"]
-            await ctx.write_attempt(decl=decl, attempt=n, origin=origin, effort=effort, outcome="sandbox_error", out=out,
+            await ctx.write_attempt(decl=decl, attempt=n, origin=stored_origin, effort=effort, outcome="sandbox_error", out=out,
                                     critique=critique, res=res, stderr=tail, qc=sbx.qc or None)
             previous_code = out.python_source
             continue
@@ -223,11 +229,11 @@ async def run_witness(ctx: RunContext, job: WitnessJob, *, extra: int = 0) -> di
         png = await asyncio.to_thread(Path(art.store_path).read_bytes)
         if qc.get("defects"):
             critique = [f"the image failed Eddie's automatic checks: {', '.join(qc['defects'])}"]
-            await ctx.write_attempt(decl=decl, attempt=n, origin=origin, effort=effort, outcome="qc_failed", out=out,
+            await ctx.write_attempt(decl=decl, attempt=n, origin=stored_origin, effort=effort, outcome="qc_failed", out=out,
                                     critique=critique, res=res, qc=qc, artifact=art, sandbox_job=sbx.job_id,
                                     supersedes=previous_witness, witness_status="rejected",
                                     critic_verdict={"reviewer": "sandbox-qc", "defects": qc["defects"]})
-            previous_witness = await ctx.last_witness(decl)
+            previous_witness = await ctx.last_witness(decl, scope=scope)
             previous_code = out.python_source
             continue
         await ctx.activity("R2.critic", decl, f"reviewing witness attempt {n + 1}")
@@ -237,18 +243,18 @@ async def run_witness(ctx: RunContext, job: WitnessJob, *, extra: int = 0) -> di
             schema="critic", retries=1,
         )
         if not cres.ok:  # no verdict: keep the render pending rather than spend more worker attempts
-            await ctx.write_attempt(decl=decl, attempt=n, origin=origin, effort=effort, outcome="critic_unusable", out=out,
+            await ctx.write_attempt(decl=decl, attempt=n, origin=stored_origin, effort=effort, outcome="critic_unusable", out=out,
                                     critique=[f"R2 gave no usable verdict ({cres.status}: {cres.error})"], res=res, qc=qc,
                                     artifact=art, sandbox_job=sbx.job_id, supersedes=previous_witness,
                                     witness_status="pending", critic=cres)
-            return {"verified": None, "pending": await ctx.last_witness(decl), "attempts": n + 1}
+            return {"verified": None, "pending": await ctx.last_witness(decl, scope=scope), "attempts": n + 1}
         verdict = cres.data
         critique = [*verdict.defects, *(f"fix: {f}" for f in verdict.fixes)] or None
-        await ctx.write_attempt(decl=decl, attempt=n, origin=origin, effort=effort, outcome=verdict.verdict, out=out,
+        await ctx.write_attempt(decl=decl, attempt=n, origin=stored_origin, effort=effort, outcome=verdict.verdict, out=out,
                                 critique=critique, res=res, qc=qc, artifact=art, sandbox_job=sbx.job_id,
                                 supersedes=previous_witness, witness_status=verdict.verdict,
                                 critic_verdict=verdict.model_dump(), critic=cres)
-        wid = await ctx.last_witness(decl)
+        wid = await ctx.last_witness(decl, scope=scope)
         if verdict.verdict == "verified":
             return {"verified": wid, "attempts": n + 1}
         previous_witness = wid
