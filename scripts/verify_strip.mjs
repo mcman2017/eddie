@@ -125,6 +125,25 @@ async function main() {
     }
     return true;
   };
+  // Stamps the next click on Play inside the page: when it landed, the first frame after it, and how many
+  // frames ran before the tour's clock first stepped. Software GL here can stall every frame (or the whole
+  // page) for a second after a click, so the tour is judged against frames, never against wall time alone.
+  const probeTourClick = () => evaluate(`(() => { const m = window.__tourStart = { click: 0, frame: 0, moved: 0, held: 0 };
+    document.querySelector('[data-testid=tour-play]').addEventListener('click', () => { m.click = performance.now(); }, { capture: true, once: true });
+    const loop = () => {
+      if (m.click && !m.frame) m.frame = performance.now();
+      if (m.click && window.__eddieStrip.tour().t > 0) { m.moved = performance.now(); return; }
+      if (m.click) m.held++;
+      requestAnimationFrame(loop);
+    };
+    requestAnimationFrame(loop); })()`);
+  // a short left-button drag across the canvas from (x, y): the camera turns, as under a hand
+  const drag = async (x, y) => {
+    await send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y, button: "none" });
+    await send("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", clickCount: 1 });
+    for (let k = 1; k <= 6; k++) await send("Input.dispatchMouseEvent", { type: "mouseMoved", x: x + 25 * k, y: y + 6 * k, button: "left", buttons: 1 });
+    await send("Input.dispatchMouseEvent", { type: "mouseReleased", x: x + 150, y: y + 36, button: "left", clickCount: 1 });
+  };
 
   await send("Page.enable");
   await send("Runtime.enable");
@@ -331,9 +350,14 @@ async function main() {
   //     opening the last chapter on the zeta strip.
   await open("");
   await ready();
+  // a clock held by the tour itself shows as frames that ran without it
+  await probeTourClick();
   check(await click("[data-testid=tour-play]"), "started the visual tour");
   await until("window.__eddieStrip.tour().playing && window.__eddieStrip.tour().t > 0.3", "the tour's clock to start");
   const t0 = [Date.now(), (await evaluate("window.__eddieStrip.tour().t"))];
+  const start = await evaluate("window.__tourStart");
+  check(start.moved > 0 && start.held <= 1,
+    `on a fresh page the tour's clock starts on the first frame after the click (${start.held} frames held, ${((start.moved - start.click) / 1000).toFixed(2)} s; an idle 0-to-0 morph held it for 1.7 s)`);
   await sleep(2500);
   const t1 = [Date.now(), (await evaluate("window.__eddieStrip.tour().t"))];
   const pace = (t1[1] - t0[1]) / ((t1[0] - t0[0]) / 1000);
@@ -379,8 +403,16 @@ async function main() {
   await ready();
   const nar = "window.__eddieNarration?.state()";
   check(await evaluate("!!document.querySelector('[data-testid=tour-sound]')"), "the voice switch sits beside Play Visual Tour");
+  const fetchedClips = "performance.getEntriesByType('resource').filter((e) => /\\/audio\\/tour\\/shot_\\d+\\.mp3$/.test(e.name)).length";
+  if (await until(`${fetchedClips} === 5`, "the voice-over to be fetched before Play is pressed")) check(true, "the five clips are fetched while the page waits, before Play is pressed");
+  await probeTourClick();
   check(await click("[data-testid=tour-play]"), "started the tour with the voice on");
-  await until(`${nar}?.playing === 0 && ${nar}?.source === 'file'`, "the first shot's clip to play from its file", 30000);
+  await until(`${nar}?.playing === 0 && ${nar}?.source === 'file' && window.__tourStart.frame > 0`, "the first shot's clip to play from its file", 30000);
+  // when the clip began, on the page's clock: now, less how far into the clip the audio clock is
+  const heard = await evaluate(`(() => { const s = window.__eddieNarration.state(), m = window.__tourStart, began = performance.now() - (s.position ?? 0) * 1000;
+    return { click: (began - m.click) / 1000, frame: (began - m.frame) / 1000 }; })()`);
+  check(heard.frame < 0.3,
+    `the voice starts with the click: its clip began ${heard.click.toFixed(2)} s after it, ${heard.frame.toFixed(2)} s from the first frame after it (it used to wait about 1.8 s)`);
   check(await click("[data-testid=tour-sound]"), "muted the voice mid-shot");
   await until(`${nar}?.muted === true && ${nar}?.playing === 0`, "the muted clip to keep running in silence");
   check(await click("[data-testid=tour-sound]"), "turned the voice back on");
@@ -389,11 +421,19 @@ async function main() {
   await until(`${nar}?.playing === null`, "Escape to stop the narration");
   check(await click('[data-testid=shot-pill][data-shot="morph"]'), "clicked pill 3");
   await until(`${nar}?.playing === 2`, "pill 3 to tell its own shot");
-  await send("Input.dispatchMouseEvent", { type: "mouseMoved", x: 900, y: 620, button: "none" });
-  await send("Input.dispatchMouseEvent", { type: "mousePressed", x: 900, y: 620, button: "left", clickCount: 1 });
-  for (let k = 1; k <= 6; k++) await send("Input.dispatchMouseEvent", { type: "mouseMoved", x: 900 + 25 * k, y: 620 + 6 * k, button: "left", buttons: 1 });
-  await send("Input.dispatchMouseEvent", { type: "mouseReleased", x: 1050, y: 656, button: "left", clickCount: 1 });
+  await drag(900, 620);
   await until(`${nar}?.playing === null`, "a camera drag to stop the narration");
+  // a take from a moved camera: the clock first waits for the flight back to the opening frame
+  // (and here the morph back from the wave), but the voice starts with the click
+  const again = Date.now();
+  check(await click("[data-testid=tour-play]"), "played the tour again from the moved camera");
+  await until(`${nar}?.playing === 0`, "the first shot's clip on the second take");
+  const retake = await evaluate(`({ t: window.__eddieStrip.tour().t, at: ${nar}?.position ?? 0 })`);
+  const retakeLag = (Date.now() - again) / 1000 - retake.at;
+  check(retake.t === 0,
+    `from a moved camera the voice starts with the click (${retakeLag.toFixed(2)} s after it) while the camera is still flying back (tour clock ${retake.t})`);
+  await press("Escape", 27);
+  await until(`window.__eddieStrip.tour().t === null && ${nar}?.playing === null`, "Escape to stop the second take");
   const manifest = await evaluate("fetch('/audio/tour/narration.json').then((r) => r.json())");
   const cueList = (await evaluate("window.__eddieStrip.tour()")).cues;
   const windows = manifest.shots.map((clip) => {
@@ -409,6 +449,7 @@ async function main() {
   check(await click("[data-testid=tour-play]"), "cinema: started the tour");
   await until("window.__eddieStrip.tour().playing && window.__eddieStrip.tour().t > 1.5", "cinema: the tour's clock to run");
   check(await evaluate(`(${nar}?.playing ?? null) === null`), "cinema: the tour plays in silence (capture scripts hear nothing)");
+  check((await evaluate(fetchedClips)) === 0, "cinema: no voice-over is fetched");
   await press("Escape", 27);
 
   // 9) the film card and its lightbox

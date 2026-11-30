@@ -1,5 +1,7 @@
 // The visual tour's voice-over: one pre-rendered clip per shot (web/public/audio/tour/, built
-// by scripts/build_tour_narration.py), played on the tour's own clock.
+// by scripts/build_tour_narration.py), played on the tour's own clock. The clips are fetched as
+// soon as the view is up (no click is needed for that) and decoded by the click that starts a
+// take, so the voice begins with the click instead of after a download.
 //
 // Every clip runs through its own gain (for clean fades) into one master gain (the mute). While
 // a tour plays with narration allowed, clips always run, silently when muted, so unmuting
@@ -49,6 +51,7 @@ export class TourNarrator {
   private master: GainNode | null = null;
   private manifest: Manifest | null = null;
   private buffers: (AudioBuffer | null)[] = [];
+  private fetched: Promise<(ArrayBuffer | null)[]> | null = null;
   private loading: Promise<void> | null = null;
   private clip: { src: AudioBufferSourceNode; gain: GainNode; shot: number; startedAt: number } | null = null;
   private speech: { shot: number; timers: number[] } | null = null;
@@ -74,23 +77,32 @@ export class TourNarrator {
     return this.ctx;
   }
 
+  /**
+   * Fetch the manifest and every clip's bytes ahead of a take. This needs no audio context, so it
+   * can run before any click; pressing Play then only has to decode.
+   */
+  preload(): Promise<(ArrayBuffer | null)[]> {
+    if (!this.fetched) this.fetched = this.fetchAll();
+    return this.fetched;
+  }
+
+  /** Fetch (unless preload already did) and decode every clip. Decoding needs the audio context, so a click comes first. */
   load(): Promise<void> {
-    if (!this.loading) this.loading = this.fetchAll();
+    if (!this.loading) this.loading = this.decodeAll();
     return this.loading;
   }
 
-  private async fetchAll(): Promise<void> {
+  private async fetchAll(): Promise<(ArrayBuffer | null)[]> {
     try {
       const res = await fetch(`${this.base}narration.json`, { cache: "no-cache" });
       if (!res.ok) throw new Error(`narration manifest: HTTP ${res.status}`);
       this.manifest = (await res.json()) as Manifest;
-      const ctx = this.context();
-      this.buffers = await Promise.all(
+      return await Promise.all(
         this.manifest.shots.map(async (s) => {
           if (!s.file) return null;
           try {
             const r = await fetch(s.file);
-            return r.ok ? await ctx.decodeAudioData(await r.arrayBuffer()) : null;
+            return r.ok ? await r.arrayBuffer() : null;
           } catch {
             return null;
           }
@@ -98,8 +110,14 @@ export class TourNarrator {
       );
     } catch {
       this.manifest = null; // no clips: the lines are spoken by the browser instead
-      this.buffers = [];
+      return [];
     }
+  }
+
+  private async decodeAll(): Promise<void> {
+    const clips = await this.preload();
+    const ctx = this.context();
+    this.buffers = await Promise.all(clips.map((bytes) => (bytes ? ctx.decodeAudioData(bytes).catch(() => null) : null)));
   }
 
   private lines(index: number): Line[] {
