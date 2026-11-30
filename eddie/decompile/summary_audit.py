@@ -21,9 +21,11 @@ from eddie.decompile.tags import TAG
 
 MARKER = "EDDIE-DECOMPILE-SUMMARY-AUDIT"
 SUMMARY_AUDIT_VERSION = "sa1"
+SUMMARY_AUDIT_V3 = "sa2"  # book v3: also the overview, each step's intuition and key formula, milestones, the horizon
 MAX_WORDS = 700
 HARD_WORDS = 1_400
-ITEM = re.compile(r"^[ \t]*[-*][ \t]+\**[ \t]*(?P<ref>Step[ \t]+\d+|The arc|Arc|Outlook|Where the reduction leads)\**"
+ITEM = re.compile(r"^[ \t]*[-*][ \t]+\**[ \t]*(?P<ref>Step[ \t]+\d+|The arc|Arc|Outlook|Where the reduction leads|"
+                  r"Overview|How the proof works|Horizon|What the archive formalizes(?: along the way)?)\**"
                   r"[ \t,:—–-]*\**(?P<verdict>faithful|needs[ _-]?fix|unfaithful)\**[ \t]*[:—–-]?[ \t]*(?P<note>.*)$",
                   re.I | re.M)
 
@@ -52,7 +54,36 @@ Rules:
 - Never mention counts of declarations or modules, percentages or other graph statistics, the software, any model or company."""
 
 
-def fingerprint(n: int) -> str:
+def instructions_v3(n: int) -> str:
+    return f"""{MARKER} {SUMMARY_AUDIT_V3} · summary audit
+
+You are the referee of the opening summary of a book that explains a formally verified Lean 4 proof. You get the MATERIAL each step was written from (each chapter's headline, goal and main statements, the chapters it builds on and the milestones it carries), the MAIN LINE, THE AUTHOR'S REMARK (a paraphrase of the author's note, with its 20 milestones checked against the Lean and the anchor statements), and the SUMMARY. Check the summary against the material, item by item:
+- every step: each claim about its chapter (what is assumed, what is concluded, every exception or side condition); its Intuition line (does it say what the material supports about the step's role?); its Key formula (does the display say exactly what the tagged declaration states, with no added or dropped hypothesis, and is the tag one of the chapter's names?); any milestone it names (is the milestone listed for that chapter, and is it worded by its status: exact "states", named "the archive's version of", related "related to"?); and whether the chapters on its "Uses" line are ones the material says it builds on;
+- the overview ("How the proof works"): each claim about how the proof runs, against the main line and the chapters; the remark's idea must be attributed to the note, never presented as a statement of the Lean;
+- the horizon ("What the archive formalizes along the way"): only results the material states, only milestones whose status is exact or named, and no claim of novelty or reception;
+- the outlook: each claim against the final theorems and the chapters;
+- whether an implication is presented as an equivalence, a hypothesis is dropped or added, or a result is credited to the wrong chapter.
+
+Do not rewrite the summary. Think briefly: the findings belong in the notes. Output exactly this, with nothing before or after:
+VERDICT: faithful | needs_fix | unfaithful
+
+## Notes
+- Overview faithful: <one line saying what you checked>
+- Step 1 faithful: <one line>
+- Step 6 needs_fix: <exactly what differs from the material, and what the material says instead>
+- Horizon faithful: <one line>
+- Outlook faithful: <one line>
+
+Rules:
+- One bullet for the overview, one for each of the {n} steps, one for the horizon and one for the outlook. The verdict must agree with the bullets.
+- faithful: everything agrees with the material; needs_fix: one or more local discrepancies; unfaithful: a claim contradicts the material.
+- At most {MAX_WORDS + 200} words. Write mathematics in plain words or in $…$ LaTeX; no [[lean:…]] tags.
+- Never mention counts of declarations or modules, percentages or other graph statistics, the software, any model or company."""
+
+
+def fingerprint(n: int, *, v3: bool = False) -> str:
+    if v3:
+        return hashlib.sha256(f"{SUMMARY_AUDIT_V3}\0{instructions_v3(n)}".encode()).hexdigest()[:10]
     return hashlib.sha256(f"{SUMMARY_AUDIT_VERSION}\0{instructions(n)}".encode()).hexdigest()[:10]
 
 
@@ -78,7 +109,11 @@ def _ref(raw: str) -> str:
     m = re.match(r"step\s+(\d+)", r)
     if m:
         return f"step:{int(m.group(1))}"
-    return "arc" if "arc" in r else "outlook"
+    if "arc" in r or "overview" in r or "how the proof works" in r:
+        return "arc"  # the overview takes the arc's place in a book-v3 summary
+    if "horizon" in r or "formalizes" in r:
+        return "horizon"
+    return "outlook"
 
 
 def parse(text: str) -> SummaryAuditDoc:
@@ -95,7 +130,7 @@ def parse(text: str) -> SummaryAuditDoc:
     return doc
 
 
-def check(doc: SummaryAuditDoc, n: int) -> SummaryAuditDoc:
+def check(doc: SummaryAuditDoc, n: int, *, v3: bool = False) -> SummaryAuditDoc:
     words = len(prose_text(doc.notes_md).split())
     if words > HARD_WORDS:
         doc.problems.append(f"{words} words: a summary audit has at most {HARD_WORDS}")
@@ -117,6 +152,11 @@ def check(doc: SummaryAuditDoc, n: int) -> SummaryAuditDoc:
     hit = BANNED.search(doc.notes_md)
     if hit:
         doc.problems.append(f"the word {hit.group(0)!r} may not appear")
+    if v3:
+        refs = {i["ref"] for i in doc.items}
+        for ref, name in (("arc", "the overview"), ("horizon", "the horizon")):
+            if ref not in refs:
+                doc.warnings.append(f"no bullet for {name}")
     doc.problems = list(dict.fromkeys(doc.problems))
     return doc
 
@@ -128,7 +168,8 @@ def fix_problems(items: list[dict[str, Any]]) -> list[str]:
         if i["verdict"] == "faithful":
             continue
         ref = i["ref"]
-        where = f"step {ref[5:]}" if ref.startswith("step:") else ("the arc" if ref == "arc" else "the closing section")
+        where = (f"step {ref[5:]}" if ref.startswith("step:") else "the arc or overview" if ref == "arc"
+                 else "the horizon section" if ref == "horizon" else "the closing section")
         out.append(f"R3 audit ({i['verdict']}): {where}: {i['note']}")
     return out
 

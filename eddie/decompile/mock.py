@@ -103,25 +103,57 @@ def _summary(text: str) -> str:
         f"\n\n## Where the reduction leads\n\n{outlook}"
 
 
-def _summary_audit(text: str) -> str:
+def _summary_v3(text: str) -> str:
+    """Book v3's summary: the overview, an intuition and a key formula per step (tagged with one of the chapter's
+    own names), the horizon and the outlook."""
+    blocks = re.split(r"(?m)^(?=CHAPTER \d+ of \d+ · )", text)
+    steps = []
+    for b in blocks:
+        m = re.match(r"CHAPTER (\d+) of (\d+) · [^\n]* · ([^\n]+)", b)
+        if not m:
+            continue
+        c, title = m.group(1), m.group(3)
+        builds = re.search(r"^BUILDS ON: ([^\n]*)", b, re.M)
+        uses = re.findall(r"Chapter (\d+)", builds.group(1))[:1] if builds else []
+        own = re.search(r"^THIS CHAPTER'S NAMES \(for its key formula\): ([^\n]*)", b, re.M)
+        names = [n for n in (own.group(1).split(", ") if own else []) if n]
+        key = (f"Key formula: $$\\operatorname{{Re}}(s) > \\tfrac{{1}}{{2}}$$ [[lean:{names[0]}]]\n" if names
+               else "Key formula: $$\\operatorname{Re}(s) > \\tfrac{1}{2}$$\n")
+        steps.append(f"## Step {c} · Chapter {c}: {title}\n\nIntuition: [mock] This step supplies what the later "
+                     f"chapters use, and the proof stops without it.\n{key}[mock] Chapter {c} stands here. {_filler(30)}\n"
+                     f"Uses: {', '.join(f'Chapter {u}' for u in uses) or 'none'}")
+    overview = f"[mock] How the proof works, from the idea to the final theorem. {_filler(220)}"
+    horizon = f"[mock] What the archive formalizes along the way. {_filler(100)}"
+    outlook = f"[mock] What the final theorems state, and the areas the chapters join on the way. {_filler(90)}"
+    return (f"TITLE: [mock] the proof in {len(steps)} steps\n\n## How the proof works\n\n{overview}\n\n"
+            + "\n\n".join(steps) + f"\n\n## What the archive formalizes along the way\n\n{horizon}"
+            f"\n\n## Where the reduction leads\n\n{outlook}")
+
+
+def _summary_audit(text: str, *, v3: bool = False) -> str:
     steps = sorted({int(n) for n in re.findall(r"^## Step (\d+)", text, re.M)}) or [1]
     bullets = "\n".join(f"- Step {k} faithful: [mock] the step was read against its chapter's material." for k in steps)
+    if v3:
+        return (f"VERDICT: faithful\n\n## Notes\n\n- Overview faithful: [mock] read against the main line.\n{bullets}\n"
+                "- Horizon faithful: [mock] read against the anchors.\n- Outlook faithful: [mock] read against the final "
+                "theorems.")
     return (f"VERDICT: faithful\n\n## Notes\n\n{bullets}\n- Arc faithful: [mock] read against the main line.\n"
             "- Outlook faithful: [mock] read against the final theorems.")
 
 
 def respond(body: dict[str, Any]) -> str:
     text = _user_text(body)
-    marker = (body.get("instructions") or "").split(" ", 1)[0]
+    head = (body.get("instructions") or "").split(" ", 2)
+    marker, version = head[0], (head[1] if len(head) > 1 else "")
     if marker == "EDDIE-DECOMPILE-AUDIT":
         return _audit(text)
     if marker == "EDDIE-DECOMPILE-SUMMARY-AUDIT":
-        return _summary_audit(text)
+        return _summary_audit(text, v3=version == "sa2")
     if marker == "EDDIE-DECOMPILE-EXAMPLE":
         out = _example(text)
         return ("## Review\n\n- [mock] checked.\n\n" + out) if "· refine" in (body.get("instructions") or "") else out
     if marker == "EDDIE-DECOMPILE-SUMMARY":
-        return _summary(text)
+        return _summary_v3(text) if version == "su2" else _summary(text)
     names = re.findall(r"^\[L\d+\] \w+ (\S+)", text, re.M) or ["mock.missing"]
     first, second = names[0], names[min(1, len(names) - 1)]
     entries = _entries(text)

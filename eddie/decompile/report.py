@@ -175,11 +175,19 @@ def summary_report(db: Path) -> str | None:
         con.close()
     if shown is None:
         return None
+    v3 = bool(shown.get("horizon_md")) or shown.get("prompt_version") == "su2"
     lines = [f"# {shown['title'] or 'The proof in 20 steps'}", "", f"*Version {shown['version']}, {_who(shown)}.*", "",
-             "## The arc", "", shown["arc_md"], ""]
+             "## How the proof works" if v3 else "## The arc", "", shown["arc_md"], ""]
     for st in json.loads(shown["steps"]):
         uses = ", ".join(f"Chapter {u}" for u in st["uses"]) or "none"
-        lines += [f"## Step {st['step']} · Chapter {st['chapter']}: {st['title']}", "", st["text_md"], "", f"*Uses: {uses}*", ""]
+        lines += [f"## Step {st['step']} · Chapter {st['chapter']}: {st['title']}", ""]
+        if st.get("intuition_md"):
+            lines += [f"*Intuition:* {st['intuition_md']}", ""]
+        if st.get("key_tex"):
+            lines += ["$$", st["key_tex"], "$$", "", f"*Key formula: `{st.get('key_ref') or '(untagged)'}`*", ""]
+        lines += [st["text_md"], "", f"*Uses: {uses}*", ""]
+    if v3:
+        lines += ["## What the archive formalizes along the way", "", shown.get("horizon_md") or "", ""]
     lines += ["## Where the reduction leads", "", shown["outlook_md"], ""]
     inputs = json.loads(shown["inputs"] or "[]")
     lines += ["---", "", "Written from: " + ", ".join(f"ch {i['chapter']} " + (f"v{i.get('version')} ({i.get('source')})"
@@ -190,24 +198,27 @@ def summary_report(db: Path) -> str | None:
     return "\n".join(lines).rstrip() + "\n"
 
 
-def spend_report(db: Path, ledger: Path) -> str:
-    """What every product cost, from the ledger itself: each call's tag is one of the run's own call slots."""
+def spend_report(db: Path, ledger: Path, phase: str = "decompile") -> str:
+    """What every product of one budget phase cost, from the ledger itself: each call's tag is one of the run's own
+    call slots (d3:<phase>:<slot hash>:a<attempt>)."""
     from eddie.pipeline.calls import step_hash
 
     con = _ro(db)
     try:
-        slots = [r["step_key"] for r in con.execute("SELECT step_key FROM pipeline_steps WHERE kind = 'call' AND phase = 'decompile'")]
+        slots = [r["step_key"] for r in con.execute("SELECT step_key FROM pipeline_steps WHERE kind = 'call' AND phase = ?",
+                                                    (phase,))]
     finally:
         con.close()
     product = {}
     for key in slots:
-        kind = {"dc": "chapters", "au": "audit", "ex": "examples", "su": "summary"}.get(key.split(":", 1)[0], "other")
+        kind = {"dc": "chapters", "au": "audit", "ex": "examples", "su": "summary", "sa": "summary audit"}.get(
+            key.split(":", 1)[0], "other")
         if ":fix:" in key:
             kind = "fix round"
-        product[f"d3:decompile:{step_hash(key)}:a"] = kind
+        product[f"d3:{phase}:{step_hash(key)}:a"] = kind
     led = _ro(ledger)
     try:
-        rows = [dict(r) for r in led.execute("SELECT * FROM calls WHERE tag LIKE 'd3:decompile:%' AND billable = 1")]
+        rows = [dict(r) for r in led.execute("SELECT * FROM calls WHERE tag LIKE ? AND billable = 1", (f"d3:{phase}:%",))]
     finally:
         led.close()
     sums: dict[str, list[int]] = {}
@@ -219,7 +230,7 @@ def spend_report(db: Path, ledger: Path) -> str:
         s[2] += r["input_tokens"] or 0
         s[3] += r["output_tokens"] or 0
     lines = ["| product | calls | cost | input tokens | output tokens |", "|---|---|---|---|---|"]
-    for kind in ("chapters", "audit", "fix round", "examples", "summary", "other"):
+    for kind in ("chapters", "audit", "fix round", "examples", "summary", "summary audit", "other"):
         if kind in sums:
             n, cost, i, o = sums[kind]
             lines.append(f"| {kind} | {n} | ${cost / 1e9:.6f} | {i:,} | {o:,} |")
@@ -232,7 +243,8 @@ def spend_report(db: Path, ledger: Path) -> str:
     return "\n".join(lines) + "\n"
 
 
-def write_reports(db: Path, chapters: list[int], out: Path, *, artifacts_db: Path, ledger: Path | None = None) -> list[Path]:
+def write_reports(db: Path, chapters: list[int], out: Path, *, artifacts_db: Path, ledger: Path | None = None,
+                  phase: str = "decompile") -> list[Path]:
     out.mkdir(parents=True, exist_ok=True)
     written = []
     for ch in chapters:
@@ -247,6 +259,6 @@ def write_reports(db: Path, chapters: list[int], out: Path, *, artifacts_db: Pat
         (out / "summary.md").write_text(summary, encoding="utf-8")
         written.append(out / "summary.md")
     if ledger is not None and ledger.exists():
-        (out / "spend.md").write_text(spend_report(db, ledger), encoding="utf-8")
+        (out / "spend.md").write_text(spend_report(db, ledger, phase), encoding="utf-8")
         written.append(out / "spend.md")
     return written

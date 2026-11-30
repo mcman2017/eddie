@@ -146,6 +146,29 @@ def mainline_block(headline: str | None, goal_md: str, role: str | None) -> str:
     return "\n".join(out)
 
 
+# Book v3: what every chapter is asked to do when it is revised for readers around the remark crosswalk (its
+# input, never its instructions: the fingerprint stays the chapters'; the task's hash is part of the step key).
+REMARK_TASK = """\
+THE TASK (book v3): revise the CURRENT CHAPTER so that a mathematician who has never seen the Lean understands why this chapter exists and what its results mean, while every statement stays exactly as faithful as it is now. Keep the four sections and their order.
+- Goal: open with the intuition, in plain words: what this chapter supplies, why the rest of the proof could not do without it, and what would fail if it were missing. Then the main statements, in symbols.
+- Key definitions and objects: before each formal definition, say what the object is in standard mathematical terms and why it is there (for example: what a theta lift does, what a Bessel period measures, what a slope of a lattice is), as far as the Lean source shows it.
+- Intermediate lemmas: state the results the chapter relies on, each exactly as its Lean statement says, with its tag.
+- Main theorem: keep the step-by-step proof; each step cites the result it uses.
+THE AUTHOR'S REMARK, in the source above, lists the note's milestones this chapter carries, if any. For each one, add one or two sentences, in the Goal or where the object is defined, saying "milestone k of Alpöge's note" and how this chapter's Lean realizes it, worded by its status: exact: "states"; named: "is the archive's version of"; related: "is related to". Name only milestones listed there, in plain words (never in [[…]] brackets, never one that is not listed), and heed every caution. Never mention people, dates, footnotes, software or companies from the note; the note's idea is motivation, never a claim about the Lean.
+Keep everything that is right, including the sentences on the main line. Keep the chapter between 800 and 1,600 words: the intuition replaces repetition, it does not lengthen the chapter."""
+
+REMARK_LINE_TASK = """\
+THE TASK (book v3): revise the CURRENT main line so a mathematician who has never seen the Lean follows the idea and the route. Keep the four sections and their order, and every statement exactly as faithful as it is now.
+- Goal: open with the remark's central idea, as THE AUTHOR'S REMARK in the source paraphrases it (attributed: "Alpöge's note describes …"): multiplicity, which whole numbers lack, produced by a chain of theta lifts about the square root of the sum's length. Then say which link of the line states or realizes each milestone listed there, worded by its status (exact: "states"; named: "is the archive's version of"; related: "is related to").
+- Keep the definitions, the key lemmas and the numbered proof of the Riemann hypothesis link by link, citing the chapter of every result.
+Name only milestones listed in the remark section, in plain words (never in [[…]] brackets). Never mention people, dates, footnotes, software or companies from the note. Keep the line between 800 and 1,600 words."""
+
+
+def remark_task(bundle: Bundle) -> str:
+    """The book-v3 task a bundle's revision is given (its hash is part of the chapter's step keys)."""
+    return REMARK_LINE_TASK if bundle.slug == MAINLINE_SLUG else REMARK_TASK
+
+
 def draft_input(bundle: Bundle, *, block: str | None = None) -> str:
     task = f"\n\n{MAINLINE_TASK}" if bundle.slug == MAINLINE_SLUG else ""
     extra = f"\n\n{block}" if block else ""

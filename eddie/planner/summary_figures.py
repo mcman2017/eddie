@@ -11,7 +11,7 @@ chain length. Written to `data/index/landscape/summary_figures.json`, which ship
   An illustration, computed for 10 ≤ x ≤ 10⁷: numbers prove nothing about the zeros.
 * **The chain length.** `RankVal` asks for √(x δ₁) ≤ m ≤ 2√(x δ₁) theta lifts with δ₁ = x^(−ε/8), so the
   chain grows like x^(1/2 − ε/16); the band is drawn client-side from the constants recorded here.
-* **The remark.** The authors' sentence on the chain's length, read from the sha-pinned PDF with its page.
+* **The remark.** Our paraphrase of the remark's line on the chain's length, with its page in the sha-pinned PDF.
 """
 
 from __future__ import annotations
@@ -163,21 +163,24 @@ def ceiling(*, quick: bool = False) -> dict[str, Any]:
 
 
 def remark_quote(pdf: Path) -> dict[str, Any] | None:
-    """The authors' sentence on the chain length, from the PDF whose sha256 is pinned (None if absent)."""
+    """The remark's line on the chain length, as our paraphrase (`remark_notes.CHAIN_LINE`), with the page it is on.
+
+    The sentence is found in the PDF whose sha256 is pinned (None if the file is absent or different), so the page
+    is real; its own words are not copied, because they name people and software the book never quotes.
+    """
     if not pdf.exists():
         return None
     if hashlib.sha256(pdf.read_bytes()).hexdigest() != REMARK_SHA256:
         return None
     from pypdf import PdfReader
 
+    from eddie.planner.remark_notes import CHAIN_LINE
+
     reader = PdfReader(str(pdf))
     for page_no, page in enumerate(reader.pages, start=1):
-        text = page.extract_text() or ""
-        m = REMARK_PATTERN.search(text)
-        if m:
-            quote = re.sub(r"\s*√\s*X", " √X", re.sub(r"\s+", " ", m.group(0))).replace(" √X.", " √X.")
-            return {"text": quote.strip(), "page": page_no, "source": "remark.pdf", "url": "https://alpo.ge/remark.pdf",
-                    "sha256": REMARK_SHA256}
+        if REMARK_PATTERN.search(page.extract_text() or ""):
+            return {"text": CHAIN_LINE, "kind": "paraphrase", "page": page_no, "source": "remark.pdf",
+                    "url": "https://alpo.ge/remark.pdf", "author": "Levent Alpöge", "sha256": REMARK_SHA256}
     return None
 
 

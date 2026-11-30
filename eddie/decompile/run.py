@@ -41,6 +41,7 @@ from eddie.decompile.bundle import (
     build_bundle,
     build_mainline_bundle,
     key_consumers,
+    with_remark,
 )
 from eddie.decompile.checks import CheckReport, KatexChecker, KatexUnavailable, check_doc
 from eddie.decompile.facts import compute as compute_facts
@@ -48,6 +49,7 @@ from eddie.decompile.latex import escape_text_underscores
 from eddie.decompile.mathlib import MathlibIndex
 from eddie.decompile.parse import SECTIONS as CHAPTER_SECTIONS
 from eddie.decompile.parse import ProofDoc, parse_reply
+from eddie.decompile.phases import is_book, uses_remark
 from eddie.decompile.provider import canonical, provider_of, slot_tag, source_of
 from eddie.decompile.store import (
     EFFORT_RANK,
@@ -56,7 +58,6 @@ from eddie.decompile.store import (
     audit_effort,
     audit_for,
     latest_passing,
-    latest_summary,
     newest_passing,
     passes_today,
     recheck,
@@ -72,12 +73,12 @@ from eddie.planner.chapters import chapter_facts
 REGION = "R4.consolidator"
 AUDIT_REGION = "R3.arbiter"
 MAX_OUTPUT = {"gemma4": 8_192, "ember": 16_384, "mock": 8_192}
+REMARK_MAX_OUTPUT = {"gemma4": 8_192, "ember": 20_480, "mock": 8_192}  # book v3: a revision for readers runs longer
 AUDIT_MAX_OUTPUT = {"gemma4": 8_192, "ember": 32_768, "mock": 8_192}
 EFFORT = {"gemma4": "medium", "ember": "high", "mock": "high"}
 AUDIT_EFFORT = "high"  # the default; R3 allows high|xhigh|max (--r3-effort); an xhigh reply cut off is retried at high
 AUDIT_EFFORTS = ("high", "xhigh")
 MAX_FIX_ROUNDS = 3  # --r3-fix: fix rounds behind a version at most (its lineage's, counted across runs)
-DECOMPILE_PHASES = ("decompile", "book-v2")
 EARLIER_FINDINGS = 25  # earlier R3 findings a fix is reminded of, at most
 CAP_MARGIN = 300  # an answer this close to the output cap is treated as cut off
 LOCAL_CONTEXT = 32_768  # the gateway's num_ctx for its chat model: prompt and answer share it
@@ -207,8 +208,10 @@ class Decompiler:
         self.r3_effort = getattr(ctx.opts, "r3_effort", AUDIT_EFFORT) or AUDIT_EFFORT
         self.ml_data: dict[str, Any] | None = None  # data/index/landscape/mainline.json, when the run uses the main line
         self.ml_row: dict[str, Any] | None = None  # the shown main-line version (chapter 0) this run builds on
-        self.block_for: dict[str, str] = {}  # slug -> the main-line block a book-v2 chapter is given
-        self.ml_tag: dict[str, str] = {}  # slug -> ":m<hash of that block>" (part of the chapter's step keys)
+        self.block_for: dict[str, str] = {}  # slug -> the block a book chapter is given (v2: main line; v3: the task)
+        self.ml_tag: dict[str, str] = {}  # slug -> ":m<hash>" (v2) or ":x<hash>" (v3) of that block (in its step keys)
+        self.block_kind = "mainline"  # book v2; "remark" in book v3
+        self.rx_data: dict[str, Any] | None = None  # book v3: data/index/landscape/remark_crosswalk.json
 
     def known(self, name: str) -> bool:
         """Whether the archive declares `name` (the index, read-only; answers are kept for the run)."""
@@ -288,9 +291,11 @@ class Decompiler:
         """One pass of a chapter (a draft, or a refine of `prev` told its problems), with one tighter retry
         when the reply is cut off at the output cap. Raises StepFailed when the call fails."""
         ctx = self.ctx
-        max_out, effort = MAX_OUTPUT[self.provider], EFFORT[self.provider]
-        refine = prev is not None
         block = self.block_for.get(bundle.slug)
+        remark = bool(block) and self.block_kind == "remark"
+        max_out = (REMARK_MAX_OUTPUT if remark else MAX_OUTPUT)[self.provider]
+        effort = EFFORT[self.provider]
+        refine = prev is not None
         version: Version | None = None
         for attempt in range(2):
             instructions = prompts.refine_instructions() if refine else prompts.draft_instructions()
@@ -340,7 +345,7 @@ class Decompiler:
             if stats_extra:
                 report.stats.update(stats_extra)
             if block:
-                report.stats["mainline"] = self.ml_tag.get(bundle.slug, "")[2:]
+                report.stats["remark" if remark else "mainline"] = self.ml_tag.get(bundle.slug, "")[2:]
             version = await ctx.write(lambda doc=doc, report=report, res=res, cut=cut, source=source, model=model:
                                       self._store_version(bundle, doc, report, res, key=key, pass_=pass_, source=source,
                                                           model=model, cut=cut))
@@ -431,7 +436,8 @@ class Decompiler:
         ctx = self.ctx
         effort = effort or AUDIT_EFFORT
         sha = row_sha(row)
-        key = f"au:{bundle.slug}:{sha[:16]}:{audit_mod.fingerprint()}:r{round_}:{self.tag(AUDIT_EFFORT)}{effort_tag(effort)}"
+        key = (f"au:{bundle.slug}:{sha[:16]}:{audit_mod.fingerprint(remark=self.v3)}:r{round_}:{self.tag(AUDIT_EFFORT)}"
+               f"{effort_tag(effort)}")
         step = await self.step(key, "audit", bundle.slug)
         if step["status"] == "done":
             done = await ctx.write(lambda: self.store.by_step(key, source=self.source, table="proof_audits"))
@@ -457,8 +463,8 @@ class Decompiler:
             await ctx.activity(AUDIT_REGION, None, f"auditing chapter {bundle.chapter}")
             try:
                 res = await ctx.call_slot(f"{key}:call{attempt}", region=AUDIT_REGION, effort=sent, max_output=max_out,
-                                          instructions=audit_mod.instructions(), parts=[text_part(text)], schema=TEXT,
-                                          summary="concise")
+                                          instructions=audit_mod.instructions(remark=self.v3), parts=[text_part(text)],
+                                          schema=TEXT, summary="concise")
             except StepFailed as exc:
                 await self.mark(key, "failed", error=str(exc))
                 ctx.log(f"chapter {bundle.chapter} audit: the call failed ({exc})")
@@ -476,7 +482,8 @@ class Decompiler:
             rec = {"pillar_slug": bundle.slug, "chapter": bundle.chapter, "chapter_version": row["version"], "chapter_sha": sha,
                    "round": round_, "status": "failed" if doc.problems else "passing", "verdict": doc.verdict,
                    "notes_md": doc.notes_md, "items": doc.items, "problems": doc.problems, "warnings": doc.warnings,
-                   **self._call_row(res, key=key, source=source, model=model, cut=cut, prompt_version=audit_mod.AUDIT_VERSION)}
+                   **self._call_row(res, key=key, source=source, model=model, cut=cut,
+                                    prompt_version=audit_mod.AUDIT_V3 if self.v3 else audit_mod.AUDIT_VERSION)}
             stored = await ctx.write(lambda rec=rec: self.store.add_product("proof_audits", rec))
             self.note_reply("audit", not doc.problems)
             ctx.log(f"chapter {bundle.chapter} audit (round {round_}, {sent}) of version {row['version']}: "
@@ -602,10 +609,20 @@ class Decompiler:
 
     async def audit_loop(self, bundle: Bundle) -> None:
         """R3 on the newest passing version (a revision waits for its audit before it can be shown), then on the
-        version shown, if that is another one (a second opinion, or the fix rounds it is still owed)."""
+        version shown, if that is another one (a second opinion, or the fix rounds it is still owed). Book v3 audits
+        only its own revisions: an older version keeps the audit it has (no second opinion is paid for)."""
         cand = await self.candidate(bundle.slug)
         if cand is None:
             self.ctx.log(f"chapter {bundle.chapter}: no {self.provider} version to audit")
+            return
+        if self.block_kind == "remark":
+            stats = cand.get("stats")
+            stats = json.loads(stats or "{}") if isinstance(stats, str) else (stats or {})
+            if not stats.get("remark"):
+                self.ctx.log(f"chapter {bundle.chapter}: no book-v3 version passed its checks; version "
+                             f"{cand['version']} keeps the audit it has")
+                return
+            await self.review(bundle, cand)
             return
         await self.review(bundle, cand)
         if self.ctx.stopping or "audit" in self.stopped:
@@ -635,6 +652,15 @@ class Decompiler:
             self.block_for[b.slug] = block
             self.ml_tag[b.slug] = ":m" + hashlib.sha256(block.encode()).hexdigest()[:8]
         return True
+
+    def use_remark(self, bundles: list[Bundle]) -> None:
+        """Book v3: give every bundle of this run (chapters and the main line) the reader-first task as its block;
+        each first pass revises the version shown now."""
+        self.block_kind = "remark"
+        for b in bundles:
+            block = prompts.remark_task(b)
+            self.block_for[b.slug] = block
+            self.ml_tag[b.slug] = ":x" + hashlib.sha256(block.encode()).hexdigest()[:8]
 
     # --- worked examples ----------------------------------------------------------------------------
     async def example(self, bundle: Bundle, row: dict[str, Any]) -> dict[str, Any] | None:
@@ -695,6 +721,13 @@ class Decompiler:
 
     # --- the summary and its R3 audit ---------------------------------------------------------------
 
+    @property
+    def v3(self) -> bool:
+        return self.block_kind == "remark"
+
+    def remark_view(self) -> dict[str, Any] | None:
+        return summary_mod.remark_view(self.rx_data) if self.v3 else None
+
     async def summary_inputs(self, facts: list[dict[str, Any]]) -> tuple[list[Any], dict[str, Any] | None]:
         shown = {}
         for f in facts:
@@ -718,10 +751,11 @@ class Decompiler:
 
         ctx = self.ctx
         inputs, ml = await self.summary_inputs(facts)
+        rx = self.remark_view()
         n = len(inputs)
-        isha = summary_mod.inputs_sha(inputs, ml)
+        isha = summary_mod.inputs_sha(inputs, ml, rx)
         effort = EFFORT[self.provider]
-        key = f"su:{isha[:16]}:{summary_mod.fingerprint(n, mainline=ml is not None)}:{self.tag(effort)}"
+        key = f"su:{isha[:16]}:{summary_mod.fingerprint(n, mainline=ml is not None, remark=rx is not None)}:{self.tag(effort)}"
         findings: list[str] = []
         if fix_of is not None:
             assert audit_row is not None
@@ -739,8 +773,8 @@ class Decompiler:
         if missing:
             ctx.log(f"summary: chapters {missing} have no shown {self.source} version; their atlas headlines stand in "
                     "(recorded with the summary)")
-        max_out = MAX_OUTPUT[self.provider]
-        base = summary_mod.summary_input(inputs, ml)
+        max_out = (REMARK_MAX_OUTPUT if rx is not None else MAX_OUTPUT)[self.provider]
+        base = summary_mod.summary_input(inputs, ml, rx)
         if fix_of is not None:
             base = summary_mod.fix_input(base, fix_of, findings)
         stored = None
@@ -751,17 +785,19 @@ class Decompiler:
             text = base + (RETRY_NOTE + "\n".join(f"- {p}" for p in problems) if attempt else "")
             await ctx.activity(REGION, None, "writing the summary" if fix_of is None else "revising the summary after R3")
             try:
+                instructions = (summary_mod.instructions_v3(n) if rx is not None
+                                else summary_mod.instructions(n, mainline=ml is not None))
                 res = await ctx.call_slot(f"{key}:call{attempt}", region=REGION, effort=effort, max_output=max_out,
-                                          instructions=summary_mod.instructions(n, mainline=ml is not None),
-                                          parts=[text_part(text)], schema=TEXT)
+                                          instructions=instructions, parts=[text_part(text)], schema=TEXT)
             except StepFailed as exc:
                 await self.mark(key, "failed", error=str(exc))
                 ctx.log(f"summary: the call failed ({exc})")
                 return None
             source, model = self.answered_by(res)
             cut = _cut_off(res, max_out)
-            doc = summary_mod.check_summary(summary_mod.parse_summary(escape_text_underscores(res.text or "")[0]), inputs,
-                                            katex=self.katex, require_katex=ctx.opts.katex)
+            doc = summary_mod.check_summary(summary_mod.parse_summary(escape_text_underscores(res.text or "")[0],
+                                                                      v3=rx is not None), inputs,
+                                            katex=self.katex, require_katex=ctx.opts.katex, remark=rx)
             if cut:
                 doc.problems.insert(0, "the reply was cut off at the output limit")
             self.local_context(res, max_out, doc.problems)
@@ -771,11 +807,15 @@ class Decompiler:
             origins = [{"chapter": i.chapter, "slug": i.slug, **i.origin} for i in inputs]
             if ml is not None:
                 origins.append({"chapter": 0, "slug": MAINLINE_SLUG, **ml["origin"]})
+            if rx is not None:
+                origins.append({"chapter": -1, "slug": "remark-crosswalk", "kind": "remark", "sha": rx["sha"]})
             rec = {"status": "failed" if doc.problems else "passing", "title": doc.title, "arc_md": doc.arc_md,
                    "steps": doc.steps, "outlook_md": doc.outlook_md, "inputs": origins, "inputs_sha": isha,
                    "problems": doc.problems, "warnings": doc.warnings, "stats": doc.stats,
+                   **({"horizon_md": doc.horizon_md} if rx is not None else {}),
                    **self._call_row(res, key=key, source=source, model=model, cut=cut,
-                                    prompt_version=summary_mod.SUMMARY_VERSION)}
+                                    prompt_version=summary_mod.SUMMARY_V3 if rx is not None
+                                    else summary_mod.SUMMARY_VERSION)}
             stored = await ctx.write(lambda rec=rec: self.store.add_product("proof_summaries", rec))
             self.note_reply("summary", not doc.problems)
             ctx.log(f"summary{' fix round ' + str(round_) if round_ else ''}: version {stored['version']} "
@@ -794,15 +834,17 @@ class Decompiler:
 
         ctx, effort = self.ctx, self.r3_effort
         inputs, ml = await self.summary_inputs(facts)
+        rx = self.remark_view() if summary_mod.is_v3(summ) else None
         n = len(inputs)
         sha = summary_sha(summ)
-        key = (f"sa:{sha[:16]}:{summary_audit_mod.fingerprint(n)}:r{round_}:{self.tag(AUDIT_EFFORT)}{effort_tag(effort)}")
+        key = (f"sa:{sha[:16]}:{summary_audit_mod.fingerprint(n, v3=rx is not None)}:r{round_}:{self.tag(AUDIT_EFFORT)}"
+               f"{effort_tag(effort)}")
         step = await self.step(key, "summary-audit", None)
         if step["status"] == "done":
             done = await ctx.write(lambda: self.store.by_step(key, source=self.source, table="summary_audits"))
             if done is not None:
                 return done
-        material = summary_mod.summary_input(inputs, ml).rsplit("Write the summary now.", 1)[0].rstrip()
+        material = summary_mod.summary_input(inputs, ml, rx).rsplit("Write the summary now.", 1)[0].rstrip()
         base = summary_audit_mod.audit_input(material, summary_mod.as_markdown(summ), version=summ["version"])
         max_out = AUDIT_MAX_OUTPUT[self.provider]
         stored = None
@@ -815,15 +857,16 @@ class Decompiler:
             await ctx.activity(AUDIT_REGION, None, "auditing the summary")
             try:
                 res = await ctx.call_slot(f"{key}:call{attempt}", region=AUDIT_REGION, effort=sent, max_output=max_out,
-                                          instructions=summary_audit_mod.instructions(n), parts=[text_part(text)],
-                                          schema=TEXT, summary="concise")
+                                          instructions=(summary_audit_mod.instructions_v3(n) if rx is not None
+                                                        else summary_audit_mod.instructions(n)),
+                                          parts=[text_part(text)], schema=TEXT, summary="concise")
             except StepFailed as exc:
                 await self.mark(key, "failed", error=str(exc))
                 ctx.log(f"summary audit: the call failed ({exc})")
                 return None
             source, model = self.answered_by(res)
             cut = _cut_off(res, max_out)
-            doc = summary_audit_mod.check(summary_audit_mod.parse(res.text or ""), n)
+            doc = summary_audit_mod.check(summary_audit_mod.parse(res.text or ""), n, v3=rx is not None)
             if cut:
                 doc.problems.insert(0, "the reply was cut off at the output limit")
             self.local_context(res, max_out, doc.problems)
@@ -832,7 +875,8 @@ class Decompiler:
                    "status": "failed" if doc.problems else "passing", "verdict": doc.verdict, "notes_md": doc.notes_md,
                    "items": doc.items, "problems": doc.problems, "warnings": doc.warnings,
                    **self._call_row(res, key=key, source=source, model=model, cut=cut,
-                                    prompt_version=summary_audit_mod.SUMMARY_AUDIT_VERSION)}
+                                    prompt_version=summary_audit_mod.SUMMARY_AUDIT_V3 if rx is not None
+                                    else summary_audit_mod.SUMMARY_AUDIT_VERSION)}
             stored = await ctx.write(lambda rec=rec: self.store.add_product("summary_audits", rec))
             self.note_reply("summary-audit", not doc.problems)
             ctx.log(f"summary audit (round {round_}, {sent}) of version {summ['version']}: {doc.verdict or 'no verdict'}, "
@@ -848,26 +892,28 @@ class Decompiler:
         return stored
 
     async def summary_review(self, facts: list[dict[str, Any]]) -> None:
-        """R3 on the summary shown, then fix rounds while it is not faithful (up to --r3-fix, counted across runs).
-        A summary written before today's shown chapters is not audited: it is rewritten first."""
+        """R3 on the newest passing summary written from today's inputs (the chapters shown now, the main line and,
+        in book v3, the crosswalk), then fix rounds while it is not faithful (up to --r3-fix, counted across runs).
+        The summary shown may be an older one with a better verdict: it is never audited again here, and a new
+        summary that has not been audited cannot take its place, so audit what this run's inputs produced."""
         ctx, effort = self.ctx, self.r3_effort
+        inputs, ml = await self.summary_inputs(facts)
+        isha = summary_mod.inputs_sha(inputs, ml, self.remark_view())
 
         def read() -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
             con = sqlite3.connect(f"file:{self.store.path}?mode=ro", uri=True)
             con.row_factory = sqlite3.Row
             try:
-                s = latest_summary(con, "main", source=self.source)
+                r = con.execute("SELECT * FROM proof_summaries WHERE status = 'passing' AND source = ? AND inputs_sha = ? "
+                                "ORDER BY version DESC LIMIT 1", (self.source, isha)).fetchone()
+                s = dict(r) if r else None
                 return s, (summary_audit_for(con, "main", summary_sha(s), source=self.source) if s else None)
             finally:
                 con.close()
 
         summ, current = await ctx.write(read)
         if summ is None:
-            ctx.log(f"summary audit: no {self.source} summary to audit")
-            return
-        inputs, ml = await self.summary_inputs(facts)
-        if summ["inputs_sha"] != summary_mod.inputs_sha(inputs, ml):
-            ctx.log(f"summary audit: version {summ['version']} was written from other chapter versions; run the summary "
+            ctx.log(f"summary audit: no passing {self.source} summary was written from today's chapters; run the summary "
                     "product first")
             return
         if current is None or (current["verdict"] == "faithful" and
@@ -901,6 +947,29 @@ def atlas_headlines(path: Any) -> dict[str, str | None]:
         con.close()
 
 
+def remark_file() -> Any:
+    """The $0 remark crosswalk (`make crosswalk`), beside the rest of the landscape."""
+    from eddie import paths
+
+    return paths.landscape_dir() / "remark_crosswalk.json"
+
+
+def remark_bundles(ctx: Any, rx: dict[str, Any], bundles: list[Bundle],
+                   mbundle: Bundle | None) -> tuple[list[Bundle], Bundle | None]:
+    """Book v3: each bundle with its chapter's remark anchors and milestones (the main line: the milestones its own
+    declarations anchor, and the remark's idea)."""
+    from eddie.planner.remark_crosswalk import chapter_entry, names_entry
+
+    con = ctx.cone()
+    try:
+        out = [with_remark(con, b, chapter_entry(rx, b.chapter)) for b in bundles]
+        m = (with_remark(con, mbundle, names_entry(rx, {d.name for d in mbundle.decls}), idea=rx.get("idea"))
+             if mbundle is not None else None)
+        return out, m
+    finally:
+        con.close()
+
+
 def mainline_bundle_for(ctx: Any, ml: dict[str, Any], *, profile: str, mathlib: MathlibIndex | None) -> Bundle:
     con = ctx.cone()
     try:
@@ -919,7 +988,8 @@ async def run_decompile(ctx: Any) -> None:
     if provider != served_by:
         raise StopRun(f"--provider {provider} on a {ctx.gateway.backend} gateway: refusing to label its rows", hard=True)
     products = products_for(opts)
-    v2 = opts.phase == "book-v2"
+    v2 = is_book(opts.phase)
+    v3 = uses_remark(opts.phase)
     profile = opts.profile or ("ember" if provider == "ember" else "local")
     katex = None
     if opts.katex:
@@ -935,11 +1005,20 @@ async def run_decompile(ctx: Any) -> None:
         ml_data = await asyncio.to_thread(load_mainline, mainline_file())
         if ml_data is None:
             raise StopRun(f"no main line at {mainline_file()}: build it first (make mainline)", hard=True)
+    rx_data = None
+    if v3:
+        from eddie.planner.remark_crosswalk import load_crosswalk
+
+        rx_data = await asyncio.to_thread(load_crosswalk, remark_file())
+        if rx_data is None:
+            raise StopRun(f"no remark crosswalk at {remark_file()}: build it first (make crosswalk)", hard=True)
     bundles, facts = await asyncio.to_thread(bundles_for, ctx, profile=profile, mathlib=mathlib)
     mbundle = None
     if "mainline" in products:
         assert ml_data is not None
         mbundle = await asyncio.to_thread(mainline_bundle_for, ctx, ml_data, profile=profile, mathlib=mathlib)
+    if rx_data is not None:
+        bundles, mbundle = await asyncio.to_thread(remark_bundles, ctx, rx_data, bundles, mbundle)
     store = await ctx.write(lambda: ProofStore(ctx.paths.db))
     for b in ([mbundle] if mbundle is not None else []) + bundles:
         await ctx.write(lambda b=b: store.put_bundle(b.sha256, b.slug, b.profile, b.to_json()))
@@ -949,6 +1028,9 @@ async def run_decompile(ctx: Any) -> None:
                 + ("; " + "; ".join(b.notes) if b.notes else ""))
     dc = Decompiler(ctx, store, provider=provider, katex=katex)
     dc.ml_data = ml_data
+    dc.rx_data = rx_data
+    if v3:  # before the main line: in book v3 it is revised for readers too
+        dc.use_remark(([mbundle] if mbundle is not None else []) + bundles)
     ctx.log(f"decompile on {provider} (phase {opts.phase}): products {', '.join(products)}; R3 at {dc.r3_effort}, up to "
             f"{opts.r3_fix} fix round(s)")
     try:
@@ -956,7 +1038,7 @@ async def run_decompile(ctx: Any) -> None:
             await dc.chapter(mbundle)
             if "audit" in products and not ctx.stopping:
                 await dc.audit_loop(mbundle)
-        if v2 and not ctx.stopping and not await dc.use_mainline(facts, bundles):
+        if v2 and not v3 and not ctx.stopping and not await dc.use_mainline(facts, bundles):
             ctx.stop("book v2 needs a passing main line to revise the chapters around: run the mainline product first",
                      hard=False)
         if "chapters" in products:

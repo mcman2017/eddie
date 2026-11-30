@@ -31,11 +31,17 @@ from eddie.decompile.tags import TAG, resolver
 MIN_WORDS, SOFT_MIN, SOFT_MAX, MAX_WORDS = 450, 700, 2_000, 2_600
 LABEL = re.compile(r"^\s*\*\*\s*(Theorem|Lemma|Proposition|Corollary|Definition|Claim)\b[^*]*\*\*", re.I)
 BANNED = re.compile(r"\b(meta|anthropic|claude)\b", re.I)
+# book v3 only (never applied to a version written without the remark section, so no stored version changes):
+# what the author's note says about people and software stays out of the book
+NOTE_NAMES = re.compile(r"\b(openai|chat\s*gpt|gpt-?\d|deepmind|dario|bhargava|sarnak|radziwi\w*|sohl-dickstein|sussman|"
+                        r"ba[lł]aban|borger)\b|250[,.]?000", re.I)
+MILESTONE_REF = re.compile(r"\bmilestones?\s+((?:\d{1,2}(?:\s*(?:,|and|&|or)\s*)?)+)", re.I)
 TELEMETRY = (
     (re.compile(r"\b\d[\d,]*\s+(?:live\s+|other\s+|more\s+)?declarations?\b", re.I), "a declaration count"),
     (re.compile(r"\b\d[\d,]*\s+modules?\b", re.I), "a module count"),
     (re.compile(r"\d\s*%|\bper\s?cent\b", re.I), "a percentage"),
-    (re.compile(r"\bdominat\w*", re.I), "dominator language"),
+    (re.compile(r"\bdominators?\b|\bdominance\b|\bdominat\w*\s+(?:about\s+|over\s+|nearly\s+|almost\s+|roughly\s+)?\d"
+                r"|\bdominat\w*\s+(?:\w+\s+){0,3}(?:cone|declarations?|modules?)\b", re.I), "dominator language"),
     (re.compile(r"\bgates?\s+\d", re.I), "a gate count"),
     (re.compile(r"\bnet\s+ref(?:erence)?s?\b", re.I), "a reference count"),
     (re.compile(r"\blive\s+proof\b", re.I), "'live proof' statistics"),
@@ -57,7 +63,8 @@ SYMBOLS = (  # (TeX pattern, Lean words, any of which the source should contain)
 )
 NUMBER = re.compile(r"(?<![\w.])(\d{2,})(?![\w.])")
 # words in a statement that each require a matching hypothesis in the Lean it cites
-HYPOTHESIS_WORDS = (("primitive", r"\bprimitive\b", r"[Pp]rimitive"),)  # (word, in the prose, in the Lean)
+HYPOTHESIS_WORDS = (("primitive", r"\bprimitive\b(?!\s+(?:\w+\s+)?(?:roots?|elements?|ideals?|idempotents?|vectors?|"
+                                    r"polynomials?|parts?|forms?|subgroups?))", r"[Pp]rimitive"),)  # (word, in the prose, in the Lean)
 EQUIV_PROSE = re.compile(r"\b(?:equivalent|if and only if|iff)\b", re.I)
 EQUIV_TEX = re.compile(r"\\(?:iff|Leftrightarrow|Longleftrightarrow|leftrightarrow)\b")
 EQUIV_LEAN = re.compile(r"↔|\bIff\b|_iff\b|\biff\b")
@@ -66,7 +73,8 @@ STATEMENT_MIN_WORDS = 10  # a labelled Theorem/Lemma/Definition block must say w
 NAMED_HYPOTHESIS = re.compile(r"\(\s*\w+\s*:\s*([A-Za-z_][\w.]*)\s*\)")  # (h : UpperTheory.EveryCharacter)
 PLAIN_GAMMA = re.compile(r"\\Gamma(?!_)")
 REAL_GAMMA = re.compile(r"\\Gamma_\{?\\mathbb\{?R")
-TRIVIAL_WRONG = re.compile(r"[-−]\s*2\s*n\b(?!\s*\+)|[-−]\s*2\s*\\?cdot\s*n\b(?!\s*\+)")
+TRIVIAL_WRONG = re.compile(r"(?:=|\bat|\bare|\bis|\bzeros?(?:\s+at)?|\bzeroes)\s*\$?\s*[-−]\s*2\s*(?:\\?cdot\s*)?n\b"
+                           r"(?!\s*\+)", re.I)
 
 
 def _statement(kind: str, text: str) -> str:
@@ -465,6 +473,16 @@ def check_doc(doc: ProofDoc, bundle: Bundle, *, katex: KatexChecker | None, requ
         if HAND_WAVE.search(prose_text(block)):
             rep.problems.append(f"{excerpt(block, 60)!r} defers to the source instead of giving the step: "
                                 "write the step the Lean takes, or leave the claim out")
+    if bundle.remark is not None:  # book v3: the chapter's claims about the author's remark
+        listed = {m["n"] for m in bundle.remark.get("milestones") or []}
+        for m in MILESTONE_REF.finditer(prose_text(md)):
+            for n in (int(x) for x in re.findall(r"\d{1,2}", m.group(1))):
+                if n not in listed:
+                    rep.problems.append(f"the chapter names milestone {n} of the note, which this chapter's Lean does not "
+                                        f"carry (listed: {', '.join(str(k) for k in sorted(listed)) or 'none'})")
+        hit = NOTE_NAMES.search(md)
+        if hit:
+            rep.problems.append(f"{hit.group(0)!r} comes from the note's other pages: the book never repeats them")
     if any(TRIVIAL_LEAN.search(x) for x in texts.values()):
         for block in blocks(md):
             if TRIVIAL_WRONG.search(prose_text(block)) or any(TRIVIAL_WRONG.search(s.text) for s in split_math(block)

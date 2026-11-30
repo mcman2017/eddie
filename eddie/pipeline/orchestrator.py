@@ -33,6 +33,7 @@ from typing import Any
 
 from eddie import paths
 from eddie.config import NANO_PER_USD, Settings
+from eddie.decompile.phases import DECOMPILE_PHASES  # the decompiler's phases: each its own budget
 from eddie.llm.adapters.base import output_text
 from eddie.llm.errors import (
     BudgetExceededError,
@@ -70,8 +71,7 @@ from eddie.pipeline.witness import WitnessJob, run_witness
 from eddie.planner.chapters import chapter_facts, short_title
 from eddie.state.artifacts import ArtifactStore
 
-PHASES = ("calibrate", "full-atlas", "repair", "expand", "mainline", "decompile", "book-v2")
-DECOMPILE_PHASES = ("decompile", "book-v2")  # the decompiler's phases: each its own budget, the same products
+PHASES = ("calibrate", "full-atlas", "repair", "expand", "mainline", *DECOMPILE_PHASES)
 REPAIR_ATTEMPTS = 3  # high-effort attempts the repair phase adds for a flagship with no verified witness
 TRIAGE_MAX = 4_096
 ARBITER_MAX = 8_192

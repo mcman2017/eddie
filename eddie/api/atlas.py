@@ -18,6 +18,7 @@ from fastapi.responses import FileResponse, Response
 
 from eddie.decompile.store import audit_for, example_for, row_sha
 from eddie.planner import chapters as ch
+from eddie.planner.remark_crosswalk import remark_for_chapter
 
 if TYPE_CHECKING:
     from eddie.api.explorer import ExplorerData
@@ -116,8 +117,16 @@ def register(router: APIRouter, data: ExplorerData) -> None:
     def badge(text: dict[str, Any] | None) -> str | None:
         return ch.STUB_BADGE if text and text["source"] == "seed" else None
 
+    def crosswalk() -> dict[str, Any] | None:
+        from eddie import paths
+        from eddie.planner.remark_crosswalk import FILENAME, load_crosswalk
+
+        path = paths.landscape_dir() / FILENAME
+        return data.cached("remark_crosswalk", data._mtime(path), lambda: load_crosswalk(path))
+
     @router.get("/chapters")
     def chapters() -> dict[str, Any]:
+        cw = crosswalk()
         with data.cone_con() as con:
             rows = facts(con)
             written = texts(con)
@@ -143,7 +152,8 @@ def register(router: APIRouter, data: ExplorerData) -> None:
                         "has_proof": f["slug"] in shown,
                         "proof_source": shown[f["slug"]]["source"] if f["slug"] in shown else None,
                         "audit_verdict": extras.get(f["slug"], (None, False))[0],
-                        "has_example": extras.get(f["slug"], (None, False))[1]})
+                        "has_example": extras.get(f["slug"], (None, False))[1],
+                        "remark": remark_for_chapter(cw, f["chapter"])})
         return {"chapters": out, "stub_badge": ch.STUB_BADGE,
                 "flow": {"forward_pct": float(meta.get("flow_forward_pct") or 0.0), "method": meta.get("flow_method")}}
 
@@ -154,6 +164,8 @@ def register(router: APIRouter, data: ExplorerData) -> None:
             if f is None:
                 raise HTTPException(404, "no such chapter")
             out: dict[str, Any] = dict(f)
+            # the remark's milestones this chapter's Lean carries, verified against live declarations ([] when none)
+            out["remark"] = remark_for_chapter(crosswalk(), f["chapter"])
             text = texts(con).get(slug)
             out["source"] = text["source"] if text else None
             out["badge"] = badge(text)

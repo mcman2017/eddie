@@ -559,6 +559,33 @@ def cmd_build_mainline(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_build_crosswalk(args: argparse.Namespace) -> int:
+    from eddie.pipeline.select import open_cone
+    from eddie.planner.remark_crosswalk import CrosswalkError, build_crosswalk, write_crosswalk
+
+    settings = load_settings()
+    cone = Path(args.cone) if args.cone else settings.data_dir / "index" / "eddie_cone.sqlite"
+    index = Path(args.index) if args.index else settings.index_path
+    for need in (cone, index):
+        if not need.exists():
+            raise ConfigError(f"missing {need}: build the index and the cone first (make cone)")
+    con = open_cone(cone, index)
+    try:
+        data = build_crosswalk(con)
+    except CrosswalkError as exc:
+        raise ConfigError(str(exc)) from exc
+    finally:
+        con.close()
+    out = write_crosswalk(data, Path(args.out) if args.out else paths.landscape_dir())
+    for m in data["milestones"]:
+        where = ", ".join(str(c) for c in m["chapters"]) or "-"
+        _out(f"  {m['n']:>2} {m['status']:<16} chapters {where:<22} {m['title']}")
+    _out(f"remark crosswalk $0: {len(data['milestones'])} milestones, "
+         f"{sum(len(m['anchors']) for m in data['milestones'])} live anchors checked; wrote {out} "
+         f"(sha {data['sha'][:12]})")
+    return 0
+
+
 def cmd_build_figures(args: argparse.Namespace) -> int:
     from eddie.planner.summary_figures import build_figures, write_figures
 
@@ -780,7 +807,8 @@ def cmd_decompile_run(args: argparse.Namespace) -> int:
         raise ConfigError("--passes must be within 1..6")
     if args.max_minutes is not None and not 0 < args.max_minutes <= 240:
         raise ConfigError("--max-minutes must be within (0, 240]")
-    from eddie.decompile.run import AUDIT_EFFORTS, DECOMPILE_PHASES, MAX_FIX_ROUNDS
+    from eddie.decompile.phases import DECOMPILE_PHASES
+    from eddie.decompile.run import AUDIT_EFFORTS, MAX_FIX_ROUNDS
 
     if not 0 <= args.r3_fix <= MAX_FIX_ROUNDS:
         raise ConfigError(f"--r3-fix must be within 0..{MAX_FIX_ROUNDS} (fix rounds behind a version, counted across runs)")
@@ -952,7 +980,8 @@ def cmd_decompile_report(args: argparse.Namespace) -> int:
     if not db.exists():
         raise ConfigError(f"no preview database at {db}")
     for path in write_reports(db, list(chapters), Path(args.out).expanduser(),
-                              artifacts_db=settings.data_dir / "state" / "eddie_artifacts.sqlite", ledger=settings.ledger_path):
+                              artifacts_db=settings.data_dir / "state" / "eddie_artifacts.sqlite", ledger=settings.ledger_path,
+                              phase=getattr(args, "phase", "decompile")):
         _out(f"wrote {path}")
     return 0
 
@@ -1203,6 +1232,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--out", help="output directory (default data/index/landscape)")
     p.set_defaults(func=cmd_build_mainline)
 
+    p = sub.add_parser("build-crosswalk", help="$0 the remark's 20 milestones checked against live Lean declarations")
+    p.add_argument("--index")
+    p.add_argument("--cone")
+    p.add_argument("--out", help="output directory (default data/index/landscape)")
+    p.set_defaults(func=cmd_build_crosswalk)
+
     p = sub.add_parser("build-figures", help="$0 data for the summary's figures: ζ in polar form and the √x ceiling")
     p.add_argument("--out", help="output directory (default data/index/landscape)")
     p.add_argument("--quick", action="store_true", help="small grids (seconds); for smoke tests")
@@ -1272,8 +1307,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="fix rounds behind a version at most, after R3 audits that are not faithful (0..3)")
     p.add_argument("--r3-effort", default="high", help="R3's effort for new audits: high or xhigh (a second opinion "
                                                        "re-audits a version found faithful at a lower effort)")
-    p.add_argument("--phase", default="decompile", help="the budget phase: decompile, or book-v2 (the chapters revised "
-                                                        "around the main line)")
+    p.add_argument("--phase", default="decompile", help="the budget phase: decompile; book-v2 (the chapters revised "
+                                                        "around the main line); or book-v3 (revised for readers around "
+                                                        "the remark crosswalk, with the summary's new fields)")
     p.add_argument("--dry-run", action="store_true",
                    help="$0: what each product would send and cost; builds no gateway and reads no key")
     p.set_defaults(func=cmd_decompile_run)
@@ -1295,6 +1331,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--db", required=True)
     p.add_argument("--chapters", required=True)
     p.add_argument("--out", default="data/verify/decompile")
+    p.add_argument("--phase", default="decompile", help="the budget phase spend.md reports (decompile, book-v2, book-v3)")
     p.set_defaults(func=cmd_decompile_report)
     p = dc.add_parser("products", help="list the R3 audits, worked examples and summaries in a preview database")
     p.add_argument("--db", required=True)

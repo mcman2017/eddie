@@ -204,6 +204,11 @@ def create_router() -> APIRouter:
 
     @router.get("/overview")
     def overview() -> dict[str, Any]:
+        from eddie.planner.remark_crosswalk import FILENAME, load_crosswalk, remark_for_chapter
+
+        cw_path = paths.landscape_dir() / FILENAME
+        crosswalk = data.cached("remark_crosswalk", data._mtime(cw_path), lambda: load_crosswalk(cw_path))
+
         def build() -> dict[str, Any]:
             with data.cone_con() as con:
                 meta = dict(con.execute("SELECT key, value FROM cone_meta").fetchall())
@@ -220,6 +225,9 @@ def create_router() -> APIRouter:
                         "decls": r["decls"], "modules": r["modules"],
                         "head": {"id": r["head_decl_id"], "full_name": r["head_name"]},
                         "timeline": json.loads(r["timeline"]),
+                        # the remark's milestones this chapter's Lean carries, checked against live declarations
+                        "remark": [{"n": m["n"], "status": m["status"], "title": m["title"]}
+                                   for m in remark_for_chapter(crosswalk, r["flow_ord"] + 1)],
                         "node_id": con.execute("SELECT id FROM tree_nodes WHERE kind = 'pillar' AND pillar_id = ?", (r["id"],)).fetchone()[0],
                     })
                 cross = con.execute("SELECT source, target, weight FROM pillar_edges ORDER BY weight DESC LIMIT 60").fetchall()
@@ -269,7 +277,7 @@ def create_router() -> APIRouter:
                 "plan": plan,
             }
 
-        return data.cached("overview", data._mtime(data.cone, data.artifacts_db, data.plan), build)
+        return data.cached("overview", data._mtime(data.cone, data.artifacts_db, data.plan, cw_path), build)
 
     @router.get("/map/node/{node_id}")
     def map_node(

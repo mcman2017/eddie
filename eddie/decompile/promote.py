@@ -189,7 +189,14 @@ def promote(settings: Settings, preview: Path, *, out: Path | None = None, log: 
             inputs = json.loads(summ["inputs"] or "[]")
             fresh = all((i.get("kind") not in ("proof", "mainline") or
                          (i.get("source") == "ember" and promoted.get(i["slug"]) == i.get("sha"))) for i in inputs)
-            text = "\n".join([summ["arc_md"], summ["outlook_md"], summ["steps"]])
+            remark = [i for i in inputs if i.get("kind") == "remark"]
+            if remark:  # book v3: written from the crosswalk that ships, or stale
+                from eddie.decompile.run import remark_file
+                from eddie.planner.remark_crosswalk import load_crosswalk
+
+                cw = load_crosswalk(remark_file())
+                fresh = fresh and cw is not None and all(i.get("sha") == cw.get("sha") for i in remark)
+            text = "\n".join([summ["arc_md"], summ["outlook_md"], summ["steps"], summ.get("horizon_md") or ""])
             if not fresh and not allow_stale_summary:
                 raise PromoteError(f"summary version {summ['version']} was written from chapter versions that are not the "
                                    "ones promoted: run the summary product again first (or pass --allow-stale-summary "

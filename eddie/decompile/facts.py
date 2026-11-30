@@ -111,7 +111,70 @@ def compute() -> Facts:
     items.append(Fact("trivial zeros of L(s, chi_4) (chi_4 is odd): L(-1, chi_4) and L(-3, chi_4)", "0"))
     n50 = int(mp.nzeros(50))
     items.append(Fact("number of zeros of zeta with 0 < Im(rho) <= 50, N(50)", str(n50)))
+    items += chowla_selberg_rows()
     return Facts(tuple(items))
+
+
+def _kronecker(d: int, n: int) -> int:
+    """The Kronecker symbol (d/n) for a negative fundamental discriminant d and n >= 1."""
+    from math import gcd
+
+    if gcd(abs(d), n) != 1:
+        return 0
+    res, a, m = 1, d, n
+    while m % 2 == 0:
+        m //= 2
+        if a % 8 in (3, 5):
+            res = -res
+    a %= m
+    while a:
+        while a % 2 == 0:
+            a //= 2
+            if m % 8 in (3, 5):
+                res = -res
+        a, m = m, a
+        if a % 4 == 3 and m % 4 == 3:
+            res = -res
+        a %= m
+    return res if m == 1 else 0
+
+
+def chowla_selberg_rows() -> list[Fact]:
+    """Both sides of the Chowla–Selberg formula, as `GlobalTheory.chowla_selberg_eta` states it, for the three
+    imaginary quadratic fields of class number one with d = 4, 3, 7 (one ideal class, one CM point tau):
+    log(4 pi Im(tau) |eta(tau)|^4) = gamma + log(2 pi / sqrt(d)) - L'(1, chi) / L(1, chi). The table refuses to exist
+    if the two sides differ."""
+    import mpmath as mp
+
+    mp.mp.dps = DIGITS
+
+    def eta(tau):
+        q = mp.exp(2j * mp.pi * tau)
+        return mp.exp(2j * mp.pi * tau / 24) * mp.qp(q)
+
+    rows = [Fact("Euler–Mascheroni constant gamma", _fmt(mp.euler))]
+    for d, field, label, tau in ((4, "Q(i)", "i", mp.mpc(0, 1)),
+                                 (3, "Q(sqrt(-3))", "(1 + i sqrt(3))/2", mp.mpc(0.5, mp.sqrt(3) / 2)),
+                                 (7, "Q(sqrt(-7))", "(1 + i sqrt(7))/2", mp.mpc(0.5, mp.sqrt(7) / 2))):
+        chi = [_kronecker(-d, n) for n in range(d)]
+        lval, dval = mp.dirichlet(1, chi), mp.dirichlet(1, chi, 1)
+        e = abs(eta(tau))
+        lhs = mp.log(4 * mp.pi * tau.imag * e ** 4)
+        rhs = mp.euler + mp.log(2 * mp.pi / mp.sqrt(d)) - dval / lval
+        if abs(lhs - rhs) > mp.mpf(10) ** -20:
+            raise RuntimeError(f"Chowla–Selberg fails numerically for d = {d}: the table cannot be trusted")
+        k = f"Chowla–Selberg, K = {field}, d = {d} (class number 1)"
+        rows += [
+            Fact(f"{k}: chi(n) = (-{d}/n) for n = 1, ..., {d}", ", ".join(str(_kronecker(-d, n)) for n in range(1, d + 1))),
+            Fact(f"{k}: CM point tau = {label}, Im(tau)", _fmt(tau.imag)),
+            Fact(f"{k}: |eta(tau)|", _fmt(e)),
+            Fact(f"{k}: L(1, chi)", _fmt(lval)),
+            Fact(f"{k}: L'(1, chi) / L(1, chi)", _fmt(dval / lval)),
+            Fact(f"{k}: log(2 pi / sqrt(d))", _fmt(mp.log(2 * mp.pi / mp.sqrt(d)))),
+            Fact(f"{k}: both sides, log(4 pi Im(tau) |eta(tau)|^4) = gamma + log(2 pi / sqrt(d)) - L'(1, chi)/L(1, chi)",
+                 _fmt(lhs)),
+        ]
+    return rows
 
 
 def matches(value: Decimal, table: list[Decimal]) -> bool:

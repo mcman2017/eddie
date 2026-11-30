@@ -233,6 +233,8 @@ def migrate(con: sqlite3.Connection) -> None:
         con.execute("ALTER TABLE proof_chapters ADD COLUMN checks_fingerprint TEXT")
     if "statements_only" not in _columns(con, "proof_bundles"):
         con.execute("ALTER TABLE proof_bundles ADD COLUMN statements_only INTEGER NOT NULL DEFAULT 0")
+    if "horizon_md" not in _columns(con, "proof_summaries"):  # book v3: what the archive formalizes along the way
+        con.execute("ALTER TABLE proof_summaries ADD COLUMN horizon_md TEXT NOT NULL DEFAULT ''")
     for table in PRODUCT_TABLES:
         con.execute(f"CREATE UNIQUE INDEX IF NOT EXISTS {table}_call ON {table}(call_id) WHERE call_id IS NOT NULL")
         for statement in _triggers(table):
@@ -554,11 +556,15 @@ EFFORT_RANK = {"high": 0, "xhigh": 1, "max": 2}
 
 
 def summary_sha(row: dict[str, Any]) -> str:
-    """A summary version's identity by content: what its R3 audit is keyed on."""
+    """A summary version's identity by content: what its R3 audit is keyed on. The book-v3 horizon counts only
+    when there is one, so every earlier summary keeps the sha its audits were stored under."""
     steps = row.get("steps")
     steps = steps if isinstance(steps, str) else json.dumps(steps, ensure_ascii=False)
     h = hashlib.sha256()
-    for part in (row.get("title") or "", row.get("arc_md") or "", steps or "[]", row.get("outlook_md") or ""):
+    parts = [row.get("title") or "", row.get("arc_md") or "", steps or "[]", row.get("outlook_md") or ""]
+    if row.get("horizon_md"):
+        parts.append(row["horizon_md"])
+    for part in parts:
         h.update(part.encode("utf-8"))
         h.update(b"\0")
     return h.hexdigest()

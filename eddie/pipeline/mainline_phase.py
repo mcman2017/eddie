@@ -65,6 +65,8 @@ BRIEFS: dict[str, str] = {
         "polar grid with rings |zeta| = 1, 2, 3, and beside it the trace of zeta(0.6 + i*t): the first passes through 0 "
         "at every zero (t = 14.1347, 21.0220, ...), the second never does in this window. 1x2 panels."),
 }
+OWN_BRIEF = ("A figure that makes this declaration concrete: a computable special case, a stated analogy, or a diagram "
+             "of how its hypotheses feed its conclusion; its title and caption say which.")
 GENERIC = ("Draw one figure that makes this step concrete: a computable special case, a stated analogy, or a diagram of "
            "how its hypotheses feed its conclusion. The step says: {text}")
 
@@ -197,16 +199,23 @@ async def caption_check(ctx: Any, wid: int, target: dict[str, Any]) -> None:
 
     def read() -> sqlite3.Row:
         with ctx.store.read() as con:
-            return con.execute("SELECT title, caption, relation FROM witnesses WHERE id = ?", (wid,)).fetchone()
+            return con.execute("SELECT title, caption, relation, decl_full_name, decl_id FROM witnesses WHERE id = ?",
+                               (wid,)).fetchone()
 
     w = await ctx.write(read)
+    # The figure is checked against the declaration it was drawn for. The step's target comes from the summary shown
+    # now, which may be a later one than the summary the figure was drawn from (the figure is reused by step number).
+    decl_id, brief = target["decl_id"], target["brief"]
+    if w["decl_full_name"] and w["decl_full_name"] != target["name"]:
+        decl_id = w["decl_id"] or decl_id
+        brief = BRIEFS.get(w["decl_full_name"]) or OWN_BRIEF
     con = ctx.cone()
     try:
-        tc = card(con, target["decl_id"])
+        tc = card(con, decl_id)
     finally:
         con.close()
     text = "\n".join(["Lean declaration the figure illustrates:", render(tc, label="target", with_context=False),
-                      f"What the figure was asked to show: {target['brief']}", f"Title: {w['title']}",
+                      f"What the figure was asked to show: {brief}", f"Title: {w['title']}",
                       f"Caption: {w['caption']}", f"Claimed relation: {w['relation']}", "", "Check the caption now."])
     await ctx.activity("R3.arbiter", target["name"], f"checking the caption of step {target['step']}'s figure")
     try:
@@ -226,7 +235,7 @@ async def caption_check(ctx: Any, wid: int, target: dict[str, Any]) -> None:
     def tx() -> None:
         with ctx.store.tx() as c:
             ctx.store.add_review(region="R3.arbiter", verdict=verdict, source=ctx.source, witness_id=wid,
-                                 decl_full_name=target["name"], reasons=lines, call_id=res.call_id,
+                                 decl_full_name=w["decl_full_name"] or target["name"], reasons=lines, call_id=res.call_id,
                                  response_id=res.response_id, con=c)
             ctx.store.mark_step(key, "done", result={"verdict": verdict}, con=c)
 

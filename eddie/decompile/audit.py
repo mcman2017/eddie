@@ -50,11 +50,19 @@ Rules:
 - Never mention counts of declarations or modules, percentages or other graph statistics, the software, any model or company."""
 
 
-def instructions() -> str:
-    return INSTRUCTIONS
+AUDIT_V3 = "ra2"  # book v3: the same audit, plus the chapter's claims about the author's remark
+REMARK_RULE = """- the source's THE AUTHOR'S REMARK section, when there is one: every milestone of the note the chapter names must be listed there, worded by its status (exact: "states"; named: "is the archive's version of"; related: "is related to"), and every caution heeded; nothing from the note may be presented as a statement of the Lean. Flag a slip as a step bullet, for example "- Step Goal needs_fix: …";"""
+INSTRUCTIONS_V3 = INSTRUCTIONS.replace(f"{MARKER} {AUDIT_VERSION} · audit", f"{MARKER} {AUDIT_V3} · audit").replace(
+    "- whether an implication is presented as an equivalence,", REMARK_RULE + "\n- whether an implication is presented as an equivalence,")
 
 
-def fingerprint() -> str:
+def instructions(*, remark: bool = False) -> str:
+    return INSTRUCTIONS_V3 if remark else INSTRUCTIONS
+
+
+def fingerprint(*, remark: bool = False) -> str:
+    if remark:
+        return hashlib.sha256(f"{AUDIT_V3}\0{INSTRUCTIONS_V3}".encode()).hexdigest()[:10]
     return hashlib.sha256(f"{AUDIT_VERSION}\0{INSTRUCTIONS}".encode()).hexdigest()[:10]
 
 
