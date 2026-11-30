@@ -15,7 +15,16 @@ import re
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
-from eddie.decompile.checks import BANNED, LABEL, NOTE_NAMES, TELEMETRY, TRIVIAL_WRONG, KatexChecker
+from eddie.decompile.checks import (
+    BANNED,
+    LABEL,
+    NOTE_NAMES,
+    TELEMETRY,
+    TRIVIAL_WRONG,
+    WORDING,
+    KatexChecker,
+    milestone_wording,
+)
 from eddie.decompile.checks import HYPOTHESIS_WORDS as CHAPTER_HYPOTHESES
 from eddie.decompile.latex import blocks, excerpt, math_segments, prose_text, split_math
 from eddie.decompile.parse import SECTIONS as CHAPTER_SECTIONS
@@ -31,7 +40,8 @@ SUMMARY_V3 = "su2"  # book v3: the overview, a key formula and an intuition per 
 ARC, OUTLOOK = "The arc", "Where the reduction leads"
 OVERVIEW, HORIZON = "How the proof works", "What the archive formalizes along the way"
 ARC_WORDS, STEP_WORDS, OUTLOOK_WORDS = (120, 340), (25, 140), (60, 240)  # hard bounds (the prompt asks for less)
-OVERVIEW_WORDS, HORIZON_WORDS, INTUITION_WORDS = (150, 430), (60, 280), (6, 60)
+OVERVIEW_WORDS, HORIZON_WORDS, INTUITION_WORDS = (100, 430), (60, 280), (6, 60)
+STEP_WORDS_V3 = (25, 160)  # a book-v3 step may also name a milestone or two
 NOVELTY = re.compile(r"\b(new mathematics|novel\w*|for the first time|first time|ground-?breaking|unprecedented|"
                      r"never before|remarkabl\w*|stunning|astonishing)\b", re.I)
 MILESTONE_REF = re.compile(r"\bmilestones?\s+((?:\d{1,2}(?:\s*(?:,|and|&|or)\s*)?)+)", re.I)
@@ -125,7 +135,9 @@ def remark_view(cw: dict[str, Any] | None) -> dict[str, Any] | None:
                    "anchors": [{k: a[k] for k in ("name", "chapter", "status", "gloss", "statement")}
                                for a in m.get("anchors", [])]})
     by_chapter = {int(k): [x["n"] for x in v.get("milestones", [])] for k, v in cw.get("chapters", {}).items()}
-    return {"sha": cw.get("sha"), "idea": cw.get("idea", ""), "milestones": ms, "by_chapter": by_chapter}
+    status_here = {int(k): {x["n"]: x["status"] for x in v.get("milestones", [])} for k, v in cw.get("chapters", {}).items()}
+    return {"sha": cw.get("sha"), "idea": cw.get("idea", ""), "milestones": ms, "by_chapter": by_chapter,
+            "status_here": status_here}
 
 
 def remark_text(view: dict[str, Any]) -> str:
@@ -218,9 +230,9 @@ You write the opening summary of a book that explains a formally verified Lean 4
 
 Rules (these override everything else):
 1. Say only what the material says. Every mathematical claim comes from a chapter's headline, goal or statements, the main line, or an anchor statement in the remark section; never add a result, a hypothesis or a consequence. Keep each statement's conditions as the material gives them. The remark's IDEA and its milestones' wording are the author's motivation: attribute them ("Alpöge's note describes …") and never present them as statements of the Lean.
-2. "{OVERVIEW}" (200 to 350 words) explains the central idea for a reader who has not seen the Lean: why Stepanov's argument over function fields uses multiplicity, why whole numbers have no derivatives to give it, how the note proposes to produce multiplicity with a chain of theta lifts about the square root of the sum's length, and then the route the Lean takes, link by link along the MAIN LINE, to the Riemann hypothesis. Use KaTeX for the two or three formulas that carry the idea, and tag each Lean result you name.
+2. "{OVERVIEW}" (180 to 320 words) explains the central idea for a reader who has not seen the Lean: why Stepanov's argument over function fields uses multiplicity, why whole numbers have no derivatives to give it, how the note proposes to produce multiplicity with a chain of theta lifts about the square root of the sum's length, and then the route the Lean takes, link by link along the MAIN LINE, to the Riemann hypothesis. Use KaTeX for the two or three formulas that carry the idea, and tag each Lean result you name.
 3. Each step has, in this order: a line "Intuition: …" (one or two sentences, at most 50 words: the step's role in the proof and why the proof needs it); a line "Key formula: $$…$$ [[lean:FullName]]" (one display formula that renders, faithfully and without additions, the statement of the tagged declaration, which must be one of this chapter's names in the NAMES YOU MAY TAG list); then the step itself (40 to 110 words: what the chapter establishes, in words and symbols, and how it relates to the steps it uses); then a line "Uses: Chapter a, Chapter b" naming only chapters from its BUILDS ON list, or "Uses: none".
-4. Name a milestone of the note ("milestone 9 of the note") only in a step whose chapter lists it, worded by its status: exact: "states"; named: "is the archive's version of"; related: "is related to". Milestones are plain words, never in [[…]] brackets.
+4. Name at most two milestones of the note in a step ("milestone 9 of the note"), the strongest ones its chapter lists, each worded by its status in THIS chapter as THE REMARK'S MILESTONES HERE gives it: exact: "states"; named: "is the archive's version of"; related: "is related to". Milestones are plain words, never in [[…]] brackets.
 5. "{HORIZON}" (80 to 200 words) lists what the cone formalizes along the way, in two short paragraphs: the devices of this argument on the main line, and the classical theorems formalized on the way (only anchors whose status is exact or named), each with its tag. No novelty or reception words ("new", "first", "breakthrough" and the like) and nothing about how anyone has received the proof.
 6. The closing section "{OUTLOOK}" (80 to 200 words) says only what the final theorems state and which areas of mathematics the chapters join. It claims no consequence the chapters do not state, predicts nothing, and says nothing about how anyone has received the proof.
 7. Tags [[lean:FullName]] only for names in the NAMES YOU MAY TAG list, at most two per step besides the key formula's. Trivial zeros are $-2(n+1)$ for $n \\in \\mathbb{{N}}$, never $-2n$. Never mention counts of declarations or modules, percentages or other graph statistics, the software, any model or company, or any person, date or footnote of the note.
@@ -274,8 +286,11 @@ def summary_input(inputs: list[StepInput], mainline: dict[str, Any] | None = Non
         lines.append("BUILDS ON: " + ("; ".join(f"Chapter {c} ({t})" for c, t in i.builds_on) or "nothing"))
         if remark is not None:
             carried = remark.get("by_chapter", {}).get(i.chapter) or []
-            lines.append("THE REMARK'S MILESTONES HERE: " + ("; ".join(
-                f"{k} ({titles[k]['title']})" for k in carried if k in titles) or "none (do not mention the remark)"))
+            here = remark.get("status_here", {}).get(i.chapter, {})
+            lines.append("THE REMARK'S MILESTONES HERE (with this chapter's own status): " + ("; ".join(
+                f"{k} ({titles[k]['title']}; {here.get(k, titles[k]['status'])} here: say "
+                f"\"{WORDING[here.get(k, titles[k]['status'])]}\")" for k in carried if k in titles)
+                or "none (do not mention the remark)"))
             own = sorted(set(i.names) | remark_chapter_names(remark, i.chapter))
             lines.append("THIS CHAPTER'S NAMES (for its key formula): " + ", ".join(own))
         lines.append("")
@@ -444,6 +459,11 @@ def check_v3(doc: SummaryDoc, inputs: list[StepInput], remark: dict[str, Any] | 
         for n in _milestones_named(f"{it}\n{s['text_md']}"):
             if n not in (carried.get(s["chapter"]) or []):
                 doc.problems.append(f"step {k} names milestone {n}, which chapter {s['chapter']} does not carry")
+        here = (remark or {}).get("status_here", {}).get(s["chapter"], {})
+        for n, said in milestone_wording(f"{it}\n{s['text_md']}"):
+            if n in here and said != here[n]:
+                doc.problems.append(f"step {k} words milestone {n} as {said}, but chapter {s['chapter']}'s Lean is {here[n]} "
+                                    f"for it: say \"{WORDING[here[n]]}\"")
     for label, md, (lo, hi) in ((OVERVIEW, doc.arc_md, OVERVIEW_WORDS), (HORIZON, doc.horizon_md, HORIZON_WORDS)):
         w = _words(md)
         if md and not lo <= w <= hi:
@@ -477,7 +497,7 @@ def check_summary(doc: SummaryDoc, inputs: list[StepInput], *, katex: KatexCheck
         if inp is None:
             continue
         s["title"] = inp.title  # the chapter's own title, whatever the reply wrote
-        lo, hi = STEP_WORDS
+        lo, hi = STEP_WORDS_V3 if doc.v3 else STEP_WORDS
         w = _words(s["text_md"])
         if not lo <= w <= hi:
             doc.problems.append(f"step {s['step']} has {w} words (it needs {lo} to {hi})")

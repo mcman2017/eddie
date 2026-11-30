@@ -36,6 +36,10 @@ BANNED = re.compile(r"\b(meta|anthropic|claude)\b", re.I)
 NOTE_NAMES = re.compile(r"\b(openai|chat\s*gpt|gpt-?\d|deepmind|dario|bhargava|sarnak|radziwi\w*|sohl-dickstein|sussman|"
                         r"ba[lł]aban|borger)\b|250[,.]?000", re.I)
 MILESTONE_REF = re.compile(r"\bmilestones?\s+((?:\d{1,2}(?:\s*(?:,|and|&|or)\s*)?)+)", re.I)
+WORDING = {"exact": "states", "named": "is the archive's version of", "related": "is related to"}
+STATUS_PHRASES = (("exact", re.compile(r"\bstates?\b|\bstated\b", re.I)),
+                  ("named", re.compile(r"archive's version|archive’s version|version of milestone", re.I)),
+                  ("related", re.compile(r"\brelated to\b", re.I)))
 TELEMETRY = (
     (re.compile(r"\b\d[\d,]*\s+(?:live\s+|other\s+|more\s+)?declarations?\b", re.I), "a declaration count"),
     (re.compile(r"\b\d[\d,]*\s+modules?\b", re.I), "a module count"),
@@ -316,6 +320,21 @@ class CheckReport:
         return not self.problems
 
 
+def milestone_wording(md: str) -> list[tuple[int, str]]:
+    """(milestone, the status its clause claims) for each milestone named with a status word in the same clause: the
+    clause is the text between the nearest delimiters (, ; . : and the start or end) around the mention."""
+    text = prose_text(md)
+    out: list[tuple[int, str]] = []
+    for m in MILESTONE_REF.finditer(text):
+        start = max(text.rfind(c, 0, m.start()) for c in ",;.:") + 1
+        ends = [i for i in (text.find(c, m.end()) for c in ",;.:") if i >= 0]
+        clause = text[start:min(ends) if ends else len(text)]
+        claimed = [status for status, rx in STATUS_PHRASES if rx.search(clause)]
+        if len(claimed) == 1:
+            out += [(int(x), claimed[0]) for x in re.findall(r"\d{1,2}", m.group(1))]
+    return out
+
+
 def check_doc(doc: ProofDoc, bundle: Bundle, *, katex: KatexChecker | None, require_katex: bool = True) -> CheckReport:
     rep = CheckReport(problems=list(doc.problems), warnings=list(doc.warnings))
     md = doc.markdown
@@ -484,6 +503,11 @@ def check_doc(doc: ProofDoc, bundle: Bundle, *, katex: KatexChecker | None, requ
         hit = NOTE_NAMES.search(md)
         if hit:
             rep.problems.append(f"{hit.group(0)!r} comes from the note's other pages: the book never repeats them")
+        here = {m["n"]: m["status"] for m in bundle.remark.get("milestones") or []}
+        for n, said in milestone_wording(md):
+            if n in here and said != here[n]:
+                rep.problems.append(f"milestone {n} is worded as {said}, but this chapter's Lean is {here[n]} for it: say "
+                                    f"\"{WORDING[here[n]]}\"")
     if any(TRIVIAL_LEAN.search(x) for x in texts.values()):
         for block in blocks(md):
             if TRIVIAL_WRONG.search(prose_text(block)) or any(TRIVIAL_WRONG.search(s.text) for s in split_math(block)

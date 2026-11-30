@@ -261,3 +261,39 @@ def test_the_summary_review_audits_the_summary_this_run_wrote(world, tmp_path): 
     (n,) = con.execute("SELECT COUNT(*) FROM summary_audits").fetchone()
     con.close()
     assert n == 1
+
+
+def test_a_milestone_is_worded_by_its_status_in_that_chapter():
+    from eddie.decompile.checks import milestone_wording
+
+    text = ("Milestone 2 of the note is the archive's version of the derivation inputs, milestone 3 of the note is "
+            "related to the quadric count, milestone 8 of the note states the level-fixed vectors input.")
+    assert milestone_wording(text) == [(2, "named"), (3, "related"), (8, "exact")]
+    assert milestone_wording("This is related to milestone 2 of Alpöge's note.") == [(2, "related")]
+    assert milestone_wording("Milestone 9 of Alpöge's note states this formula.") == [(9, "exact")]
+    # a step that calls a named milestone "states" is caught; the right word passes
+    view = {**VIEW, "status_here": {1: {8: "named"}}}
+    over = {"s1": "Intuition: this step fixes the chain the proof needs.\nKey formula: $$m \\le 2\\sqrt{x}$$ "
+                  "[[lean:Demo.anchor]]\nMilestone 8 of the note states it. " + "word " * 40}
+    doc = summary_mod.check_summary(summary_mod.parse_summary(_v3_reply(**over), v3=True), _inputs(), katex=None,
+                                    require_katex=False, remark=view)
+    assert any("words milestone 8 as exact" in p for p in doc.problems), doc.problems
+    over["s1"] = over["s1"].replace("states it", "is the archive's version of it")
+    doc = summary_mod.check_summary(summary_mod.parse_summary(_v3_reply(**over), v3=True), _inputs(), katex=None,
+                                    require_katex=False, remark=view)
+    assert not any("words milestone" in p for p in doc.problems), doc.problems
+
+
+def test_a_v3_chapter_words_each_milestone_by_this_chapters_status():
+    good = ("HEADLINE: a zero\n\n## Mathematical goal and intuition\n\nThe lemma below is the archive's version of "
+            "milestone 9 of Alpöge's note, and [[lean:Demo.zero]] puts each zero on the line "
+            "$\\operatorname{Re}(s) = \\tfrac{1}{2}$. " + "word " * 500 +
+            "\n\n## Key definitions and objects\n\nWords.\n\n## Intermediate lemmas and chokepoint reductions\n\nWords."
+            "\n\n## Main theorem and step-by-step proof\n\n**Theorem 1.** [[lean:Demo.zero]] For every $s$ with "
+            "$\\zeta(s) = 0$, $\\operatorname{Re}(s) = \\tfrac{1}{2}$.")
+    b = _bundle()
+    b.remark = {"milestones": [{"n": 9, "title": "Norms", "status": "named", "gist": "g"}], "anchors": [], "cautions": []}
+    assert not any("worded" in p for p in check_doc(parse_reply(good), b, katex=None, require_katex=False).problems)
+    bad = good.replace("is the archive's version of milestone 9", "states milestone 9")
+    assert any("milestone 9 is worded as exact" in p for p in check_doc(parse_reply(bad), b, katex=None,
+                                                                         require_katex=False).problems)
