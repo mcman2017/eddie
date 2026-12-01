@@ -126,16 +126,20 @@ async function main() {
     }
     return true;
   };
-  // Waits until an element stops moving: lazy figures and formulas above it can still be arriving, and a click is
-  // sent to where the element was when its box was read.
-  const still = async (selector, ms = 6000) => {
+  // Waits until an element stops moving: a click is sent to where the element was when its box was read, and on a
+  // slow link (a port-forward to the cluster) the math fonts and lazy figures above it arrive late and move it.
+  // So: every font loaded, then the same place on three reads in a row.
+  const still = async (selector, ms = 12000) => {
+    await evaluate("Promise.race([document.fonts.ready.then(() => true), new Promise((r) => setTimeout(() => r(false), 8000))])");
     const read = () => evaluate(`(() => { const r = document.querySelector(${JSON.stringify(selector)})?.getBoundingClientRect(); return r ? [Math.round(r.left), Math.round(r.top)] : null; })()`);
     const t0 = Date.now();
     let last = await read();
+    let same = 0;
     while (Date.now() - t0 < ms) {
-      await sleep(180);
+      await sleep(200);
       const now = await read();
-      if (last && now && last[0] === now[0] && last[1] === now[1]) return true;
+      same = last && now && last[0] === now[0] && last[1] === now[1] ? same + 1 : 0;
+      if (same >= 2) return true;
       last = now;
     }
     return false;
@@ -643,6 +647,7 @@ async function main() {
     const deep = sum.steps.find((s) => s.has_proof) ?? sum.steps[0];
     await evaluate(`document.querySelector('[data-testid=summary-step][data-step="${deep.step}"]').scrollIntoView({ block: 'center' })`);
     await sleep(150);
+    await still(`[data-testid=summary-step][data-step="${deep.step}"] [data-testid=step-deep-dive]`);
     check(await click(`[data-testid=summary-step][data-step="${deep.step}"] [data-testid=step-deep-dive]`), `clicked step ${deep.step}'s Deep dive`);
     await until("!!document.querySelector('[data-testid=human-proof]') || !!document.querySelector('[data-testid=chapter-guide]')", "the deep dive to open");
     check((await evaluate("location.hash")).includes("guide=human") && (await evaluate("location.hash")).includes(`chapter=${deep.slug}`),
@@ -695,8 +700,9 @@ async function main() {
     if (giver) {
       await evaluate(`document.querySelector('[data-testid=summary-step][data-step="${giver.step}"]').scrollIntoView({ block: 'center' })`);
       await still(`[data-testid=summary-step][data-step="${giver.step}"] [data-testid=summary-hands]`);
-      check(await click(`[data-testid=summary-step][data-step="${giver.step}"] [data-testid=summary-hands]`), `clicked a 'Hands to' chip of step ${giver.step}`);
+      // read where the chip leads before clicking it: the flash on the target step is short
       const target = await evaluate(`Number(document.querySelector('[data-testid=summary-step][data-step="${giver.step}"] [data-testid=summary-hands]').textContent)`);
+      check(await click(`[data-testid=summary-step][data-step="${giver.step}"] [data-testid=summary-hands]`), `clicked a 'Hands to' chip of step ${giver.step}`);
       await until(`document.querySelector('[data-testid=summary-step][data-step="${target}"]')?.classList.contains('step-flash')`, "the step it hands to to be shown");
       await evaluate(`document.querySelector('[data-testid=summary-step][data-step="${giver.step}"]').scrollIntoView({ block: 'start' })`);
       await sleep(200);
