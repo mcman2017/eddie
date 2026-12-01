@@ -208,6 +208,18 @@ def forecast(settings: Settings, opts: RunOptions) -> Forecast:
         finally:
             con.close()
         return fc
+    if phase in ("links", "wheel"):
+        from eddie.pipeline import links_phase, wheel_phase
+
+        con = open_cone(paths_.cone, paths_.index)
+        try:
+            if phase == "links":
+                links_phase.forecast_lines(fc, req, con, done, replace(opts, db=paths_.db), settings.data_dir)
+            else:
+                wheel_phase.forecast_lines(fc, req, con, done, replace(opts, db=paths_.db))
+        finally:
+            con.close()
+        return fc
     if phase in ("repair", "expand"):
         con = open_cone(paths_.cone, paths_.index)
         try:

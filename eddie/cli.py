@@ -130,7 +130,8 @@ def cmd_budget_status(args: argparse.Namespace) -> int:
         _out(f"  rolling 24 h  ${report['daily_committed_usd']:.6f} of ${report['daily_cap_usd']:.6f}")
         _out(f"  breaker       {report['breaker']['state']}" + (f"  ({report['breaker']['reason']})" if report["breaker"]["reason"] else ""))
         _out(f"  calls         {report['calls_by_state']}   anomalous: {report['anomalous_calls']}")
-    _out(f"  run cap       {format_usd(settings.run_cap_nano)} per process")
+    _out(f"  run cap       {format_usd(caps.run_nano)} per process (batch cap {format_usd(settings.batch_cap_nano)}: "
+         "one process is one micro-batch)")
     _out(f"  kill switch   {'PRESENT (all Ember calls refused)' if settings.kill_switch_path.exists() else 'absent'}")
     if "shadow" in report:
         _out(
@@ -283,7 +284,16 @@ def cmd_llm_ping(args: argparse.Namespace) -> int:
         async with EddieLLMGateway(settings) as gateway:
             return await gateway.respond(req)
 
-    resp = asyncio.run(run())
+    if settings.backend == "ember":  # a paid ping never runs beside a batch (or another ping)
+        from eddie.pipeline.orchestrator import StopRun, run_lock
+
+        try:
+            with run_lock(settings.ledger_path.parent / "run-ember.lock"):
+                resp = asyncio.run(run())
+        except StopRun as exc:
+            raise ConfigError(exc.reason) from exc
+    else:
+        resp = asyncio.run(run())
     _out(f"backend       {resp.backend}  (response_id {resp.response_id})")
     _out(f"text          {resp.text[:400]}")
     u = resp.usage
@@ -680,7 +690,19 @@ def cmd_run_ember(args: argparse.Namespace) -> int:
              else f"audit: {len(problems)} problem(s)")
         return 0 if not problems else 1
     if not args.phase:
-        raise ConfigError("run-ember needs --phase calibrate, full-atlas, repair, expand or mainline")
+        raise ConfigError("run-ember needs --phase calibrate, full-atlas, repair, expand, mainline, links or wheel")
+    from eddie.pipeline.links_phase import PRODUCTS as LINK_PRODUCTS
+
+    link_products = None
+    if args.links_products:
+        link_products = tuple(x.strip() for x in args.links_products.split(",") if x.strip())
+        bad = [x for x in link_products if x not in LINK_PRODUCTS]
+        if bad:
+            raise ConfigError(f"--links-products takes {', '.join(LINK_PRODUCTS)}, not {bad[0]!r}")
+    if not 0 <= args.links_figures <= 200:
+        raise ConfigError("--links-figures must be within 0..200")
+    if args.wheel_limit is not None and args.wheel_limit < 0:
+        raise ConfigError("--wheel-limit must be 0 or more")
     if not 1 <= args.batch_size <= 25:
         raise ConfigError("--batch-size must be within 1..25")
     if args.max_minutes is not None and not 0 < args.max_minutes <= 240:
@@ -698,6 +720,7 @@ def cmd_run_ember(args: argparse.Namespace) -> int:
         sandbox=args.sandbox, sandbox_image=args.sandbox_image, batch_size=args.batch_size, db=db,
         max_minutes=args.max_minutes, expand_triage=args.expand_triage, expand_witnesses=args.expand_witnesses,
         mainline_triage=args.mainline_triage, mainline_hops=args.mainline_hops, mainline_figures=not args.no_figures,
+        links_products=link_products, links_figures=args.links_figures, wheel_limit=args.wheel_limit,
     )
     if args.dry_run:
         from eddie.pipeline.forecast import as_json, forecast, render_forecast
@@ -705,11 +728,15 @@ def cmd_run_ember(args: argparse.Namespace) -> int:
         fc = forecast(settings, opts)
         _out(json.dumps(as_json(fc), indent=2) if args.json else "\n".join(render_forecast(fc)))
         return 0
+    from eddie.pipeline.orchestrator import write_run_result
+
     try:
         summary = run(settings, opts, log=_out)
     except StopRun as exc:
         _err(f"refused: {exc.reason}")
+        write_run_result(None, refused=exc.reason, exit_code=2)
         return 2
+    write_run_result(summary)
     cost = "$0 (mock rehearsal)" if settings.backend == "mock" else format_usd(summary.cost_nano)
     _out(f"run-ember {summary.phase}: {summary.calls} calls, {cost}")
     for kind, counts in sorted(summary.steps.items()):
@@ -720,6 +747,78 @@ def cmd_run_ember(args: argparse.Namespace) -> int:
     if summary.stopped:
         _out(f"  stopped: {summary.stopped}" + ("" if summary.hard else "  (re-run the same command to resume)"))
     return summary.exit_code
+
+
+# --- the summary page's links ($0) ------------------------------------------------------------------------
+
+
+def cmd_links(args: argparse.Namespace) -> int:
+    """`links inventory`: every declaration the "Proof in 20 steps" page makes clickable and what the Inspector has
+    for it. Read-only; the preview proof database when there is one (what the next promote ships), else the public."""
+    from eddie.pipeline.links_phase import load_page
+    from eddie.planner.summary_links import coverage, page_links, table
+
+    settings = load_settings()
+    page = load_page(settings.data_dir)
+    rows = coverage(page_links(page), index=settings.index_path, artifacts=settings.data_dir / "state" / "eddie_artifacts.sqlite")
+    if args.json:
+        _out(json.dumps([{"decl_id": c.link.decl_id, "full_name": c.link.full_name, "kind": c.kind,
+                          "places": list(c.link.places), "gloss": c.gloss, "drawable": c.drawable, "explained": c.explained,
+                          "plot": c.plot, "step_figure": c.step_figure, "bare": c.bare} for c in rows], indent=2))
+        return 0
+    _out(f"summary page: {page.get('source')} summary"
+         + (f" v{page['provenance']['version']}" if page.get("provenance") else "") + f"; {len(rows)} clickable declarations")
+    for line in table(rows):
+        _out("  " + line)
+    if args.bare:
+        for c in rows:
+            if c.bare:
+                _out(f"  bare  {c.link.full_name}  ({', '.join(c.link.places)})")
+    return 0
+
+
+# --- micro-batches (live work, one bounded process at a time) ---------------------------------------------
+
+
+def cmd_microbatch(args: argparse.Namespace) -> int:
+    from eddie import paths
+    from eddie.config import RUN_CAP_HARD_CEILING_USD
+    from eddie.decompile.phases import DECOMPILE_PHASES
+    from eddie.pipeline import microbatch as mb
+    from eddie.pipeline.orchestrator import PHASES
+
+    settings = load_settings()  # the driver spends nothing itself: no cap is taken from its own command line
+    if args.action == "report":
+        for line in mb.report(settings):
+            _out(line)
+        return 0
+    cap = parse_usd(args.session_cap_usd, name="--session-cap-usd")
+    if cap <= 0 or cap > RUN_CAP_HARD_CEILING_USD:
+        raise ConfigError(f"--session-cap-usd must be above 0 and at most ${RUN_CAP_HARD_CEILING_USD}")
+    decompile = args.kind == "decompile"
+    allowed = DECOMPILE_PHASES if decompile else tuple(ph for ph in PHASES if ph not in DECOMPILE_PHASES)
+    if args.phase not in allowed:
+        raise ConfigError(f"--phase for --kind {args.kind} must be one of {', '.join(allowed)}")
+    if decompile and not args.db:
+        raise ConfigError("--kind decompile needs --db (the preview database)")
+    extra = list(args.extra or [])
+    if extra[:1] == ["--"]:
+        extra = extra[1:]
+    owned = {"--run-cap-usd", "--max-spend-usd", "--confirm-run-cap", "--phase", "--provider", "--db", "--dry-run",
+             "--resume-at-cap"}
+    clash = [x for x in extra if x.split("=", 1)[0] in owned]
+    if clash:
+        raise ConfigError(f"{clash[0]} is set by the driver for every batch: leave it out of the command")
+    wrapper = Path(args.wrapper).expanduser() if args.wrapper else paths.repo_root() / "scripts" / "ember-live.sh"
+    if not wrapper.exists():
+        raise ConfigError(f"no live wrapper at {wrapper}")
+    session = mb.Session(kind=args.kind, phase=args.phase, session_cap_nano=usd_to_nano(cap),
+                         confirm=args.confirm_session or "", extra=extra, db=Path(args.db).expanduser() if args.db else None,
+                         wrapper=wrapper, calibrate=args.calibrate, max_batches=args.max_batches)
+    res = mb.run_session(session, settings, log=_out)
+    if args.json:
+        _out(json.dumps(res, indent=2, default=str))
+    return {"finished": 0, "calibrated": 0, "cap-reached": 3, "stopped": 3, "refused": 2, "tripped": 4}[res["status"]]
 
 
 # --- decompile (Lean-to-human proof chapters, eddie/decompile/) ------------------------------------------
@@ -846,15 +945,28 @@ def cmd_decompile_run(args: argparse.Namespace) -> int:
                                profile=opts.profile, phase=opts.phase, r3_effort=opts.r3_effort)
         for line in render_products(fc):
             _out(line)
-        if not fc.fits:
+        if args.resume_at_cap:
+            # a micro-batch: the run may stop at its cap and the next batch resumes it, so the whole selection
+            # need not fit; only a call whose hold could never fit one batch is refused
+            why = fc.batch_refusal(settings.batch_cap_nano)
+            if why:
+                raise ConfigError(f"{why}; no micro-batch can send it")
+            if not fc.fits:
+                _out("  --resume-at-cap: the selection is larger than this batch; the run stops at its cap and the next "
+                     "batch resumes it")
+        elif not fc.fits:
             raise ConfigError(f"{fc.refusal}; raise --max-spend-usd (it counts the phase's earlier spend) or run fewer "
                               "chapters or products")
+    from eddie.pipeline.orchestrator import write_run_result
+
     before = ledger_snapshot(settings)
     try:
         summary = run(settings, opts, log=_out)
     except StopRun as exc:
         _err(f"refused: {exc.reason}")
+        write_run_result(None, refused=exc.reason, exit_code=2)
         return 2
+    write_run_result(summary)
     after = ledger_snapshot(settings)
     cost = format_usd(summary.cost_nano) if provider == "ember" else "$0 (shadow-priced only)"
     _out(f"decompile ({provider}): {summary.calls} calls, {cost}; preview database {db}")
@@ -1258,7 +1370,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("run-ember", help="the 4-region Ember pipeline: --phase calibrate, then --phase full-atlas")
     p.add_argument("action", nargs="?", default="run", choices=["run", "status", "audit"])
-    p.add_argument("--phase", choices=["calibrate", "full-atlas", "repair", "expand", "mainline"])
+    p.add_argument("--phase", choices=["calibrate", "full-atlas", "repair", "expand", "mainline", "links", "wheel"])
     p.add_argument("--dry-run", action="store_true", help="forecast the phase's worst case and expected cost; calls nothing")
     p.add_argument("--concurrency", type=int, default=3)
     p.add_argument("--only", help="one chapter slug")
@@ -1270,6 +1382,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help="mainline: declarations R1 glosses on and near the main line, at most")
     p.add_argument("--mainline-hops", type=int, default=2, help="mainline: dependency steps out from the main line (1..4)")
     p.add_argument("--no-figures", action="store_true", help="mainline: gloss only (the summary's figures are not drawn)")
+    p.add_argument("--links-products", help="links: gloss,figure,audit (default: all three)")
+    p.add_argument("--links-figures", type=int, default=15,
+                   help="links: figures the phase may start in all, for declarations R1 rated drawable (0..200)")
+    p.add_argument("--wheel-limit", type=int, help="wheel: unread chokepoint theorems to plan, at most (default: all)")
     p.add_argument("--no-calibration-pair", action="store_true", help="skip calibrate's checklist-free first draft")
     p.add_argument("--triage-effort", choices=["low", "minimal"], default="low")
     p.add_argument("--arbiter-effort", choices=["high", "xhigh"], default="high")
@@ -1281,6 +1397,32 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--db", help="artifacts database (default: the canonical one live, rehearsal.sqlite otherwise)")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_run_ember)
+
+    lk = sub.add_parser("links", help="the summary page's clickable declarations").add_subparsers(dest="action", required=True)
+    p = lk.add_parser("inventory", help="$0: every clickable declaration on the summary page and what it opens")
+    p.add_argument("--bare", action="store_true", help="also list the links that open to a bare signature")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_links)
+
+    mbp = sub.add_parser("microbatch", help="live work in micro-batches: one process per batch, a health check between"
+                         ).add_subparsers(dest="action", required=True)
+    p = mbp.add_parser("run", help="run a live phase in batches of at most the batch cap ($0.10), each health-checked")
+    p.add_argument("--kind", choices=["run-ember", "decompile"], required=True)
+    p.add_argument("--phase", required=True)
+    p.add_argument("--session-cap-usd", required=True, help="the most this session may add to the ledger")
+    p.add_argument("--confirm-session", help="<session cap>:<YYYY-MM-DD>: the one confirmation; per-batch tokens are "
+                                             "minted from it, for that date only")
+    p.add_argument("--db", help="decompile: the preview database")
+    p.add_argument("--calibrate", action="store_true", help="run exactly one batch, then stop for a look")
+    p.add_argument("--max-batches", type=int, default=40)
+    p.add_argument("--wrapper", help="default: scripts/ember-live.sh")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("extra", nargs=argparse.REMAINDER,
+                   help="after --: the live command's own arguments (chapters, products, efforts); the driver adds the "
+                        "phase, the caps and their confirmations")
+    p.set_defaults(func=cmd_microbatch)
+    p = mbp.add_parser("report", help="every session and batch on record ($0)")
+    p.set_defaults(func=cmd_microbatch)
 
     dc = sub.add_parser("decompile", help="Lean-to-human proof chapters (preview database; Ember only with --provider ember)"
                         ).add_subparsers(dest="action", required=True)
@@ -1312,6 +1454,9 @@ def build_parser() -> argparse.ArgumentParser:
                                                         "the remark crosswalk, with the summary's new fields)")
     p.add_argument("--dry-run", action="store_true",
                    help="$0: what each product would send and cost; builds no gateway and reads no key")
+    p.add_argument("--resume-at-cap", action="store_true",
+                   help="micro-batches: run even when the selection is larger than this cap leaves (it stops at the cap "
+                        "and the next batch resumes); refused only when one call's hold exceeds a whole batch")
     p.set_defaults(func=cmd_decompile_run)
     p = dc.add_parser("show", help="list proof-chapter versions, or print one with --text")
     p.add_argument("--db", required=True)

@@ -73,6 +73,19 @@ def test_daily_cap_raise_needs_confirmation():
     assert s.daily_cap_nano == 3_000_000_000
 
 
+def test_the_batch_cap_can_be_lowered_and_never_raised():
+    assert load_settings({}, today=TODAY).batch_cap_nano == 100_000_000
+    assert load_settings({"EDDIE_BATCH_CAP_USD": "0.04"}, today=TODAY).batch_cap_nano == 40_000_000
+    for raised in ("0.11", "0.50", "2"):
+        with pytest.raises(ConfigError):
+            load_settings({"EDDIE_BATCH_CAP_USD": raised}, today=TODAY)
+    # a confirmed run cap is kept as asked, and one process is still held to the batch cap
+    big = load_settings({"EDDIE_RUN_CAP_USD": "0.50", "EDDIE_RUN_CAP_CONFIRM": "0.50:2026-11-24"}, today=TODAY)
+    assert big.run_cap_nano == 500_000_000 and config.process_cap_nano(big) == 100_000_000
+    small = load_settings({"EDDIE_RUN_CAP_USD": "0.03"}, today=TODAY)
+    assert config.process_cap_nano(small) == 30_000_000
+
+
 def test_live_flag_must_be_exactly_true():
     assert load_settings({"EDDIE_ALLOW_LIVE_EMBER": "1"}, today=TODAY).allow_live_ember is False
     assert load_settings({"EDDIE_ALLOW_LIVE_EMBER": "yes"}, today=TODAY).allow_live_ember is False

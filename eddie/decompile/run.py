@@ -242,11 +242,18 @@ class Decompiler:
         return source, model
 
     def note_reply(self, product: str, ok: bool) -> None:
+        # every reply's outcome goes into the run's summary: a run made of micro-batches (each one a new process)
+        # counts its breakers across them, which this object's own counters cannot do
+        outcomes = getattr(self.ctx, "outcomes", None)
+        if outcomes is not None:
+            outcomes.append({"product": product, "ok": bool(ok)})
         if not self.paid:
             return
         self.fails[product] = 0 if ok else self.fails.get(product, 0) + 1
         if self.fails[product] >= PRODUCT_BREAKER and product not in self.stopped:
             self.stopped.add(product)
+            if outcomes is not None:
+                outcomes.append({"product": product, "breaker": True})
             self.ctx.log(f"{product}: {self.fails[product]} replies in a row failed their checks; this product stops for "
                          "the run (nothing more is spent on it)")
 
@@ -1040,7 +1047,7 @@ async def run_decompile(ctx: Any) -> None:
                 await dc.audit_loop(mbundle)
         if v2 and not v3 and not ctx.stopping and not await dc.use_mainline(facts, bundles):
             ctx.stop("book v2 needs a passing main line to revise the chapters around: run the mainline product first",
-                     hard=False)
+                     hard=False, kind="needs-mainline")
         if "chapters" in products:
             streak = 0
             for b in bundles:
@@ -1048,9 +1055,11 @@ async def run_decompile(ctx: Any) -> None:
                     break
                 best = await dc.chapter(b)
                 streak = 0 if best is not None else streak + 1
+                if not ctx.stopping:  # a chapter cut short by a stop is not a result
+                    ctx.outcomes.append({"product": "chapter-result", "chapter": b.chapter, "ok": best is not None})
                 if dc.paid and streak >= CHAPTER_BREAKER:
                     ctx.stop(f"{streak} chapters in a row ended with no passing version: stopping before more is spent",
-                             hard=False)
+                             hard=False, kind="chapter-breaker")
         if "audit" in products:
             for b in bundles:
                 if ctx.stopping or "audit" in dc.stopped:

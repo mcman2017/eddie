@@ -466,6 +466,16 @@ class ProductForecast:
     def fits(self) -> bool:
         return self.refusal is None
 
+    def batch_refusal(self, batch_nano: int) -> str | None:
+        """For a run in micro-batches (it may stop at its cap; the next batch resumes it): the only thing no batch
+        can do is send a call whose hold is larger than a whole batch, or than what the phase has left."""
+        left = min(self.remaining_nano, batch_nano)
+        hold, product = self.largest_hold
+        if hold > left:
+            return (f"the largest call ({product}) holds {usd(hold)} while it runs (its input upper bound at max_output), "
+                    f"more than the {usd(max(left, 0))} one batch of the {self.phase} phase may hold")
+        return None
+
 
 def _r3_reasoning(settings: Settings) -> tuple[int, int]:
     path = settings.ledger_path

@@ -501,6 +501,15 @@ class ArtifactStore:
             c.execute("UPDATE pipeline_steps SET attempts = MAX(attempts, ?), updated_at = ? WHERE step_key = ?",
                       (attempts, time.time(), step_key))
 
+    def unbump_attempt(self, step_key: str, expect: int, status: str, *, con: sqlite3.Connection | None = None) -> bool:
+        """Take back the attempt `mark_step(bump_attempt=True)` just counted, for a call that was refused before any
+        reservation existed (a cap, the breaker, a guard): it was never an attempt. Compare-and-swap on the counter;
+        the step gets back the status it had."""
+        with self._use(con) as c:
+            cur = c.execute("UPDATE pipeline_steps SET attempts = attempts - 1, status = ?, updated_at = ? "
+                            "WHERE step_key = ? AND attempts = ? AND attempts > 0", (status, time.time(), step_key, expect))
+            return cur.rowcount == 1
+
     def add_attempt(self, *, decl_full_name: str, attempt: int, origin: str, outcome: str, source: str,
                     effort: str | None = None, title: str | None = None, caption: str | None = None,
                     relation: str | None = None, python_source: str | None = None, stderr_tail: str | None = None,

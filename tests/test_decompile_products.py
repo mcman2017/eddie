@@ -234,6 +234,43 @@ def test_a_slot_is_never_paid_for_more_than_three_times(world, tmp_path):
     assert "already tried 3 times" in error
 
 
+def test_a_call_refused_at_the_cap_does_not_use_up_a_slots_attempts(world, tmp_path):
+    """Micro-batches stop at their cap again and again. A reservation the ledger refused was never sent, so it
+    must not count toward the three attempts a slot may be paid for."""
+    data, facts = world
+    fake = FakeEmber()
+    settings, factory = live(fake, EDDIE_DATA_DIR=data, EDDIE_RUN_CAP_USD="0.0001")  # no hold fits
+    db = tmp_path / "preview.sqlite"
+    picked = (facts[-1]["chapter"],)
+    opts = opts_for(db, "ember", passes=1, chapters=picked, products=("chapters",))
+    for _ in range(4):
+        stopped = ember_run(settings, opts, factory)
+        assert stopped.stop_kind == "budget:run" and not stopped.hard and stopped.calls == 0
+    assert not fake.bodies
+    assert rows(db, "SELECT attempts, status FROM pipeline_steps WHERE kind = 'call'") == [(0, "pending")]
+    settings, factory = live(fake, EDDIE_DATA_DIR=data)  # a batch with room
+    done = ember_run(settings, opts, factory)
+    assert done.stopped is None and done.calls == 1 and len(fake.bodies) == 1
+    assert done.process_cap_nano == 100_000_000 and done.as_json()["stop_kind"] is None
+    assert [o for o in done.outcomes if o["product"] == "chapter-result"] == [
+        {"product": "chapter-result", "chapter": picked[0], "ok": True}]
+
+
+def test_resume_at_cap_admits_a_selection_larger_than_one_batch(world, tmp_path):
+    from eddie.decompile.estimate import forecast_products
+
+    data, facts = world
+    settings, _ = live(FakeEmber(), EDDIE_DATA_DIR=data)
+    kw = dict(provider="ember", chapters=None, passes=2, products=ALL, r3_fix=2, db=tmp_path / "none.sqlite",
+              profile=None, phase="decompile", r3_effort="high")
+    hold = forecast_products(settings, cap_nano=10**12, **kw).largest_hold[0]
+    assert hold > 0
+    tight = forecast_products(settings, cap_nano=hold + 1, **kw)  # one call fits; the whole selection does not
+    assert not tight.fits and tight.batch_refusal(settings.batch_cap_nano) is None
+    assert tight.batch_refusal(hold - 1) is not None  # a batch smaller than the largest hold can never send it
+    assert forecast_products(settings, cap_nano=hold - 1, **kw).batch_refusal(settings.batch_cap_nano) is not None
+
+
 # --- provenance, enforced by the store ----------------------------------------------------------------------
 
 
