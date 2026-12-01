@@ -766,7 +766,7 @@ class Decompiler:
             row = await self.shown(MAINLINE_SLUG)
             if row is not None:  # book v4: the main line's Goal carries its four beats, so read twice as much of it
                 chars = summary_mod.GOAL_CHARS * (4 if self.beats else 2)
-                ml = summary_mod.mainline_input(row, self.ml_data.get("roles", {}), chars=chars)
+                ml = summary_mod.mainline_input(row, self.ml_data.get("roles", {}), chars=chars, names=self.beats)
         return inputs, ml
 
     def weak_sha(self) -> str | None:
@@ -833,7 +833,7 @@ class Decompiler:
             cut = _cut_off(res, max_out)
             doc = summary_mod.check_summary(summary_mod.parse_summary(escape_text_underscores(res.text or "")[0],
                                                                       v3=rx is not None, v4=v4), inputs,
-                                            katex=self.katex, require_katex=ctx.opts.katex, remark=rx)
+                                            katex=self.katex, require_katex=ctx.opts.katex, remark=rx, mainline=ml)
             if cut:
                 doc.problems.insert(0, "the reply was cut off at the output limit")
             self.local_context(res, max_out, doc.problems)

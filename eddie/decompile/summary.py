@@ -219,13 +219,19 @@ def remark_chapter_names(view: dict[str, Any] | None, chapter: int) -> set[str]:
     return {a["name"] for m in (view or {}).get("milestones", []) for a in m["anchors"] if a["chapter"] == chapter}
 
 
-def mainline_input(row: dict[str, Any], roles: dict[str, str], *, chars: int = GOAL_CHARS * 2) -> dict[str, Any]:
+def mainline_input(row: dict[str, Any], roles: dict[str, str], *, chars: int = GOAL_CHARS * 2,
+                   names: bool = False) -> dict[str, Any]:
     """What the summary (and its audit) read of the main line: the shown version's headline and goal, with tags as
-    plain names (a summary step tags only its own chapter's names), and each chapter's place on the line."""
+    plain names (a summary step tags only its own chapter's names), and each chapter's place on the line. With
+    `names` (book v4, whose overview states the line's route and tags each result it names), also the names
+    that goal tags: the summary may tag them too."""
     goal = _clip(_sections(row["proof_md"]).get(CHAPTER_SECTIONS[0], ""), chars)
     plain = re.sub(r"\[\[lean:([^\]\s]+)\]\]", lambda m: f"`{m.group(1)}`", goal)
-    return {"headline": row["headline"], "goal": plain, "roles": {k: roles[k] for k in sorted(roles, key=int)},
-            "origin": {"kind": "mainline", "version": row["version"], "sha": row_sha(row), "source": row["source"]}}
+    out = {"headline": row["headline"], "goal": plain, "roles": {k: roles[k] for k in sorted(roles, key=int)},
+           "origin": {"kind": "mainline", "version": row["version"], "sha": row_sha(row), "source": row["source"]}}
+    if names:  # absent everywhere else, so every earlier summary keeps its inputs' hash
+        out["names"] = sorted(set(TAG.findall(goal)))
+    return out
 
 
 def mainline_text(ml: dict[str, Any]) -> str:
@@ -235,8 +241,9 @@ def mainline_text(ml: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def allowed_names(inputs: list[StepInput], remark: dict[str, Any] | None = None) -> set[str]:
-    return {n for i in inputs for n in i.names} | remark_names(remark)
+def allowed_names(inputs: list[StepInput], remark: dict[str, Any] | None = None,
+                  mainline: dict[str, Any] | None = None) -> set[str]:
+    return {n for i in inputs for n in i.names} | remark_names(remark) | set((mainline or {}).get("names") or [])
 
 
 MAINLINE_RULE = """
@@ -402,7 +409,7 @@ def summary_input(inputs: list[StepInput], mainline: dict[str, Any] | None = Non
             own = sorted(set(i.names) | remark_chapter_names(remark, i.chapter))
             lines.append("THIS CHAPTER'S NAMES (for its key formula): " + ", ".join(own))
         lines.append("")
-    lines.append("NAMES YOU MAY TAG: " + ", ".join(sorted(allowed_names(inputs, remark))))
+    lines.append("NAMES YOU MAY TAG: " + ", ".join(sorted(allowed_names(inputs, remark, mainline))))
     lines.append("")
     if beats:
         from eddie.decompile.prompts import EXEMPLARS_HEAD, exemplars
@@ -665,7 +672,8 @@ def check_v4(doc: SummaryDoc, inputs: list[StepInput]) -> None:
 
 
 def check_summary(doc: SummaryDoc, inputs: list[StepInput], *, katex: KatexChecker | None,
-                  require_katex: bool = True, remark: dict[str, Any] | None = None) -> SummaryDoc:
+                  require_katex: bool = True, remark: dict[str, Any] | None = None,
+                  mainline: dict[str, Any] | None = None) -> SummaryDoc:
     n = len(inputs)
     by_chapter = {i.chapter: i for i in inputs}
     got = [s["step"] for s in doc.steps]
@@ -721,7 +729,7 @@ def check_summary(doc: SummaryDoc, inputs: list[StepInput], *, katex: KatexCheck
             doc.problems.append(f"KaTeX cannot render {excerpt(formulas[i].text)!r}: {msg}")
     elif require_katex:
         doc.problems.append("the KaTeX check did not run (install web dependencies: npm --prefix web install)")
-    allowed_tags = allowed_names(inputs, remark)
+    allowed_tags = allowed_names(inputs, remark, mainline)
     for t in sorted(set(TAG.findall(md))):
         if t not in allowed_tags:
             doc.problems.append(f"[[lean:{t}]] is not one of the names given")

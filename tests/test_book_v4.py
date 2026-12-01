@@ -420,3 +420,21 @@ def test_the_second_reader_is_told_how_to_repair_the_problems_it_tends_to_leave(
     plain = prompts.refine_input(b, headline="h", markdown="## x\n\ny", problems=["no formulas"], warnings=[], version=3)
     assert "HOW TO REPAIR THEM" not in plain
     assert "HOW TO REPAIR" not in prompts.refine_instructions()  # the instructions, and so every step key, are unchanged
+
+
+def test_a_book_v4_summary_may_tag_what_the_main_lines_goal_tags():
+    row = {"headline": "h", "version": 8, "source": "ember", "bundle_sha256": "b",
+           "proof_md": "## Mathematical goal and intuition\n\nThe junction [[lean:Demo.junction]] joins [[lean:Demo.n1]].\n\n"
+                       "## Key definitions and objects\n\n[[lean:Demo.deep]] is defined."}
+    plain = summary_mod.mainline_input(row, {"1": "role"})
+    assert "names" not in plain  # an earlier summary's inputs hash as they always did
+    line = summary_mod.mainline_input(row, {"1": "role"}, names=True)
+    assert line["names"] == ["Demo.junction", "Demo.n1"] and "`Demo.junction`" in line["goal"]  # the goal's tags only
+    reply = _v4_reply(overview="Alpöge's note describes the idea. The junction [[lean:Demo.junction]] closes it. " + "word " * 240)
+    doc = summary_mod.parse_summary(reply, v4=True)
+    refused = summary_mod.check_summary(summary_mod.parse_summary(reply, v4=True), _inputs(), katex=None,
+                                        require_katex=False, remark=VIEW).problems
+    assert refused == ["[[lean:Demo.junction]] is not one of the names given"]
+    assert summary_mod.check_summary(doc, _inputs(), katex=None, require_katex=False, remark=VIEW, mainline=line).problems == []
+    assert "Demo.junction" in summary_mod.summary_input(_inputs(), line, VIEW, beats=True).split("NAMES YOU MAY TAG: ")[1].split("\n")[0]
+    assert summary_mod.inputs_sha(_inputs(), line) != summary_mod.inputs_sha(_inputs(), plain)
