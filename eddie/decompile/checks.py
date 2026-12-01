@@ -454,14 +454,18 @@ def check_doc(doc: ProofDoc, bundle: Bundle, *, katex: KatexChecker | None, requ
     # state (a theorem's statement, before its proof; a definition's whole text, which is its meaning)
     texts = {**{m.name: _statement(m.kind, m.text) for m in bundle.mathlib},
              **{d.name: _statement(d.kind, d.text) for d in bundle.decls}}
+    numbered = {f"{m.group(1).lower()} {m.group(2)}": b for _, b in _statement_units(doc) if (m := LABEL_NUMBER.match(b))}
     for block in (unit for b in blocks(md) for unit in _units(b)):
         tagged = [texts[t] for t in TAG.findall(block) if t in texts]
         if not tagged:
             continue
         words = prose_text(block)
         tex = " ".join(s.text for s in split_math(block) if s.kind in ("inline", "display"))
+        # a statement the block refers to by its number ("by Theorem 3, whose character is primitive") is cited
+        # too: the hypotheses of the declaration that statement tags count for this block
+        cited = tagged + [texts[t] for ref in _referenced(block, numbered) for t in TAG.findall(ref) if t in texts]
         for word, said, lean in HYPOTHESIS_WORDS:
-            if re.search(said, words, re.I) and not any(re.search(lean, x) for x in tagged):
+            if re.search(said, words, re.I) and not any(re.search(lean, x) for x in cited):
                 rep.problems.append(f"{excerpt(block, 60)!r} says {word!r}, but no declaration it cites has that hypothesis "
                                     "in its Lean statement")
         if (EQUIV_PROSE.search(words) or EQUIV_TEX.search(tex)) and not any(EQUIV_LEAN.search(x) for x in tagged):

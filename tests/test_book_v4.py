@@ -364,3 +364,59 @@ def test_the_book_v4_forecast_prices_the_revisions_with_their_joints_and_task(wo
     assert run(settings, _v4(db, "mainline", "chapters"), log=quiet).stopped is None
     assert calls("chapters")["chapters"] == (0, len(facts))  # the same step keys as the run wrote
     assert calls("audit")["audit"] == (len(facts), 0)  # each book-v4 revision waits for its audit
+
+
+# --- what the second pass taught: a check that reads numbered references, and repair hints ----------------------
+
+
+def _two_decl_bundle() -> Bundle:
+    from eddie.decompile.bundle import SourceDecl
+
+    def decl(i: int, name: str, text: str) -> SourceDecl:
+        return SourceDecl(label=f"L{i}", id=i, name=name, kind="theorem", module="M", path="M.lean", lines=(i, i), chapter=3,
+                          chapter_title="T", role="main", imported=False, text=text, truncated=False, context=None)
+
+    return Bundle(slug="t", chapter=3, chapters=20, title="T", tier_label="Foundations", act="Act I", profile="local",
+                  budget_bytes=1000, mathlib=[], mathlib_rev=None, mathlib_missing=[], builds_on=[], feeds=[], key_order=[],
+                  decls=[decl(1, "Demo.reflect", "theorem Demo.reflect (ψ : DirichletCharacter ℂ M) (hψ : ψ.IsPrimitive) "
+                                                 "(h : LFunction ψ s = 0) : LFunction ψ⁻¹ (1 - s) = 0 := by\n  exact demo"),
+                         decl(2, "Demo.final", "theorem Demo.final : RiemannHypothesis := by\n  exact demo")])
+
+
+def _chapter(lemmas: str) -> str:
+    from eddie.decompile.parse import SECTIONS
+
+    filler = "word " * 160
+    return (f"HEADLINE: a demo chapter\n\n## {SECTIONS[0]}\n\n{filler} In symbols, $x = 1$.\n\n## {SECTIONS[1]}\n\n{filler}\n\n"
+            f"## {SECTIONS[2]}\n\n{lemmas}\n\n## {SECTIONS[3]}\n\n**Theorem 2.** [[lean:Demo.final]] The Riemann hypothesis "
+            f"holds, as the Mathlib proposition states it.\n\n**Proof.**\n\n1. {filler}\n\n∎")
+
+
+def test_a_statement_cited_by_its_number_counts_for_a_hypothesis_word():
+    from eddie.decompile.checks import check_doc
+    from eddie.decompile.parse import parse_reply
+
+    stated = ("**Theorem 1.** [[lean:Demo.reflect]] Let $\\psi$ be a primitive character modulo $M$ with $L(s,\\psi) = 0$. "
+              "Then $L(1-s,\\psi^{-1}) = 0$.")
+    by_number = "By Theorem 1, whose character is primitive, the zero reflects, and the final file applies [[lean:Demo.final]]."
+    by_nothing = "For a primitive character the zero reflects, and the final file applies [[lean:Demo.final]]."
+
+    def problems(paragraph: str) -> list[str]:
+        doc = parse_reply(_chapter(f"{stated}\n\n{paragraph}"))
+        return [p for p in check_doc(doc, _two_decl_bundle(), katex=None, require_katex=False).problems if "primitive" in p]
+
+    assert problems(by_number) == []  # Theorem 1's declaration has the hypothesis, and the paragraph cites Theorem 1
+    assert len(problems(by_nothing)) == 1  # the slip the check is for: a hypothesis no cited declaration has
+    assert len(problems(by_nothing.replace("the final file", "by Theorem 7, the final file"))) == 1  # no such statement
+
+
+def test_the_second_reader_is_told_how_to_repair_the_problems_it_tends_to_leave():
+    b = _bundle()
+    problems = ["the statement of Demo.zero in '**Theorem 8 (two results)…' adds Re(s) ≥ 1, which neither its Lean statement "
+                "nor anything it cites has", "2914 words: a chapter needs 450 to 2,600"]
+    text = prompts.refine_input(b, headline="h", markdown="## x\n\ny", problems=problems, warnings=[], version=3)
+    assert "HOW TO REPAIR THEM" in text and "separate **Proof.** paragraph" in text and "Never cut a hypothesis" in text
+    assert len(prompts.repair_hints(problems)) == 2 and prompts.repair_hints(["KaTeX cannot render 'x': bad"]) == []
+    plain = prompts.refine_input(b, headline="h", markdown="## x\n\ny", problems=["no formulas"], warnings=[], version=3)
+    assert "HOW TO REPAIR THEM" not in plain
+    assert "HOW TO REPAIR" not in prompts.refine_instructions()  # the instructions, and so every step key, are unchanged

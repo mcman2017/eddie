@@ -218,9 +218,34 @@ def draft_input(bundle: Bundle, *, block: str | None = None) -> str:
     return f"{chapter_line(bundle)}\n\n{bundle.render()}{task}{extra}\n\nWrite the chapter now."
 
 
+# How to repair the problems a second reader most often leaves in place: the check says what is wrong, this says
+# what to write instead. Part of the refine's input (never of its instructions), and only when such a problem is there.
+REPAIR_HINTS = (
+    (re.compile(r"\badds .+ which neither its Lean statement nor anything it cites has"),
+     "A labelled block states one declaration and nothing else. Give each tagged declaration its own labelled "
+     "statement, exactly as its Lean statement says, and say how it is proved (a case split, the lemma it applies) in "
+     "a separate **Proof.** paragraph after the statement."),
+    (re.compile(r"\bleaves out .+ which its Lean statement has|names its result without stating it"),
+     "State that declaration in full in its own labelled block, with every condition of its Lean statement, even when "
+     "another block already has the same statement."),
+    (re.compile(r"says '\w+', but no declaration it cites has that hypothesis"),
+     "In that paragraph, put the [[lean:…]] tag of the declaration whose Lean statement has the hypothesis (or refer "
+     "to its labelled statement by number, such as \"Theorem 3\"), or do not use the word."),
+    (re.compile(r"\b\d[\d,]* words: a chapter needs"),
+     "Cut repetition and long lists of binders. Never cut a hypothesis, and keep every labelled statement complete."),
+)
+
+
+def repair_hints(problems: list[str]) -> list[str]:
+    return list(dict.fromkeys(hint for rx, hint in REPAIR_HINTS if any(rx.search(p) for p in problems)))
+
+
 def refine_input(bundle: Bundle, *, headline: str | None, markdown: str, problems: list[str], warnings: list[str],
                  version: int, block: str | None = None, earlier: list[str] | None = None) -> str:
     checks = [f"- PROBLEM: {p}" for p in problems] + [f"- warning: {w}" for w in warnings[:20]]
+    hints = repair_hints(problems)
+    if hints:
+        checks += ["HOW TO REPAIR THEM"] + [f"- {h}" for h in hints]
     task = f"\n\n{MAINLINE_TASK}" if bundle.slug == MAINLINE_SLUG else ""
     extra = f"\n\n{block}" if block else ""
     kept = ("\n\nEARLIER R3 FINDINGS (fixed in earlier versions of this chapter: make sure the corrected chapter "
