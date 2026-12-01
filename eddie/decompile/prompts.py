@@ -227,7 +227,8 @@ REPAIR_HINTS = (
      "a separate **Proof.** paragraph after the statement."),
     (re.compile(r"\bleaves out .+ which its Lean statement has|names its result without stating it"),
      "State that declaration in full in its own labelled block, with every condition of its Lean statement, even when "
-     "another block already has the same statement."),
+     "another block already has the same statement. Write a condition on a real part in symbols, such as "
+     "$0<\\operatorname{Re}(s)<1$: a phrase such as \"in the strip\" does not state it."),
     (re.compile(r"says '\w+', but no declaration it cites has that hypothesis"),
      "In that paragraph, put the [[lean:…]] tag of the declaration whose Lean statement has the hypothesis (or refer "
      "to its labelled statement by number, such as \"Theorem 3\"), or do not use the word."),
