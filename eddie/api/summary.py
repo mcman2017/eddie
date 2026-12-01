@@ -147,6 +147,12 @@ def build_summary(data: ExplorerData) -> dict[str, Any]:
                 "intuition_md": text.get("intuition_md") if text else None,
                 "key_tex": text.get("key_tex") if text else None, "key_ref": text.get("key_ref") if text else None,
                 "remark": remark_for_chapter(cw, f["chapter"]),
+                # book v4: the step in four beats (its `text_md` holds the same text, joined), and the chapters it
+                # hands to; absent from every earlier summary
+                **({k: text.get(k) for k in ("setup_md", "trick_md", "closes_md", "hands_md")} if text and "hands" in text
+                   else {}),
+                **({"hands": [{"chapter": u, "slug": by_chapter[u]["slug"]} for u in text["hands"] if u in by_chapter]}
+                   if text and "hands" in text else {}),
             })
         out: dict[str, Any] = {"available": True, "chapters": len(facts), "steps": steps}
         if written is None:
@@ -166,8 +172,11 @@ def build_summary(data: ExplorerData) -> dict[str, Any]:
             review = summary_audit_for(con, "proof", summary_sha(written))
             found = receipts(con, [written.get("call_id"), review.get("call_id") if review else None], "proof")
             v3 = written.get("prompt_version") == "su2" or bool(written.get("horizon_md"))
+            v4 = bool(texts) and all("hands" in t for t in texts.values())
             out.update({"source": written["source"], "badge": None, "title": written["title"], "arc_md": written["arc_md"],
-                        "outlook_md": written["outlook_md"], "format": "v3" if v3 else "v1",
+                        # a book-v4 summary is a v3 one whose steps also carry four beats: `format` stays "v3", so a
+                        # page built before book v4 shows it whole (each step's text_md holds the beats, joined)
+                        "outlook_md": written["outlook_md"], "format": "v3" if v3 else "v1", "beats": v4,
                         "horizon_md": written.get("horizon_md") or None,
                         "provenance": {**(written_by(written, found) or {}), "version": written["version"],
                                        "stale": stale, "inputs": inputs,

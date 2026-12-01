@@ -17,12 +17,14 @@ from typing import Any
 
 from eddie.decompile.checks import (
     BANNED,
+    BEAT_LABELS,
     LABEL,
     NOTE_NAMES,
     TELEMETRY,
     TRIVIAL_WRONG,
     WORDING,
     KatexChecker,
+    chapter_beats,
     milestone_wording,
     overclaims,
 )
@@ -43,6 +45,17 @@ OVERVIEW, HORIZON = "How the proof works", "What the archive formalizes along th
 ARC_WORDS, STEP_WORDS, OUTLOOK_WORDS = (120, 340), (25, 140), (60, 240)  # hard bounds (the prompt asks for less)
 OVERVIEW_WORDS, HORIZON_WORDS, INTUITION_WORDS = (100, 430), (60, 280), (6, 60)
 STEP_WORDS_V3 = (25, 160)  # a book-v3 step may also name a milestone or two
+SUMMARY_V4 = "su3"  # book v4: each step in four beats, and the chapters it hands to
+STEP_WORDS_V4, BEAT_WORDS, OVERVIEW_WORDS_V4 = (50, 300), (6, 120), (140, 540)
+BEAT_FIELDS = (("setup_md", "Setup"), ("trick_md", "Key trick"), ("closes_md", "Why it closes"), ("hands_md", "Hands on"))
+assert tuple(label for _f, label in BEAT_FIELDS) == BEAT_LABELS
+BEAT_LINE = re.compile(r"^[ \t]*\**[ \t]*(Setup|Key trick|Why it closes|Hands on)[ \t]*\**[ \t]*[:.][ \t]*\**[ \t]*", re.I | re.M)
+HANDS_TO = re.compile(r"^[ \t]*\**[ \t]*Hands to[ \t]*:\**[ \t]*(.*?)[ \t]*$", re.I | re.M)
+RELATION = re.compile(r"[=<>≤≥≠∈→↦⇒⟹]|\\(?:le|leq|leqslant|ge|geq|geqslant|ne|neq|in|notin|ni|subseteq|subset|supseteq|mid|nmid|"
+                      r"equiv|sim|simeq|approx|cong|asymp|ll|gg|to|rightarrow|Rightarrow|Longrightarrow|longrightarrow|"
+                      r"implies|iff|Leftrightarrow|mapsto|perp|parallel)(?![A-Za-z])")
+NAMED_STATEMENT = re.compile(r"\bnamed (?:statement|proposition|predicate|property|package|condition|structure)\b", re.I)
+BEATS_CHARS = 1_400  # a chapter's four beats, as the summary's writer reads them
 NOVELTY = re.compile(r"\b(new mathematics|novel\w*|for the first time|first time|ground-?breaking|unprecedented|"
                      r"never before|remarkabl\w*|stunning|astonishing)\b", re.I)
 MILESTONE_REF = re.compile(r"\bmilestones?\s+((?:\d{1,2}(?:\s*(?:,|and|&|or)\s*)?)+)", re.I)
@@ -70,6 +83,7 @@ class StepInput:
     statements: str
     names: list[str]
     origin: dict[str, Any] = field(default_factory=dict)
+    beats: str = ""  # book v4: the four beats of the chapter's Goal section, when its shown version has them
 
 
 def _sections(md: str) -> dict[str, str]:
@@ -86,13 +100,35 @@ def _clip(text: str, n: int) -> str:
     return cut[: cut.rfind("\n\n")] if "\n\n" in cut[n // 2:] else cut.rsplit(" ", 1)[0] + " …"
 
 
-def gather(facts: list[dict[str, Any]], shown: dict[str, dict[str, Any]], atlas: dict[str, str | None]) -> list[StepInput]:
+def line_uses(line: dict[str, Any] | None) -> dict[int, list[int]]:
+    """chapter -> the chapters whose results its own main-line results reference (the main line's exact edges,
+    consumer to provider), in the line's order. The cone's `builds_on` lists keep only a chapter's largest net
+    providers, so they can leave out a chapter the main line visibly takes a result from."""
+    if not line:
+        return {}
+    chapter = {n["id"]: n.get("chapter") for n in line.get("nodes", [])}
+    out: dict[int, list[int]] = {}
+    for e in line.get("edges", []):
+        src = chapter.get(e.get("source", e.get("from")))
+        dst = chapter.get(e.get("target", e.get("to")))
+        if src and dst and src != dst and dst not in out.setdefault(src, []):
+            out[src].append(dst)
+    return out
+
+
+def gather(facts: list[dict[str, Any]], shown: dict[str, dict[str, Any]], atlas: dict[str, str | None], *,
+           beats: bool = False, line: dict[str, Any] | None = None) -> list[StepInput]:
     """One input per chapter, in chapter order: the shown proof version when there is one, else the
-    atlas chapter's (Day 3, Ember) headline with the cone's theorem names."""
+    atlas chapter's (Day 3, Ember) headline with the cone's theorem names. With `beats` (book v4), a chapter
+    whose Goal section carries the four beats also gives them, whole; with `line` (book v4), a chapter also
+    builds on the chapters the main line shows it taking a result from."""
     out = []
+    on_line = line_uses(line)
+    titles = {f["chapter"]: short_title(f["title"]) for f in facts}
     for f in facts:
         row = shown.get(f["slug"])
         builds = [(n["chapter"], short_title(n["title"])) for n in f["builds_on"]]
+        builds += [(c, titles[c]) for c in on_line.get(f["chapter"], []) if c in titles and c not in {b for b, _t in builds}]
         act = f"{ACT.get(f['tier'], '')} · {TIER_LABEL.get(f['tier'], f['tier'])}"
         if row is not None:
             secs = _sections(row["proof_md"])
@@ -100,26 +136,44 @@ def gather(facts: list[dict[str, Any]], shown: dict[str, dict[str, Any]], atlas:
             main = secs.get(CHAPTER_SECTIONS[3], "")
             stmts = [b for b in blocks(main) if LABEL.match(b)][:2]
             statements = "\n\n".join(_clip(b, STATEMENT_CHARS) for b in stmts)
-            names = list(dict.fromkeys(TAG.findall(f"{goal}\n{statements}")))
+            four = ""
+            if beats:
+                found = chapter_beats(secs.get(CHAPTER_SECTIONS[0], ""))
+                if all(b in found for b in BEAT_LABELS):
+                    four = _clip("\n".join(f"{b}: {found[b]}" for b in BEAT_LABELS), BEATS_CHARS)
+            names = list(dict.fromkeys(TAG.findall(f"{goal}\n{four}\n{statements}")))
             origin = {"kind": "proof", "version": row["version"], "sha": row_sha(row), "source": row["source"]}
             headline = row["headline"]
         else:
-            goal, statements = "", ""
+            goal, statements, four = "", "", ""
             names = [t["full_name"] for t in f["final_theorems"][:3]] + [b["full_name"] for b in f["bottlenecks"][:1]]
             headline = atlas.get(f["slug"])
             origin = {"kind": "atlas" if headline else "structure"}
         out.append(StepInput(chapter=f["chapter"], slug=f["slug"], title=short_title(f["title"]), act=act, builds_on=builds,
-                             headline=headline, goal=goal, statements=statements, names=names, origin=origin))
+                             headline=headline, goal=goal, statements=statements, names=names, origin=origin, beats=four))
+    return out
+
+
+def feeds(inputs: list[StepInput]) -> dict[int, list[tuple[int, str]]]:
+    """chapter -> the chapters that build on it (the cone's `builds_on`, read the other way)."""
+    out: dict[int, list[tuple[int, str]]] = {i.chapter: [] for i in inputs}
+    for i in inputs:
+        for c, _title in i.builds_on:
+            if c in out:
+                out[c].append((i.chapter, i.title))
     return out
 
 
 def inputs_sha(inputs: list[StepInput], mainline: dict[str, Any] | None = None,
-               remark: dict[str, Any] | None = None) -> str:
-    items: list[Any] = [asdict(i) for i in inputs]
+               remark: dict[str, Any] | None = None, weak: str | None = None) -> str:
+    # a chapter without beats hashes as it always did (the field is new with book v4)
+    items: list[Any] = [{k: v for k, v in asdict(i).items() if k != "beats" or v} for i in inputs]
     if mainline is not None:  # a summary without a main line keeps the hash it always had
         items.append({"mainline": mainline})
     if remark is not None:  # nor does one written without the remark crosswalk (book v3 only)
         items.append({"remark": remark.get("sha")})
+    if weak is not None:  # book v4: the weak-link list the summary is told (its hash)
+        items.append({"weak": weak})
     data = json.dumps(items, sort_keys=True, ensure_ascii=False).encode()
     return hashlib.sha256(data).hexdigest()
 
@@ -165,10 +219,10 @@ def remark_chapter_names(view: dict[str, Any] | None, chapter: int) -> set[str]:
     return {a["name"] for m in (view or {}).get("milestones", []) for a in m["anchors"] if a["chapter"] == chapter}
 
 
-def mainline_input(row: dict[str, Any], roles: dict[str, str]) -> dict[str, Any]:
+def mainline_input(row: dict[str, Any], roles: dict[str, str], *, chars: int = GOAL_CHARS * 2) -> dict[str, Any]:
     """What the summary (and its audit) read of the main line: the shown version's headline and goal, with tags as
     plain names (a summary step tags only its own chapter's names), and each chapter's place on the line."""
-    goal = _clip(_sections(row["proof_md"]).get(CHAPTER_SECTIONS[0], ""), GOAL_CHARS * 2)
+    goal = _clip(_sections(row["proof_md"]).get(CHAPTER_SECTIONS[0], ""), chars)
     plain = re.sub(r"\[\[lean:([^\]\s]+)\]\]", lambda m: f"`{m.group(1)}`", goal)
     return {"headline": row["headline"], "goal": plain, "roles": {k: roles[k] for k in sorted(roles, key=int)},
             "origin": {"kind": "mainline", "version": row["version"], "sha": row_sha(row), "source": row["source"]}}
@@ -261,15 +315,63 @@ Uses: none
 <the outlook>"""
 
 
-def fingerprint(n: int, *, mainline: bool = False, remark: bool = False) -> str:
+def instructions_v4(n: int) -> str:
+    """Book v4: the book-v3 summary with every step told in four beats, the route of the argument stated in the
+    overview, and the chapters each step hands to."""
+    return f"""{MARKER} {SUMMARY_V4} · summary
+
+You write the opening summary of a book that explains a formally verified Lean 4 proof of the Riemann hypothesis, in {n} chapters, for a mathematician and a smart engineer. You get, for each chapter, its number, act and title, its headline, its goal section, its main statements, its four beats when the chapter has them, the chapters it builds on, the chapters that build on it and the remark's milestones it carries; the MAIN LINE (the chain of results that carries the proof); THE AUTHOR'S REMARK, a paraphrase of the archive author's note with its 20 milestones checked against the Lean; the WEAK LINKS the last summary left; and four classical proofs that set the bar for a beat. Write the proof as one progression of {n} steps, one per chapter, in chapter order, so that a reader never has to ask "why does that follow?".
+
+Rules (these override everything else):
+1. Say only what the material says. Every mathematical claim comes from a chapter's headline, goal, statements or beats, the main line, or an anchor statement in the remark section; never add a result, a hypothesis or a consequence, and never supply an argument of your own. Keep each statement's conditions as the material gives them. The remark's IDEA and its milestones' wording are the author's motivation: attribute them ("Alpöge's note describes …") and never present them as statements of the Lean.
+2. "{OVERVIEW}" (240 to 420 words) explains the central idea for a reader who has not seen the Lean: why Stepanov's argument over function fields uses multiplicity, why whole numbers have no derivatives to give it, and how the note proposes to produce multiplicity with a chain of theta lifts about the square root of the sum's length. Then it states the route the Lean takes in the order of the argument, a clause for each link with its chapter number and why it follows from the link before, as the MAIN LINE states it, to the Riemann hypothesis. It ends by saying that the steps below follow the chapters' order, the order in which the Lean is built. Use KaTeX for the two or three formulas that carry the idea, and tag each Lean result you name.
+3. Each step has, in this order: a line "Intuition: …" (one or two sentences, at most 50 words: the step's role in the proof and why the proof needs it); a line "Key formula: $$…$$ [[lean:FullName]]"; four lines, one to three sentences each: "Setup: …" (what the chapter's argument starts from: its objects, and what it takes from the chapters it uses), "Key trick: …" (the one idea that makes the argument work, as the chapter's material states it), "Why it closes: …" (how that idea gives the chapter's main statement, with no step left to the reader), "Hands on: …" (what the result gives to the chapters that use it, and what they do with it); then a line "Uses: Chapter a, Chapter b" naming every chapter of its BUILDS ON list whose result the beats rely on, and only chapters from that list, or "Uses: none"; then a line "Hands to: Chapter c, Chapter d" naming only chapters from its HANDS TO list, or "Hands to: none".
+4. The key formula is one display formula that renders, faithfully and without additions, the statement of the tagged declaration, which must be one of this chapter's names in the NAMES YOU MAY TAG list, and it is the statement the four beats are about. It contains a relation (an equation, an inequality, a membership, an implication). When the Lean packages the result as a named statement whose content the material does not unfold, write the name in \\mathrm{{…}} and say in the Setup line that it is a named statement.
+5. A beat says what a careful reader needs and nothing the material does not say; the four classical proofs at the end set the bar. When the material does not show why a result holds, say where its proof lives instead of explaining it.
+6. Name at most two milestones of the note in a step ("milestone 9 of the note"), the strongest ones its chapter lists, each worded by its status in THIS chapter as THE REMARK'S MILESTONES HERE gives it: exact: "states"; named: "is the archive's version of"; related: "is related to". Milestones are plain words, never in [[…]] brackets.
+7. "{HORIZON}" (80 to 200 words) lists what the cone formalizes along the way, in two short paragraphs: the devices of this argument on the main line, and the classical theorems formalized on the way (only anchors whose status is exact or named), each with its tag. No novelty or reception words ("new", "first", "breakthrough" and the like) and nothing about how anyone has received the proof.
+8. The closing section "{OUTLOOK}" (80 to 200 words) says only what the final theorems state and which areas of mathematics the chapters join. It claims no consequence the chapters do not state, predicts nothing, and says nothing about how anyone has received the proof.
+9. Tags [[lean:FullName]] only for names in the NAMES YOU MAY TAG list, at most three per step besides the key formula's. Trivial zeros are $-2(n+1)$ for $n \\in \\mathbb{{N}}$, never $-2n$. Write accented names with their letters, never with LaTeX accent commands. Never mention counts of declarations or modules, percentages or other graph statistics, the software, any model or company, or any person, date or footnote of the note.
+
+{FORMATTING}
+
+Output format (exactly this, with nothing before or after):
+TITLE: <at most 12 words>
+
+## {OVERVIEW}
+<the overview>
+
+## Step 1 · Chapter 1: <the chapter's short title>
+Intuition: <one or two sentences>
+Key formula: $$<one formula>$$ [[lean:FullName]]
+Setup: <one to three sentences>
+Key trick: <one to three sentences>
+Why it closes: <one to three sentences>
+Hands on: <one to three sentences>
+Uses: none
+Hands to: Chapter 2
+
+(one block like that per chapter, Step 1 to Step {n}, in order)
+
+## {HORIZON}
+<the horizon>
+
+## {OUTLOOK}
+<the outlook>"""
+
+
+def fingerprint(n: int, *, mainline: bool = False, remark: bool = False, beats: bool = False) -> str:
+    if beats:
+        return hashlib.sha256(f"{SUMMARY_V4}\0{instructions_v4(n)}".encode()).hexdigest()[:10]
     if remark:
         return hashlib.sha256(f"{SUMMARY_V3}\0{instructions_v3(n)}".encode()).hexdigest()[:10]
     return hashlib.sha256(f"{SUMMARY_VERSION}\0{instructions(n, mainline=mainline)}".encode()).hexdigest()[:10]
 
 
 def summary_input(inputs: list[StepInput], mainline: dict[str, Any] | None = None,
-                  remark: dict[str, Any] | None = None) -> str:
+                  remark: dict[str, Any] | None = None, *, beats: bool = False) -> str:
     lines = [f"BOOK: {len(inputs)} chapters, in the order the proof is built.", ""]
+    hands = feeds(inputs) if beats else {}
     if mainline is not None:
         lines += [mainline_text(mainline), ""]
     if remark is not None:
@@ -285,6 +387,11 @@ def summary_input(inputs: list[StepInput], mainline: dict[str, Any] | None = Non
         elif i.names:
             lines.append("ITS KEY THEOREMS (names only): " + ", ".join(i.names))
         lines.append("BUILDS ON: " + ("; ".join(f"Chapter {c} ({t})" for c, t in i.builds_on) or "nothing"))
+        if beats:
+            lines.append("HANDS TO (the chapters that build on this one): "
+                         + ("; ".join(f"Chapter {c} ({t})" for c, t in hands.get(i.chapter, [])) or "none"))
+            if i.beats:
+                lines.append(f"ITS FOUR BEATS (from the chapter):\n{i.beats}")
         if remark is not None:
             carried = remark.get("by_chapter", {}).get(i.chapter) or []
             here = remark.get("status_here", {}).get(i.chapter, {})
@@ -297,6 +404,11 @@ def summary_input(inputs: list[StepInput], mainline: dict[str, Any] | None = Non
         lines.append("")
     lines.append("NAMES YOU MAY TAG: " + ", ".join(sorted(allowed_names(inputs, remark))))
     lines.append("")
+    if beats:
+        from eddie.decompile.prompts import EXEMPLARS_HEAD, exemplars
+        from eddie.decompile.weak_links import summary_block
+
+        lines += [summary_block(), "", EXEMPLARS_HEAD, "", exemplars(), ""]
     lines.append("Write the summary now.")
     return "\n".join(lines)
 
@@ -313,6 +425,7 @@ class SummaryDoc:
     stats: dict[str, Any] = field(default_factory=dict)
     horizon_md: str = ""
     v3: bool = False  # book v3: arc_md is the overview, steps carry an intuition and a key formula, a horizon
+    v4: bool = False  # book v4 (with v3): steps carry four beats and the chapters they hand to
 
     @property
     def markdown(self) -> str:
@@ -327,7 +440,13 @@ class SummaryDoc:
                 if s.get("key_tex"):
                     ref = f" [[lean:{s['key_ref']}]]" if s.get("key_ref") else ""
                     extra += f"Key formula: $${s['key_tex']}$${ref}\n"
-            parts.append(f"{head}{extra}{s['text_md']}\nUses: {uses}")
+            body, tail = s["text_md"], ""
+            if self.v4:
+                said = [(label, s.get(key)) for key, label in BEAT_FIELDS if s.get(key)]
+                if said:  # the labelled lines, as the reply wrote them (text_md is their joined form)
+                    body = "\n".join(f"{label}: {md}" for label, md in said)
+                tail = "\nHands to: " + (", ".join(f"Chapter {u}" for u in s.get("hands") or []) or "none")
+            parts.append(f"{head}{extra}{body}\nUses: {uses}{tail}")
         if self.v3:
             parts.append(f"## {HORIZON}\n\n{self.horizon_md}")
         parts.append(f"## {OUTLOOK}\n\n{self.outlook_md}")
@@ -361,13 +480,33 @@ def _split_step(body: str) -> tuple[str, str | None, str | None, str | None]:
     return body.strip(), intuition, key_tex, key_ref
 
 
+def _split_beats(body: str) -> dict[str, str]:
+    """A book-v4 step body (its intuition and key formula already taken out) -> {field: text} for the labelled
+    lines it has. A beat runs to the next label."""
+    key_of = {label.lower(): key for key, label in BEAT_FIELDS}
+    heads = list(BEAT_LINE.finditer(body))
+    out: dict[str, str] = {}
+    for i, h in enumerate(heads):
+        end = heads[i + 1].start() if i + 1 < len(heads) else len(body)
+        text = " ".join(body[h.end():end].split())
+        out.setdefault(key_of[" ".join(h.group(1).lower().split())], text)
+    return out
+
+
+def beats_text(step: dict[str, Any]) -> str:
+    """A step's four beats as one text (what `text_md` holds for a book-v4 step: every reader of `text_md`, old
+    or new, gets the whole step)."""
+    return "\n\n".join(f"**{label}.** {step[key]}" for key, label in BEAT_FIELDS if step.get(key))
+
+
 def _uses(raw: str) -> list[int]:
     if re.fullmatch(r"\s*(none|nothing|—|-)?\s*\.?\s*", raw, re.I):
         return []
     return [int(x) for x in re.findall(r"\d+", raw)]
 
 
-def parse_summary(text: str, *, v3: bool = False) -> SummaryDoc:
+def parse_summary(text: str, *, v3: bool = False, v4: bool = False) -> SummaryDoc:
+    v3 = v3 or v4
     raw = strip_reasoning(text or "").strip()
     review = None
     rv = re.search(r"^##[ \t]+Review\b.*$", raw, re.I | re.M)
@@ -378,7 +517,7 @@ def parse_summary(text: str, *, v3: bool = False) -> SummaryDoc:
         raw = (raw[:rv.start()] + raw[end:]).strip()
     tm = re.search(r"^[ \t]*\**[ \t]*TITLE[ \t]*:\**[ \t]*(.+?)[ \t]*$", raw, re.I | re.M)
     doc = SummaryDoc(title=tm.group(1).strip().strip("*").strip() if tm else None, arc_md="", steps=[], outlook_md="",
-                     review=review, v3=v3)
+                     review=review, v3=v3, v4=v4)
     if tm is None:
         doc.problems.append("no TITLE: line")
     heads = list(re.finditer(r"^##[ \t]+(.+?)[ \t]*$", raw, re.M))
@@ -387,6 +526,12 @@ def parse_summary(text: str, *, v3: bool = False) -> SummaryDoc:
         title = h.group(1).strip()
         sm = STEP_HEAD.match(raw, h.start())
         if sm and sm.end() <= h.end():
+            hands: list[int] | None = None
+            if v4:
+                hm = list(HANDS_TO.finditer(body))
+                if hm:
+                    hands = _uses(hm[-1].group(1))
+                    body = (body[: hm[-1].start()] + body[hm[-1].end():]).strip()
             um = list(USES.finditer(body))
             uses = _uses(um[-1].group(1)) if um else None
             text_md = (body[: um[-1].start()] + body[um[-1].end():]).strip() if um else body
@@ -395,6 +540,14 @@ def parse_summary(text: str, *, v3: bool = False) -> SummaryDoc:
                     "uses": uses if uses is not None else []}
             if v3:
                 step["text_md"], step["intuition_md"], step["key_tex"], step["key_ref"] = _split_step(text_md)
+            if v4:
+                found = _split_beats(step["text_md"])
+                step.update(found)
+                if found:
+                    step["text_md"] = beats_text(step)
+                step["hands"] = hands if hands is not None else []
+                if hands is None:
+                    doc.problems.append(f"step {sm.group(1)} has no 'Hands to:' line")
             doc.steps.append(step)
             if uses is None:
                 doc.problems.append(f"step {sm.group(1)} has no 'Uses:' line")
@@ -465,7 +618,8 @@ def check_v3(doc: SummaryDoc, inputs: list[StepInput], remark: dict[str, Any] | 
             if n in here and overclaims(said, here[n]):
                 doc.problems.append(f"step {k} words milestone {n} as {said}, but chapter {s['chapter']}'s Lean is at most "
                                     f"{here[n]} for it: say \"{WORDING[here[n]]}\"")
-    for label, md, (lo, hi) in ((OVERVIEW, doc.arc_md, OVERVIEW_WORDS), (HORIZON, doc.horizon_md, HORIZON_WORDS)):
+    for label, md, (lo, hi) in ((OVERVIEW, doc.arc_md, OVERVIEW_WORDS_V4 if doc.v4 else OVERVIEW_WORDS),
+                                (HORIZON, doc.horizon_md, HORIZON_WORDS)):
         w = _words(md)
         if md and not lo <= w <= hi:
             doc.problems.append(f"{label!r} has {w} words (it needs {lo} to {hi})")
@@ -484,6 +638,32 @@ def check_v3(doc: SummaryDoc, inputs: list[StepInput], remark: dict[str, Any] | 
                 doc.problems.append(f"the horizon names milestone {n}, whose status is {status[n]}: only exact or named")
 
 
+def check_v4(doc: SummaryDoc, inputs: list[StepInput]) -> None:
+    """Book v4's own checks: every step in four beats, each of a sensible size; "Hands to" naming only chapters
+    that build on the step's chapter; and a key formula that states something."""
+    hands = {c: {x for x, _t in v} for c, v in feeds(inputs).items()}
+    lo, hi = BEAT_WORDS
+    for s in doc.steps:
+        k = s["step"]
+        for key, label in BEAT_FIELDS:
+            md = s.get(key) or ""
+            if not md:
+                doc.problems.append(f"step {k} has no '{label}:' line")
+                continue
+            w = _words(md)
+            if not lo <= w <= hi:
+                doc.problems.append(f"step {k}'s '{label}' has {w} words (it needs {lo} to {hi})")
+        allowed = hands.get(s["chapter"], set())
+        bad = [u for u in s.get("hands") or [] if u not in allowed]
+        if bad:
+            doc.problems.append(f"step {k} says it hands to chapter {bad[0]}, which does not build on chapter {s['chapter']} "
+                                f"(the chapters that do: {', '.join(str(c) for c in sorted(allowed)) or 'none'})")
+        tex = s.get("key_tex") or ""
+        if tex and not RELATION.search(tex) and not NAMED_STATEMENT.search(prose_text(s.get("setup_md") or "")):
+            doc.problems.append(f"step {k}'s key formula has no relation in it: state what the declaration says, or say "
+                                "in the Setup line that the Lean packages it as a named statement")
+
+
 def check_summary(doc: SummaryDoc, inputs: list[StepInput], *, katex: KatexChecker | None,
                   require_katex: bool = True, remark: dict[str, Any] | None = None) -> SummaryDoc:
     n = len(inputs)
@@ -498,7 +678,7 @@ def check_summary(doc: SummaryDoc, inputs: list[StepInput], *, katex: KatexCheck
         if inp is None:
             continue
         s["title"] = inp.title  # the chapter's own title, whatever the reply wrote
-        lo, hi = STEP_WORDS_V3 if doc.v3 else STEP_WORDS
+        lo, hi = STEP_WORDS_V4 if doc.v4 else STEP_WORDS_V3 if doc.v3 else STEP_WORDS
         w = _words(s["text_md"])
         if not lo <= w <= hi:
             doc.problems.append(f"step {s['step']} has {w} words (it needs {lo} to {hi})")
@@ -509,6 +689,8 @@ def check_summary(doc: SummaryDoc, inputs: list[StepInput], *, katex: KatexCheck
                                 f"(it builds on {', '.join(str(c) for c in sorted(allowed)) or 'nothing'})")
     if doc.v3:
         check_v3(doc, inputs, remark)
+    if doc.v4:
+        check_v4(doc, inputs)
     for label, md, (lo, hi) in (((ARC, doc.arc_md, ARC_WORDS),) if not doc.v3 else ()) + \
             ((OUTLOOK, doc.outlook_md, OUTLOOK_WORDS),):
         w = _words(md)
@@ -568,11 +750,25 @@ def is_v3(row: dict[str, Any]) -> bool:
     return row.get("prompt_version") == SUMMARY_V3 or bool(row.get("horizon_md"))
 
 
+def is_v4(row: dict[str, Any]) -> bool:
+    """A book-v4 summary, by its prompt version or, where a copy dropped that, by its steps: every book-v4 step
+    carries the chapters it hands to, and no earlier step does."""
+    if row.get("prompt_version") == SUMMARY_V4:
+        return True
+    steps = row.get("steps")
+    if isinstance(steps, str):
+        try:
+            steps = json.loads(steps or "[]")
+        except ValueError:
+            return False
+    return bool(steps) and all("hands" in s for s in steps)
+
+
 def as_markdown(row: dict[str, Any]) -> str:
     """A stored summary as the text a fix round revises and R3 reads."""
     steps = row["steps"] if isinstance(row["steps"], list) else json.loads(row["steps"] or "[]")
     doc = SummaryDoc(title=row.get("title"), arc_md=row.get("arc_md") or "", steps=steps, outlook_md=row.get("outlook_md") or "",
-                     horizon_md=row.get("horizon_md") or "", v3=is_v3(row))
+                     horizon_md=row.get("horizon_md") or "", v3=is_v3(row), v4=is_v4(row))
     return f"TITLE: {row.get('title') or ''}\n\n{doc.markdown}"
 
 

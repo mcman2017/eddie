@@ -130,6 +130,39 @@ def _summary_v3(text: str) -> str:
             f"\n\n## Where the reduction leads\n\n{outlook}")
 
 
+def _summary_v4(text: str) -> str:
+    """Book v4's summary: book v3's, with each step in four beats and the chapters it hands to."""
+    blocks = re.split(r"(?m)^(?=CHAPTER \d+ of \d+ · )", text)
+    steps = []
+    for b in blocks:
+        m = re.match(r"CHAPTER (\d+) of (\d+) · [^\n]* · ([^\n]+)", b)
+        if not m:
+            continue
+        c, title = m.group(1), m.group(3)
+        builds = re.search(r"^BUILDS ON: ([^\n]*)", b, re.M)
+        uses = re.findall(r"Chapter (\d+)", builds.group(1))[:1] if builds else []
+        hands = re.search(r"^HANDS TO \([^\n]*?\): ([^\n]*)", b, re.M)
+        to = re.findall(r"Chapter (\d+)", hands.group(1))[:2] if hands else []
+        own = re.search(r"^THIS CHAPTER'S NAMES \(for its key formula\): ([^\n]*)", b, re.M)
+        names = [n for n in (own.group(1).split(", ") if own else []) if n]
+        key = (f"Key formula: $$\\operatorname{{Re}}(s) > \\tfrac{{1}}{{2}}$$ [[lean:{names[0]}]]\n" if names
+               else "Key formula: $$\\operatorname{Re}(s) > \\tfrac{1}{2}$$\n")
+        steps.append(f"## Step {c} · Chapter {c}: {title}\n\nIntuition: [mock] This step supplies what the later "
+                     f"chapters use, and the proof stops without it.\n{key}"
+                     f"Setup: [mock] Chapter {c} starts from the objects its source names. {_filler(12)}\n"
+                     f"Key trick: [mock] One idea carries the chapter's argument. {_filler(12)}\n"
+                     f"Why it closes: [mock] The idea gives the main statement, link by link. {_filler(12)}\n"
+                     f"Hands on: [mock] The chapters that build on this one take its main statement. {_filler(12)}\n"
+                     f"Uses: {', '.join(f'Chapter {u}' for u in uses) or 'none'}\n"
+                     f"Hands to: {', '.join(f'Chapter {u}' for u in to) or 'none'}")
+    overview = f"[mock] How the proof works, from the idea to the final theorem, in the order of the argument. {_filler(240)}"
+    horizon = f"[mock] What the archive formalizes along the way. {_filler(100)}"
+    outlook = f"[mock] What the final theorems state, and the areas the chapters join on the way. {_filler(90)}"
+    return (f"TITLE: [mock] the proof in {len(steps)} steps\n\n## How the proof works\n\n{overview}\n\n"
+            + "\n\n".join(steps) + f"\n\n## What the archive formalizes along the way\n\n{horizon}"
+            f"\n\n## Where the reduction leads\n\n{outlook}")
+
+
 def _summary_audit(text: str, *, v3: bool = False) -> str:
     steps = sorted({int(n) for n in re.findall(r"^## Step (\d+)", text, re.M)}) or [1]
     bullets = "\n".join(f"- Step {k} faithful: [mock] the step was read against its chapter's material." for k in steps)
@@ -148,19 +181,25 @@ def respond(body: dict[str, Any]) -> str:
     if marker == "EDDIE-DECOMPILE-AUDIT":
         return _audit(text)
     if marker == "EDDIE-DECOMPILE-SUMMARY-AUDIT":
-        return _summary_audit(text, v3=version == "sa2")
+        return _summary_audit(text, v3=version in ("sa2", "sa3"))
     if marker == "EDDIE-DECOMPILE-EXAMPLE":
         out = _example(text)
         return ("## Review\n\n- [mock] checked.\n\n" + out) if "· refine" in (body.get("instructions") or "") else out
     if marker == "EDDIE-DECOMPILE-SUMMARY":
-        return _summary_v3(text) if version == "su2" else _summary(text)
+        return _summary_v4(text) if version == "su3" else _summary_v3(text) if version == "su2" else _summary(text)
     names = re.findall(r"^\[L\d+\] \w+ (\S+)", text, re.M) or ["mock.missing"]
     first, second = names[0], names[min(1, len(names) - 1)]
     entries = _entries(text)
     refine = "· refine" in (body.get("instructions") or "")
+    beats = ""
+    if "THE TASK (book v4)" in text and "[mock:no-beats]" not in text:  # a book-v4 revision carries the four beats
+        beats = ("\n\n**Setup.** [mock] The argument starts from the objects the source names. " + _filler(10)
+                 + "\n\n**Key trick.** [mock] One idea carries the argument. " + _filler(10)
+                 + "\n\n**Why it closes.** [mock] The idea gives the main statement, link by link. " + _filler(10)
+                 + "\n\n**Hands on.** [mock] The chapters that build on this one take the main statement. " + _filler(10))
     sections = [
         f"## {SECTIONS[0]}\n\n{_filler(150)} In symbols, the goal is a statement about $s \\in \\mathbb{{C}}$ with "
-        f"$\\operatorname{{Re}}(s) > \\tfrac{{1}}{{2}}$.",
+        f"$\\operatorname{{Re}}(s) > \\tfrac{{1}}{{2}}$.{beats}",
         f"## {SECTIONS[1]}\n\n**Definition 1.** [[lean:{second}]] [mock] The object named in the source, written "
         f"$P(s)$ for $s \\in \\mathbb{{C}}$.{_conditions(entries, second)}\n\n{_filler(120)}",
         f"## {SECTIONS[2]}\n\n**Lemma 2.** [[lean:{second}]] [mock] {_assume(entries, second)}For every $n \\in \\mathbb{{N}}$,"

@@ -322,6 +322,47 @@ class CheckReport:
         return not self.problems
 
 
+# Book v4: the four beats a revised Goal section carries, as bold paragraph labels.
+BEAT_LABELS = ("Setup", "Key trick", "Why it closes", "Hands on")
+BEAT_HEAD = re.compile(r"^[ \t]*(?:[-*][ \t]+)?\*\*[ \t]*(Setup|Key trick|Why it closes|Hands on)[ \t]*[.:]?[ \t]*\*\*[ \t]*[.:]?[ \t]*",
+                       re.I | re.M)
+BEAT_MIN_WORDS = 8
+V4_PROBLEM = "book v4: "  # how every book-v4 problem starts (a version stored with one is never shown: store.REPLY_PROBLEMS)
+
+
+def chapter_beats(goal_md: str) -> dict[str, str]:
+    """The four beats of a book-v4 Goal section: label -> its paragraph (to the next beat or blank line). The first
+    paragraph of each label counts."""
+    canon = {b.lower(): b for b in BEAT_LABELS}
+    heads = list(BEAT_HEAD.finditer(goal_md or ""))
+    out: dict[str, str] = {}
+    for i, h in enumerate(heads):
+        end = heads[i + 1].start() if i + 1 < len(heads) else len(goal_md)
+        body = goal_md[h.end():end]
+        blank = re.search(r"\n[ \t]*\n", body)
+        if blank:
+            body = body[:blank.start()]
+        out.setdefault(canon[" ".join(h.group(1).lower().split())], body.strip())
+    return out
+
+
+def beats_problems(goal_md: str) -> list[str]:
+    """What a book-v4 chapter's Goal section must have: the four beats, in order, each saying something."""
+    found = chapter_beats(goal_md)
+    missing = [b for b in BEAT_LABELS if b not in found]
+    if missing:
+        return [f"{V4_PROBLEM}the Goal section has no **{missing[0]}.** paragraph: it needs four short paragraphs "
+                f"labelled {', '.join(f'**{b}.**' for b in BEAT_LABELS)}, in this order"]
+    out = []
+    if [b for b in found if b in BEAT_LABELS] != list(BEAT_LABELS):
+        out.append(f"{V4_PROBLEM}the Goal section's beats must come in this order: {', '.join(BEAT_LABELS)}")
+    for b in BEAT_LABELS:
+        n = len(prose_text(TAG.sub(" ", found[b])).split())
+        if n < BEAT_MIN_WORDS:
+            out.append(f"{V4_PROBLEM}the **{b}.** paragraph says too little ({n} words)")
+    return out
+
+
 STATUS_RANK = {"exact": 0, "named": 1, "related": 2}
 
 

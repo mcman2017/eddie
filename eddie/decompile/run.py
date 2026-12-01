@@ -41,15 +41,22 @@ from eddie.decompile.bundle import (
     build_bundle,
     build_mainline_bundle,
     key_consumers,
+    with_joints,
     with_remark,
 )
-from eddie.decompile.checks import CheckReport, KatexChecker, KatexUnavailable, check_doc
+from eddie.decompile.checks import (
+    CheckReport,
+    KatexChecker,
+    KatexUnavailable,
+    beats_problems,
+    check_doc,
+)
 from eddie.decompile.facts import compute as compute_facts
 from eddie.decompile.latex import escape_text_underscores
 from eddie.decompile.mathlib import MathlibIndex
 from eddie.decompile.parse import SECTIONS as CHAPTER_SECTIONS
 from eddie.decompile.parse import ProofDoc, parse_reply
-from eddie.decompile.phases import is_book, uses_remark
+from eddie.decompile.phases import is_book, uses_beats, uses_remark
 from eddie.decompile.provider import canonical, provider_of, slot_tag, source_of
 from eddie.decompile.store import (
     EFFORT_RANK,
@@ -74,6 +81,7 @@ REGION = "R4.consolidator"
 AUDIT_REGION = "R3.arbiter"
 MAX_OUTPUT = {"gemma4": 8_192, "ember": 16_384, "mock": 8_192}
 REMARK_MAX_OUTPUT = {"gemma4": 8_192, "ember": 20_480, "mock": 8_192}  # book v3: a revision for readers runs longer
+BEATS_MAX_OUTPUT = {"gemma4": 8_192, "ember": 28_672, "mock": 8_192}  # book v4: the summary's 20 steps in four beats
 AUDIT_MAX_OUTPUT = {"gemma4": 8_192, "ember": 32_768, "mock": 8_192}
 EFFORT = {"gemma4": "medium", "ember": "high", "mock": "high"}
 AUDIT_EFFORT = "high"  # the default; R3 allows high|xhigh|max (--r3-effort); an xhigh reply cut off is retried at high
@@ -210,8 +218,9 @@ class Decompiler:
         self.ml_row: dict[str, Any] | None = None  # the shown main-line version (chapter 0) this run builds on
         self.block_for: dict[str, str] = {}  # slug -> the block a book chapter is given (v2: main line; v3: the task)
         self.ml_tag: dict[str, str] = {}  # slug -> ":m<hash>" (v2) or ":x<hash>" (v3) of that block (in its step keys)
-        self.block_kind = "mainline"  # book v2; "remark" in book v3
+        self.block_kind = "mainline"  # book v2; "remark" in book v3 and book v4
         self.rx_data: dict[str, Any] | None = None  # book v3: data/index/landscape/remark_crosswalk.json
+        self.beats = False  # book v4: the block is the four-beat task with the chapter's weak links
 
     def known(self, name: str) -> bool:
         """Whether the archive declares `name` (the index, read-only; answers are kept for the run)."""
@@ -346,6 +355,9 @@ class Decompiler:
             if escaped:
                 doc.warnings.append(f"{escaped} underscores inside \\text{{…}} were escaped (keep Lean names in tags)")
             report = check_doc(doc, bundle, katex=self.katex, require_katex=ctx.opts.katex)
+            if self.beats and block:  # book v4's own check: it runs here only, so no stored version is ever rechecked by it
+                goal = next((body for title, body in doc.sections if title == CHAPTER_SECTIONS[0]), "")
+                report.problems += beats_problems(goal)
             if cut:
                 report.problems.insert(0, "the reply was cut off at the output limit")
             self.local_context(res, max_out, report.problems)
@@ -353,6 +365,8 @@ class Decompiler:
                 report.stats.update(stats_extra)
             if block:
                 report.stats["remark" if remark else "mainline"] = self.ml_tag.get(bundle.slug, "")[2:]
+                if self.beats:
+                    report.stats["v4"] = self.ml_tag.get(bundle.slug, "")[2:]
             version = await ctx.write(lambda doc=doc, report=report, res=res, cut=cut, source=source, model=model:
                                       self._store_version(bundle, doc, report, res, key=key, pass_=pass_, source=source,
                                                           model=model, cut=cut))
@@ -443,8 +457,8 @@ class Decompiler:
         ctx = self.ctx
         effort = effort or AUDIT_EFFORT
         sha = row_sha(row)
-        key = (f"au:{bundle.slug}:{sha[:16]}:{audit_mod.fingerprint(remark=self.v3)}:r{round_}:{self.tag(AUDIT_EFFORT)}"
-               f"{effort_tag(effort)}")
+        key = (f"au:{bundle.slug}:{sha[:16]}:{audit_mod.fingerprint(remark=self.v3, beats=self.beats)}:r{round_}:"
+               f"{self.tag(AUDIT_EFFORT)}{effort_tag(effort)}")
         step = await self.step(key, "audit", bundle.slug)
         if step["status"] == "done":
             done = await ctx.write(lambda: self.store.by_step(key, source=self.source, table="proof_audits"))
@@ -459,7 +473,9 @@ class Decompiler:
             if done is not None:
                 return done
         max_out = AUDIT_MAX_OUTPUT[self.provider]
-        base = audit_mod.audit_input(bundle, version=row["version"], headline=row["headline"], proof_md=row["proof_md"])
+        bar = f"{prompts.EXEMPLARS_HEAD}\n\n{prompts.exemplars()}" if self.beats else None
+        base = audit_mod.audit_input(bundle, version=row["version"], headline=row["headline"], proof_md=row["proof_md"],
+                                     bar=bar)
         stored = None
         problems: list[str] = []
         sent = effort
@@ -470,8 +486,8 @@ class Decompiler:
             await ctx.activity(AUDIT_REGION, None, f"auditing chapter {bundle.chapter}")
             try:
                 res = await ctx.call_slot(f"{key}:call{attempt}", region=AUDIT_REGION, effort=sent, max_output=max_out,
-                                          instructions=audit_mod.instructions(remark=self.v3), parts=[text_part(text)],
-                                          schema=TEXT, summary="concise")
+                                          instructions=audit_mod.instructions(remark=self.v3, beats=self.beats),
+                                          parts=[text_part(text)], schema=TEXT, summary="concise")
             except StepFailed as exc:
                 await self.mark(key, "failed", error=str(exc))
                 ctx.log(f"chapter {bundle.chapter} audit: the call failed ({exc})")
@@ -490,7 +506,7 @@ class Decompiler:
                    "round": round_, "status": "failed" if doc.problems else "passing", "verdict": doc.verdict,
                    "notes_md": doc.notes_md, "items": doc.items, "problems": doc.problems, "warnings": doc.warnings,
                    **self._call_row(res, key=key, source=source, model=model, cut=cut,
-                                    prompt_version=audit_mod.AUDIT_V3 if self.v3 else audit_mod.AUDIT_VERSION)}
+                                    prompt_version=audit_mod.prompt_version(remark=self.v3, beats=self.beats))}
             stored = await ctx.write(lambda rec=rec: self.store.add_product("proof_audits", rec))
             self.note_reply("audit", not doc.problems)
             ctx.log(f"chapter {bundle.chapter} audit (round {round_}, {sent}) of version {row['version']}: "
@@ -616,8 +632,8 @@ class Decompiler:
 
     async def audit_loop(self, bundle: Bundle) -> None:
         """R3 on the newest passing version (a revision waits for its audit before it can be shown), then on the
-        version shown, if that is another one (a second opinion, or the fix rounds it is still owed). Book v3 audits
-        only its own revisions: an older version keeps the audit it has (no second opinion is paid for)."""
+        version shown, if that is another one (a second opinion, or the fix rounds it is still owed). Book v3 and
+        book v4 audit only their own revisions: an older version keeps the audit it has (no second opinion is paid for)."""
         cand = await self.candidate(bundle.slug)
         if cand is None:
             self.ctx.log(f"chapter {bundle.chapter}: no {self.provider} version to audit")
@@ -625,8 +641,9 @@ class Decompiler:
         if self.block_kind == "remark":
             stats = cand.get("stats")
             stats = json.loads(stats or "{}") if isinstance(stats, str) else (stats or {})
-            if not stats.get("remark"):
-                self.ctx.log(f"chapter {bundle.chapter}: no book-v3 version passed its checks; version "
+            mark, book = ("v4", "book-v4") if self.beats else ("remark", "book-v3")
+            if not stats.get(mark):
+                self.ctx.log(f"chapter {bundle.chapter}: no {book} version passed its checks; version "
                              f"{cand['version']} keeps the audit it has")
                 return
             await self.review(bundle, cand)
@@ -662,12 +679,13 @@ class Decompiler:
 
     def use_remark(self, bundles: list[Bundle]) -> None:
         """Book v3: give every bundle of this run (chapters and the main line) the reader-first task as its block;
-        each first pass revises the version shown now."""
+        each first pass revises the version shown now. Book v4 gives the four-beat task with the bundle's weak
+        links instead (its step keys carry ":y")."""
         self.block_kind = "remark"
         for b in bundles:
-            block = prompts.remark_task(b)
+            block = prompts.beats_task(b) if self.beats else prompts.remark_task(b)
             self.block_for[b.slug] = block
-            self.ml_tag[b.slug] = ":x" + hashlib.sha256(block.encode()).hexdigest()[:8]
+            self.ml_tag[b.slug] = (":y" if self.beats else ":x") + hashlib.sha256(block.encode()).hexdigest()[:8]
 
     # --- worked examples ----------------------------------------------------------------------------
     async def example(self, bundle: Bundle, row: dict[str, Any]) -> dict[str, Any] | None:
@@ -742,13 +760,22 @@ class Decompiler:
             if row is not None:
                 shown[f["slug"]] = row
         atlas = await asyncio.to_thread(atlas_headlines, self.ctx.settings.data_dir / "state" / "eddie_artifacts.sqlite")
-        inputs = summary_mod.gather(facts, shown, atlas)
+        inputs = summary_mod.gather(facts, shown, atlas, beats=self.beats, line=self.ml_data if self.beats else None)
         ml = None
         if self.ml_data is not None:
             row = await self.shown(MAINLINE_SLUG)
-            if row is not None:
-                ml = summary_mod.mainline_input(row, self.ml_data.get("roles", {}))
+            if row is not None:  # book v4: the main line's Goal carries its four beats, so read twice as much of it
+                chars = summary_mod.GOAL_CHARS * (4 if self.beats else 2)
+                ml = summary_mod.mainline_input(row, self.ml_data.get("roles", {}), chars=chars)
         return inputs, ml
+
+    def weak_sha(self) -> str | None:
+        """Book v4: the identity of the weak-link list and the four classical proofs the summary is told."""
+        if not self.beats:
+            return None
+        from eddie.decompile.weak_links import sha
+
+        return sha() + ":" + hashlib.sha256(prompts.exemplars().encode()).hexdigest()[:8]
 
     async def summary(self, facts: list[dict[str, Any]], *, fix_of: dict[str, Any] | None = None,
                       audit_row: dict[str, Any] | None = None, round_: int = 0) -> dict[str, Any] | None:
@@ -760,9 +787,11 @@ class Decompiler:
         inputs, ml = await self.summary_inputs(facts)
         rx = self.remark_view()
         n = len(inputs)
-        isha = summary_mod.inputs_sha(inputs, ml, rx)
+        v4 = self.beats and rx is not None
+        isha = summary_mod.inputs_sha(inputs, ml, rx, self.weak_sha() if v4 else None)
         effort = EFFORT[self.provider]
-        key = f"su:{isha[:16]}:{summary_mod.fingerprint(n, mainline=ml is not None, remark=rx is not None)}:{self.tag(effort)}"
+        key = (f"su:{isha[:16]}:{summary_mod.fingerprint(n, mainline=ml is not None, remark=rx is not None, beats=v4)}:"
+               f"{self.tag(effort)}")
         findings: list[str] = []
         if fix_of is not None:
             assert audit_row is not None
@@ -780,8 +809,8 @@ class Decompiler:
         if missing:
             ctx.log(f"summary: chapters {missing} have no shown {self.source} version; their atlas headlines stand in "
                     "(recorded with the summary)")
-        max_out = (REMARK_MAX_OUTPUT if rx is not None else MAX_OUTPUT)[self.provider]
-        base = summary_mod.summary_input(inputs, ml, rx)
+        max_out = (BEATS_MAX_OUTPUT if v4 else REMARK_MAX_OUTPUT if rx is not None else MAX_OUTPUT)[self.provider]
+        base = summary_mod.summary_input(inputs, ml, rx, beats=v4)
         if fix_of is not None:
             base = summary_mod.fix_input(base, fix_of, findings)
         stored = None
@@ -792,7 +821,7 @@ class Decompiler:
             text = base + (RETRY_NOTE + "\n".join(f"- {p}" for p in problems) if attempt else "")
             await ctx.activity(REGION, None, "writing the summary" if fix_of is None else "revising the summary after R3")
             try:
-                instructions = (summary_mod.instructions_v3(n) if rx is not None
+                instructions = (summary_mod.instructions_v4(n) if v4 else summary_mod.instructions_v3(n) if rx is not None
                                 else summary_mod.instructions(n, mainline=ml is not None))
                 res = await ctx.call_slot(f"{key}:call{attempt}", region=REGION, effort=effort, max_output=max_out,
                                           instructions=instructions, parts=[text_part(text)], schema=TEXT)
@@ -803,7 +832,7 @@ class Decompiler:
             source, model = self.answered_by(res)
             cut = _cut_off(res, max_out)
             doc = summary_mod.check_summary(summary_mod.parse_summary(escape_text_underscores(res.text or "")[0],
-                                                                      v3=rx is not None), inputs,
+                                                                      v3=rx is not None, v4=v4), inputs,
                                             katex=self.katex, require_katex=ctx.opts.katex, remark=rx)
             if cut:
                 doc.problems.insert(0, "the reply was cut off at the output limit")
@@ -821,8 +850,8 @@ class Decompiler:
                    "problems": doc.problems, "warnings": doc.warnings, "stats": doc.stats,
                    **({"horizon_md": doc.horizon_md} if rx is not None else {}),
                    **self._call_row(res, key=key, source=source, model=model, cut=cut,
-                                    prompt_version=summary_mod.SUMMARY_V3 if rx is not None
-                                    else summary_mod.SUMMARY_VERSION)}
+                                    prompt_version=summary_mod.SUMMARY_V4 if v4 else summary_mod.SUMMARY_V3
+                                    if rx is not None else summary_mod.SUMMARY_VERSION)}
             stored = await ctx.write(lambda rec=rec: self.store.add_product("proof_summaries", rec))
             self.note_reply("summary", not doc.problems)
             ctx.log(f"summary{' fix round ' + str(round_) if round_ else ''}: version {stored['version']} "
@@ -842,16 +871,17 @@ class Decompiler:
         ctx, effort = self.ctx, self.r3_effort
         inputs, ml = await self.summary_inputs(facts)
         rx = self.remark_view() if summary_mod.is_v3(summ) else None
+        v4 = rx is not None and summary_mod.is_v4(summ)
         n = len(inputs)
         sha = summary_sha(summ)
-        key = (f"sa:{sha[:16]}:{summary_audit_mod.fingerprint(n, v3=rx is not None)}:r{round_}:{self.tag(AUDIT_EFFORT)}"
-               f"{effort_tag(effort)}")
+        key = (f"sa:{sha[:16]}:{summary_audit_mod.fingerprint(n, v3=rx is not None, v4=v4)}:r{round_}:"
+               f"{self.tag(AUDIT_EFFORT)}{effort_tag(effort)}")
         step = await self.step(key, "summary-audit", None)
         if step["status"] == "done":
             done = await ctx.write(lambda: self.store.by_step(key, source=self.source, table="summary_audits"))
             if done is not None:
                 return done
-        material = summary_mod.summary_input(inputs, ml, rx).rsplit("Write the summary now.", 1)[0].rstrip()
+        material = summary_mod.summary_input(inputs, ml, rx, beats=v4).rsplit("Write the summary now.", 1)[0].rstrip()
         base = summary_audit_mod.audit_input(material, summary_mod.as_markdown(summ), version=summ["version"])
         max_out = AUDIT_MAX_OUTPUT[self.provider]
         stored = None
@@ -864,7 +894,8 @@ class Decompiler:
             await ctx.activity(AUDIT_REGION, None, "auditing the summary")
             try:
                 res = await ctx.call_slot(f"{key}:call{attempt}", region=AUDIT_REGION, effort=sent, max_output=max_out,
-                                          instructions=(summary_audit_mod.instructions_v3(n) if rx is not None
+                                          instructions=(summary_audit_mod.instructions_v4(n) if v4
+                                                        else summary_audit_mod.instructions_v3(n) if rx is not None
                                                         else summary_audit_mod.instructions(n)),
                                           parts=[text_part(text)], schema=TEXT, summary="concise")
             except StepFailed as exc:
@@ -882,8 +913,7 @@ class Decompiler:
                    "status": "failed" if doc.problems else "passing", "verdict": doc.verdict, "notes_md": doc.notes_md,
                    "items": doc.items, "problems": doc.problems, "warnings": doc.warnings,
                    **self._call_row(res, key=key, source=source, model=model, cut=cut,
-                                    prompt_version=summary_audit_mod.SUMMARY_AUDIT_V3 if rx is not None
-                                    else summary_audit_mod.SUMMARY_AUDIT_VERSION)}
+                                    prompt_version=summary_audit_mod.prompt_version(v3=rx is not None, v4=v4))}
             stored = await ctx.write(lambda rec=rec: self.store.add_product("summary_audits", rec))
             self.note_reply("summary-audit", not doc.problems)
             ctx.log(f"summary audit (round {round_}, {sent}) of version {summ['version']}: {doc.verdict or 'no verdict'}, "
@@ -905,7 +935,7 @@ class Decompiler:
         summary that has not been audited cannot take its place, so audit what this run's inputs produced."""
         ctx, effort = self.ctx, self.r3_effort
         inputs, ml = await self.summary_inputs(facts)
-        isha = summary_mod.inputs_sha(inputs, ml, self.remark_view())
+        isha = summary_mod.inputs_sha(inputs, ml, self.remark_view(), self.weak_sha())
 
         def read() -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
             con = sqlite3.connect(f"file:{self.store.path}?mode=ro", uri=True)
@@ -977,6 +1007,22 @@ def remark_bundles(ctx: Any, rx: dict[str, Any], bundles: list[Bundle],
         con.close()
 
 
+MAINLINE_JOINT_BYTES = 22_000  # the main line's bundle has room for every joint its weak links name
+
+
+def joint_bundles(ctx: Any, bundles: list[Bundle], mbundle: Bundle | None) -> tuple[list[Bundle], Bundle | None]:
+    """Book v4: each bundle with the Lean of the declarations its weak links turn on."""
+    from eddie.decompile.weak_links import joints_for
+
+    con = ctx.cone()
+    try:
+        out = [with_joints(con, b, joints_for(b.chapter)) for b in bundles]
+        m = with_joints(con, mbundle, joints_for(0), budget=MAINLINE_JOINT_BYTES) if mbundle is not None else None
+        return out, m
+    finally:
+        con.close()
+
+
 def mainline_bundle_for(ctx: Any, ml: dict[str, Any], *, profile: str, mathlib: MathlibIndex | None) -> Bundle:
     con = ctx.cone()
     try:
@@ -997,6 +1043,7 @@ async def run_decompile(ctx: Any) -> None:
     products = products_for(opts)
     v2 = is_book(opts.phase)
     v3 = uses_remark(opts.phase)
+    v4 = uses_beats(opts.phase)
     profile = opts.profile or ("ember" if provider == "ember" else "local")
     katex = None
     if opts.katex:
@@ -1026,6 +1073,8 @@ async def run_decompile(ctx: Any) -> None:
         mbundle = await asyncio.to_thread(mainline_bundle_for, ctx, ml_data, profile=profile, mathlib=mathlib)
     if rx_data is not None:
         bundles, mbundle = await asyncio.to_thread(remark_bundles, ctx, rx_data, bundles, mbundle)
+    if v4:
+        bundles, mbundle = await asyncio.to_thread(joint_bundles, ctx, bundles, mbundle)
     store = await ctx.write(lambda: ProofStore(ctx.paths.db))
     for b in ([mbundle] if mbundle is not None else []) + bundles:
         await ctx.write(lambda b=b: store.put_bundle(b.sha256, b.slug, b.profile, b.to_json()))
@@ -1036,7 +1085,8 @@ async def run_decompile(ctx: Any) -> None:
     dc = Decompiler(ctx, store, provider=provider, katex=katex)
     dc.ml_data = ml_data
     dc.rx_data = rx_data
-    if v3:  # before the main line: in book v3 it is revised for readers too
+    dc.beats = v4
+    if v3:  # before the main line: in book v3 (and v4) it is revised too
         dc.use_remark(([mbundle] if mbundle is not None else []) + bundles)
     ctx.log(f"decompile on {provider} (phase {opts.phase}): products {', '.join(products)}; R3 at {dc.r3_effort}, up to "
             f"{opts.r3_fix} fix round(s)")

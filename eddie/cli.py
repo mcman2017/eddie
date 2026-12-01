@@ -1450,8 +1450,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--r3-effort", default="high", help="R3's effort for new audits: high or xhigh (a second opinion "
                                                        "re-audits a version found faithful at a lower effort)")
     p.add_argument("--phase", default="decompile", help="the budget phase: decompile; book-v2 (the chapters revised "
-                                                        "around the main line); or book-v3 (revised for readers around "
-                                                        "the remark crosswalk, with the summary's new fields)")
+                                                        "around the main line); book-v3 (revised for readers around "
+                                                        "the remark crosswalk, with the summary's new fields); or "
+                                                        "book-v4 (revised around the weak links, in four beats)")
     p.add_argument("--dry-run", action="store_true",
                    help="$0: what each product would send and cost; builds no gateway and reads no key")
     p.add_argument("--resume-at-cap", action="store_true",
@@ -1476,7 +1477,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--db", required=True)
     p.add_argument("--chapters", required=True)
     p.add_argument("--out", default="data/verify/decompile")
-    p.add_argument("--phase", default="decompile", help="the budget phase spend.md reports (decompile, book-v2, book-v3)")
+    p.add_argument("--phase", default="decompile", help="the budget phase spend.md reports (decompile, book-v2, book-v3, book-v4)")
     p.set_defaults(func=cmd_decompile_report)
     p = dc.add_parser("products", help="list the R3 audits, worked examples and summaries in a preview database")
     p.add_argument("--db", required=True)

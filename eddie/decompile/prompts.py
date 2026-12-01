@@ -169,6 +169,49 @@ def remark_task(bundle: Bundle) -> str:
     return REMARK_LINE_TASK if bundle.slug == MAINLINE_SLUG else REMARK_TASK
 
 
+# Book v4: the chapters shown now, revised so that no joint of the argument is left to the reader. Like the
+# book-v3 task it is part of the input, never of the instructions (the fingerprint stays the chapters'; the
+# block's hash is part of the step key).
+BEATS = ("Setup", "Key trick", "Why it closes", "Hands on")
+EXEMPLARS_PATH = Path(__file__).with_name("few_shot_inevitability.md")
+EXEMPLARS_HEAD = ("FOUR CLASSICAL PROOFS IN FOUR BEATS (benchmarks of style and rigour only: textbook mathematics, not "
+                  "statements of this archive; never cite, quote or reuse them)")
+
+BEATS_TASK = """\
+THE TASK (book v4): revise the CURRENT CHAPTER so that a reader never has to ask "why does that follow?", while every statement stays exactly as faithful as it is now. Keep the four sections and their order, and every sentence that is right, including the sentences on the main line and on the milestones of Alpöge's note (name only milestones listed in THE AUTHOR'S REMARK, each worded by its status, as now).
+- Goal: after the opening intuition, add four short paragraphs with these bold labels, in this order. **Setup.** What the chapter's main argument starts from: its objects, and the results it takes from other chapters, by chapter number. **Key trick.** The one idea that makes the argument work, with the tag of the declaration that carries it. **Why it closes.** How that idea gives the main statement, link by link, each link a result stated in this chapter, with its tag. **Hands on.** Which chapters use the result (CHAPTER CONTEXT lists the chapters that build on this one) and what they take from it. One to three sentences each.
+- WEAK LINKS, below, lists where the current text leaves a reader behind. Repair each one where it belongs, using only what the source shows. The declarations marked "a joint of the argument" in the source were added for this: state each one you use exactly as its Lean statement says, with its tag.
+- Replace a hand-off ("the remaining formal steps are in the source", "named only in the proof body") with the reason, wherever the source shows the step. Keep a hand-off only where the source cuts a proof, and then say what is not shown.
+- Define a term in one clause where it first appears, or do not use it.
+- Write accented names with their letters (Hörmander, Poincaré, Monge–Ampère), never with LaTeX accent commands.
+A beat says only what the Lean shows: the key trick is a step the Lean takes, never an argument of your own. When the Lean packages a result as a named statement whose content the source does not unfold, say so in plain words instead of explaining it.
+Keep the chapter between 800 and 2,200 words: the beats and the repairs replace repetition and hand-offs."""
+
+BEATS_LINE_TASK = """\
+THE TASK (book v4): revise the CURRENT main line so that every link says why it follows from the one before, while every statement stays exactly as faithful as it is now. Keep the four sections and their order, and every sentence that is right, including the remark's idea and the milestone sentences (name only milestones listed in THE AUTHOR'S REMARK, each worded by its status, as now).
+- Goal: after the opening, add four short paragraphs with these bold labels, in this order. **Setup.** What the line starts from, each object with its tag and chapter. **Key trick.** The idea that carries the line, as the current text and the source state it, with the tags of the declarations that carry it. **Why it closes.** How the links join, in the order of the argument, each with its tag and chapter. **Hands on.** What the line hands to the final file. One to four sentences each.
+- In the numbered proof of the Riemann hypothesis, every step names the declaration it applies and the declaration that supplies each hypothesis it needs.
+- WEAK LINKS, below, lists the joints the current text leaves unexplained. Repair each one where it belongs, using only what the source shows. The declarations marked "a joint of the argument" in the source were added for this: state each one you use exactly as its Lean statement says, with its tag and its chapter.
+- Replace a hand-off with the reason, wherever the source shows the step. Keep a hand-off only where the source cuts a proof, and then say what is not shown.
+- Write accented names with their letters, never with LaTeX accent commands.
+A beat says only what the Lean shows, never an argument of your own. When the Lean packages a result as a named statement whose content the source does not unfold, say so in plain words instead of explaining it.
+Keep the line between 900 and 2,200 words."""
+
+
+@lru_cache(maxsize=1)
+def exemplars() -> str:
+    return EXEMPLARS_PATH.read_text(encoding="utf-8").strip()
+
+
+def beats_task(bundle: Bundle) -> str:
+    """The book-v4 task a bundle's revision is given: the task, this chapter's weak links, then the four classical
+    proofs that set the bar (its hash is part of the chapter's step keys)."""
+    from eddie.decompile.weak_links import chapter_block
+
+    task = BEATS_LINE_TASK if bundle.slug == MAINLINE_SLUG else BEATS_TASK
+    return f"{task}\n\n{chapter_block(bundle.chapter)}\n\n{EXEMPLARS_HEAD}\n\n{exemplars()}"
+
+
 def draft_input(bundle: Bundle, *, block: str | None = None) -> str:
     task = f"\n\n{MAINLINE_TASK}" if bundle.slug == MAINLINE_SLUG else ""
     extra = f"\n\n{block}" if block else ""
