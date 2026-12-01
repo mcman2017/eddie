@@ -151,7 +151,22 @@ function StepCard({ s, current, refs, onChapter, onSelectDecl, onJump, onHover, 
   onFigure: (f: NonNullable<SummaryStep["figure"]>) => void;
 }) {
   const strong = (s.remark ?? []).filter((m) => m.status === "exact" || m.status === "named");
+  // book v4: the step told in four beats; a step without them shows its text as before
+  const beats = ([["Setup", s.setup_md], ["Key trick", s.trick_md], ["Why it closes", s.closes_md],
+    ["Hands on", s.hands_md]] as [string, string | null | undefined][]).filter((b): b is [string, string] => !!b[1]);
   const related = (s.remark ?? []).filter((m) => m.status === "related");
+  // "Hands to": a foundation chapter feeds most of the book, so the chips first show the chapters its "Hands on"
+  // beat names (else the first three), and the rest on request
+  const [allHands, setAllHands] = useState(false);
+  const hands = s.hands ?? [];
+  const named = new Set<number>();
+  for (const m of (s.hands_md ?? "").matchAll(/\bChapters?\s+((?:\d+(?:\s*(?:,|and|&)\s*)?)+)/gi)) {
+    for (const n of m[1].match(/\d+/g) ?? []) named.add(Number(n));
+  }
+  const lead = hands.filter((u) => named.has(u.chapter));
+  const first = lead.length > 0 ? lead : hands.slice(0, 3);
+  const handsShown = allHands || hands.length <= first.length + 1 ? hands : first;
+  const handsHidden = hands.length - handsShown.length;
   return (
     <li className={`step-card tier-${s.tier}${current ? " step-current" : ""}`} data-testid="summary-step" data-step={s.step}
       data-step-slug={s.slug} id={`summary-step-${s.step}`} onMouseEnter={() => onHover(s.step)} onMouseLeave={() => onHover(null)}>
@@ -177,7 +192,18 @@ function StepCard({ s, current, refs, onChapter, onSelectDecl, onJump, onHover, 
                 onSelectDecl={onSelectDecl} />
             </div>
           )}
-          {s.text_md ? (
+          {beats.length > 0 ? (
+            <dl className="step-beats" data-testid="step-beats">
+              {beats.map(([label, md]) => (
+                <div className="step-beat" key={label}>
+                  <dt className="step-label">{label}</dt>
+                  <dd>
+                    <MathProse text={md} refs={refs} onSelectDecl={onSelectDecl} />
+                  </dd>
+                </div>
+              ))}
+            </dl>
+          ) : s.text_md ? (
             <MathProse text={s.text_md} refs={refs} onSelectDecl={onSelectDecl} />
           ) : s.headline ? (
             <p className="step-headline">{s.headline.includes("$") ? <InlineMath text={s.headline} /> : s.headline}</p>
@@ -217,6 +243,23 @@ function StepCard({ s, current, refs, onChapter, onSelectDecl, onJump, onHover, 
                 {u.chapter}
               </button>
             ))}
+          </span>
+        )}
+        {handsShown.length > 0 && (
+          <span className="step-uses">
+            Hands to
+            {handsShown.map((u) => (
+              <button key={u.chapter} type="button" className="chip chip-step" data-testid="summary-hands"
+                onClick={() => onJump(u.chapter)} title={`Go to step ${u.chapter}`}>
+                {u.chapter}
+              </button>
+            ))}
+            {handsHidden > 0 && (
+              <button type="button" className="chip chip-step" data-testid="summary-hands-more" data-count={handsHidden}
+                onClick={() => setAllHands(true)} title={`Show the other ${handsHidden} chapters that build on this one`}>
+                +{handsHidden}
+              </button>
+            )}
           </span>
         )}
         {s.has_proof && (

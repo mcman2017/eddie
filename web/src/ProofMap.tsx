@@ -281,6 +281,13 @@ export function ProofMap({ overview, selected, reveal, initialNode, onSelect }: 
             </span>
           ))}
         </div>
+        {(root?.choke ?? 0) > 0 && (
+          <p className="legend-note legend-ring" data-testid="legend-ring">
+            <i className="ring-chip" aria-hidden="true" />
+            Ring: the share of a part's chokepoint theorems Ember has read (theorems that 100 or more declarations
+            depend on). Read so far: {(root?.choke_read ?? 0).toLocaleString()} of {(root?.choke ?? 0).toLocaleString()}.
+          </p>
+        )}
         <p className="legend-note">
           Circle area shows how many declarations a part holds. An arrow from A to B means B builds on A.
           {seedOnly && " Witnesses shown so far are local seed data, not Ember output."}
@@ -313,8 +320,14 @@ function Tooltip({ node, x, y, flipX, flipY }: { node: VNode; x: number; y: numb
   } else {
     if (node.context) lines.push(node.context);
     lines.push(`${node.decls.toLocaleString()} declarations, ${node.live.toLocaleString()} live`);
+    if (node.choke) {
+      const pct = Math.floor((100 * node.chokeRead) / node.choke);
+      lines.push(`Ring: Ember has read ${node.chokeRead.toLocaleString()} of ${node.choke.toLocaleString()} chokepoint ` +
+        `theorems (${pct}%)`);
+    }
+    const read = node.verified + node.triaged;
+    if (read) lines.push(`${read.toLocaleString()} of ${node.live.toLocaleString()} live declarations read directly`);
     if (node.verified) lines.push(`${node.verified.toLocaleString()} with a verified witness`);
-    if (node.triaged) lines.push(`${node.triaged.toLocaleString()} triaged`);
   }
   return (
     <div

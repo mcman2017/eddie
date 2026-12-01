@@ -112,6 +112,10 @@ export interface MapChild {
   modules?: number;
   verified?: number;
   triaged?: number;
+  // the wheel's ring: chokepoint theorems in this part (theorems that 100 or more declarations depend on),
+  // and how many of them Ember has read (a gloss, an audited explanation or a verified figure)
+  choke?: number;
+  choke_read?: number;
   top_decl_id?: number | null;
   // decl leaves only
   decl_id?: number;
@@ -260,6 +264,8 @@ export interface DeclDetail {
     call_id?: string | null;
   } | null;
   witnesses: Witness[];
+  /** verified Ember figures drawn for a step of the 20-step summary (never in `witnesses`), with R3's caption check */
+  step_figures?: (Witness & { for_step: number; r3: { verdict: string; reasons: string[] | null; source: string } | null })[];
   reviews: Review[];
   attempts?: Attempt[];
   receipts?: Record<string, Receipt>;
@@ -385,6 +391,13 @@ export interface SummaryStep {
   key_tex?: string | null;
   key_ref?: string | null;
   remark?: RemarkHere[];
+  /** book v4: the step in four beats (what it starts from, the idea that makes it work, why that gives the result,
+   * what it hands on), and the chapters it hands to (only chapters the cone says build on this one) */
+  setup_md?: string | null;
+  trick_md?: string | null;
+  closes_md?: string | null;
+  hands_md?: string | null;
+  hands?: { chapter: number; slug: string }[];
 }
 
 /** R3's audit of the summary itself: one bullet per step, the arc and the outlook. */

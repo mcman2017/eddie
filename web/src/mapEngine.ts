@@ -41,6 +41,8 @@ export interface VNode {
   dead: number;
   verified: number;
   triaged: number;
+  choke: number; // chokepoint theorems in this part, and those Ember has read: the ring
+  chokeRead: number;
   status: Status | null; // leaves only
   isRoot: boolean;
   weight: number;
@@ -71,7 +73,7 @@ export interface MapEvents {
 function blank(partial: Partial<VNode> & Pick<VNode, "key" | "kind" | "label">, parent: VNode | null): VNode {
   return {
     treeId: null, declId: null, pillarId: null, context: null, decls: 0, live: 0, dead: 0, verified: 0, triaged: 0,
-    status: null, isRoot: false, weight: 1, parent, children: null, loading: false, rx: 0, ry: 0, rr: 0, angle: 0,
+    choke: 0, chokeRead: 0, status: null, isRoot: false, weight: 1, parent, children: null, loading: false, rx: 0, ry: 0, rr: 0, angle: 0,
     x: 0, y: 0, r: 0, sx: 0, sy: 0, sr: 0, drawnAt: -1, expandedAt: -1, ...partial,
   };
 }
@@ -112,7 +114,8 @@ function fromChild(c: MapChild, parent: VNode, pillars: Map<number, PillarSummar
     {
       key: `n${c.id}`, kind: c.kind as NodeKind, label: c.label, treeId: Number(c.id), pillarId: c.pillar_id ?? null,
       context: c.kind === "pillar" ? stepLabel(pillar) : null, decls: c.decls, live: c.live, dead: c.dead,
-      verified: c.verified ?? 0, triaged: c.triaged ?? 0, weight: Math.max(c.decls, 1),
+      verified: c.verified ?? 0, triaged: c.triaged ?? 0, choke: c.choke ?? 0, chokeRead: c.choke_read ?? 0,
+      weight: Math.max(c.decls, 1),
     },
     parent,
   );
@@ -162,7 +165,8 @@ export class MapEngine {
     const n = rootPage.node;
     this.root = blank(
       { key: `n${n.id}`, kind: "root", label: n.label, treeId: Number(n.id), decls: n.decls, live: n.live, dead: n.dead,
-        verified: n.verified ?? 0, triaged: n.triaged ?? 0, x: 0, y: 0, r: WORLD_R, rr: 1 },
+        verified: n.verified ?? 0, triaged: n.triaged ?? 0, choke: n.choke ?? 0, chokeRead: n.choke_read ?? 0,
+        x: 0, y: 0, r: WORLD_R, rr: 1 },
       null,
     );
     this.applyPage(this.root, rootPage);
@@ -270,6 +274,8 @@ export class MapEngine {
       if (old) {
         old.verified = fresh.verified;
         old.triaged = fresh.triaged;
+        old.choke = fresh.choke;
+        old.chokeRead = fresh.chokeRead;
         old.status = fresh.status;
         kids.push(old);
       } else kids.push(fresh);
@@ -550,20 +556,27 @@ export class MapEngine {
       // is a tint with a solid rim, so its ink label stays readable.
       this.disc(sx, sy, sr, hexAlpha(act, atSpine ? 0.55 + 0.45 * liveFrac : 0.16 + 0.26 * liveFrac));
       this.ring(sx, sy, sr, atSpine ? hexAlpha(COLORS.ink, 0.55) : act, atSpine ? 1 : 1.5);
-      if (node.verified || node.triaged) {
-        // honest progress, drawn in ink just outside the rim: arc length is the share of this
-        // node's live declarations
+      if (node.choke > 0) {
+        // The ring, in ink just outside the rim: the share of this part's chokepoint theorems (theorems that a
+        // hundred or more declarations depend on) that Ember has read. A pale track is the whole set. The share of
+        // all live declarations would be under one percent everywhere but the summit, so it is left to the tooltip.
         const lw = clamp(sr * 0.07, 2, 5);
-        let a0 = -Math.PI / 2;
-        for (const [count, color] of [[node.verified, COLORS.ink], [node.triaged, COLORS.ink3]] as const) {
-          if (!count) continue;
-          const a1 = a0 + (2 * Math.PI * count) / node.live;
+        const rr = sr + lw / 2 + 2;
+        const share = Math.min(1, node.chokeRead / node.choke);
+        ctx.beginPath();
+        ctx.arc(sx, sy, rr, 0, 2 * Math.PI);
+        ctx.strokeStyle = hexAlpha(COLORS.ink, 0.13);
+        ctx.lineWidth = lw;
+        ctx.stroke();
+        if (share > 0) {
+          const a0 = -Math.PI / 2;
+          // a non-zero share is always visible: at least five pixels of arc
+          const sweep = share >= 1 ? 2 * Math.PI : Math.max(2 * Math.PI * share, 5 / rr);
           ctx.beginPath();
-          ctx.arc(sx, sy, sr + lw / 2 + 2, a0, a1);
-          ctx.strokeStyle = color;
+          ctx.arc(sx, sy, rr, a0, a0 + sweep);
+          ctx.strokeStyle = COLORS.ink;
           ctx.lineWidth = lw;
           ctx.stroke();
-          a0 = a1;
         }
       }
       if (node.verified > 0) this.beacon(sx, sy - sr, clamp(sr * 0.1, 4, 8));

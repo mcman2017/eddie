@@ -25,6 +25,9 @@ DEFAULT_RUN_CAP_USD = Decimal("0.10")
 RUN_CAP_UNCONFIRMED_MAX_USD = Decimal("0.10")  # above this a dated confirmation is required
 RUN_CAP_HARD_CEILING_USD = Decimal("2.00")
 DEFAULT_DAILY_CAP_USD = Decimal("2.00")  # rolling 24 h
+# The most one process may settle plus hold, whatever run cap or phase budget it was given: live work runs in
+# micro-batches, each one its own process, with a health check between them. Configuration can only lower it.
+BATCH_CAP_USD = Decimal("0.10")
 
 HARD_INPUT_TOKEN_LIMIT = 190_000  # refuse before I/O; tier 2 (3x price) starts above 200K
 TIER_BOUNDARY_INPUT_TOKENS = 200_000
@@ -124,6 +127,13 @@ class Settings:
     # DGX_REASONING_EFFORT overrides the mapped effort: low|medium|high, none (sent as is: Ollama then does not
     # think at all) or omit (no reasoning_effort field, for a server that refuses it)
     dgx_reasoning_effort: str | None = None
+    batch_cap_nano: int = 100_000_000  # BATCH_CAP_USD; EDDIE_BATCH_CAP_USD may lower it, nothing raises it
+
+
+def process_cap_nano(settings: Settings) -> int:
+    """What one process may settle plus hold: its run cap (for a phase, what the phase has left), never above the
+    batch cap. The governor reserves against this figure and the ledger records it for the run."""
+    return max(0, min(settings.run_cap_nano, settings.batch_cap_nano))
 
 
 def _path(env: Mapping[str, str], key: str, default: Path) -> Path:
@@ -190,6 +200,10 @@ def load_settings(
         raise ConfigError(f"daily cap ${daily} exceeds the contest ceiling ${CONTEST_HARD_CEILING_USD}")
 
     run = resolve_run_cap(env, cli_value=run_cap_usd, cli_confirmed=run_cap_confirmed, today=today)
+    batch = parse_usd(env.get("EDDIE_BATCH_CAP_USD", BATCH_CAP_USD), name="EDDIE_BATCH_CAP_USD")
+    if batch > BATCH_CAP_USD:  # no confirmation raises it: a bigger batch is simply not available
+        raise ConfigError(f"EDDIE_BATCH_CAP_USD=${batch} is above ${BATCH_CAP_USD}: the per-process batch cap can only "
+                          "be lowered")
 
     try:
         concurrency = int(env.get("EDDIE_MAX_CONCURRENCY", DEFAULT_MAX_CONCURRENCY))
@@ -225,4 +239,5 @@ def load_settings(
         dgx_vision_model=env.get("DGX_VISION_MODEL") or DEFAULT_DGX_MODEL,
         dgx_api_key_file=Path(dgx_key).expanduser() if dgx_key else None,
         dgx_reasoning_effort=dgx_effort,
+        batch_cap_nano=usd_to_nano(batch),
     )

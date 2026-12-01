@@ -401,7 +401,10 @@ def _version(r: sqlite3.Row) -> Version:
 
 # what a stored reply failed that no later check can revisit (recheck skips KaTeX, and cannot see a cut-off reply or
 # an overflowing prompt): a version with one of these problems is never shown, whatever today's checks say
-REPLY_PROBLEMS = re.compile(r"^(?:KaTeX cannot render|the KaTeX check did not run|the reply was cut off|the prompt \()")
+# problems of the reply itself, never of a check rule since corrected: a version stored with one is never shown
+# (a book-v4 problem is one: its check runs only when a book-v4 revision is written, so no recheck can clear it)
+REPLY_PROBLEMS = re.compile(r"^(?:KaTeX cannot render|the KaTeX check did not run|the reply was cut off|the prompt \(|"
+                            r"book v4: )")
 
 
 def passes_today(status: str, problems: list[str], headline: str | None, proof_md: str, bundle: Any) -> bool:

@@ -155,6 +155,17 @@ class ExplorerData:
 
         return self.cached("node_status", self._mtime(self.artifacts_db, self.cone), build)
 
+    def choke_counts(self, con: sqlite3.Connection) -> dict[int, dict[str, int]]:
+        """tree node id -> {'choke': chokepoint theorems in its subtree, 'choke_read': those Ember has read}: what
+        the wheel's rings show. Ember rows only (a seed or rehearsal row is never "read by Ember")."""
+        from eddie.planner import chokepoints
+
+        def build() -> dict[int, dict[str, int]]:
+            read = chokepoints.ember_read(con) if self.has_artifacts() else set()
+            return chokepoints.tree_counts(con, read)
+
+        return self.cached("choke", self._mtime(self.artifacts_db, self.cone), build)
+
 
 def has_table(con: sqlite3.Connection, schema: str, table: str) -> bool:
     try:
@@ -290,6 +301,7 @@ def create_router() -> APIRouter:
             if node is None:
                 raise HTTPException(404, "no such node")
             counts = data.node_status_counts(con)
+            choke = data.choke_counts(con)
             crumbs = []
             cur = node
             while cur is not None:
@@ -299,10 +311,13 @@ def create_router() -> APIRouter:
 
             def pack(r: sqlite3.Row) -> dict[str, Any]:
                 c = counts.get(r["id"], {})
+                k = choke.get(r["id"], {})
                 return {"id": r["id"], "kind": r["kind"], "label": r["label"], "path": r["path"], "pillar_id": r["pillar_id"],
                         "module_id": r["module_id"], "modules": r["modules"], "decls": r["decls"], "live": r["live"],
                         "dead": r["dead"], "top_decl_id": r["top_decl_id"], "top_score": r["top_score"],
-                        "verified": c.get("verified", 0), "triaged": c.get("triaged", 0)}
+                        "verified": c.get("verified", 0), "triaged": c.get("triaged", 0),
+                        # the ring: chokepoint theorems (planner/chokepoints.py) in the subtree, and those Ember has read
+                        "choke": k.get("choke", 0), "choke_read": k.get("choke_read", 0)}
 
             if node["kind"] == "module":
                 statuses = data.status_by_decl(con)
@@ -371,7 +386,7 @@ def create_router() -> APIRouter:
                 "pillar": {"id": r["pillar_id"], "title": r["pillar_title"], "slug": r["pillar_slug"]},
                 "node_id": r["node_id"],
                 "status": data.status_by_decl(con).get(decl_id, "live" if r["live"] else "dead"),
-                "triage": None, "intuition": None, "witnesses": [], "reviews": [],
+                "triage": None, "intuition": None, "witnesses": [], "reviews": [], "step_figures": [],
             }
             out["planned"] = None
             if data.has_artifacts():
@@ -408,6 +423,23 @@ def create_router() -> APIRouter:
                     for w in con.execute("SELECT * FROM art.witnesses w WHERE decl_full_name = ? AND "
                                          f"{NOT_SUMMARY} ORDER BY id", (fn,))
                 ]
+                # figures drawn for a step of the summary (origin summary:<step>) are this declaration's too: the
+                # inspector shows the newest verified Ember one per step, labelled, with R3's check of its caption.
+                # They stay out of `witnesses`, which chapter drawers and flagship runs read.
+                steps_seen: set[int] = set()
+                for w in con.execute("SELECT * FROM art.witnesses w WHERE decl_full_name = ? AND status = 'verified' AND "
+                                     "source = 'ember' AND origin LIKE 'summary:%' ORDER BY id DESC", (fn,)):
+                    tail = (w["origin"] or "").split(":", 1)[1]
+                    if not tail.isdigit() or int(tail) in steps_seen:
+                        continue
+                    steps_seen.add(int(tail))
+                    fig = witness_json(w)
+                    fig["for_step"] = int(tail)
+                    check = con.execute("SELECT verdict, reasons, source FROM art.reviews WHERE witness_id = ? AND region = "
+                                        "'R3.arbiter' ORDER BY id DESC LIMIT 1", (w["id"],)).fetchone()
+                    fig["r3"] = ({"verdict": check["verdict"], "reasons": _json(check["reasons"]), "source": check["source"]}
+                                 if check else None)
+                    out["step_figures"].append(fig)
                 out["reviews"] = [review_json(v) for v in con.execute(
                     "SELECT * FROM art.reviews WHERE decl_full_name = ? ORDER BY id", (fn,))]
                 if has_table(con, "art", "witness_attempts"):
@@ -420,6 +452,7 @@ def create_router() -> APIRouter:
                     ]
                 calls = [x.get("call_id") for x in (out["triage"] or {}, out["intuition"] or {})]
                 calls += [w.get("call_id") for w in out["witnesses"]] + [v.get("call_id") for v in out["reviews"]]
+                calls += [w.get("call_id") for w in out["step_figures"]]
                 calls += [a.get("call_id") for a in out["attempts"]]
                 out["receipts"] = receipts(con, calls)
             if body:

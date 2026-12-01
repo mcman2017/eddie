@@ -22,6 +22,7 @@ import contextlib
 import fcntl
 import hashlib
 import json
+import os
 import signal
 import sqlite3
 import time
@@ -71,7 +72,8 @@ from eddie.pipeline.witness import WitnessJob, run_witness
 from eddie.planner.chapters import chapter_facts, short_title
 from eddie.state.artifacts import ArtifactStore
 
-PHASES = ("calibrate", "full-atlas", "repair", "expand", "mainline", *DECOMPILE_PHASES)
+ATLAS_PHASES = ("calibrate", "full-atlas", "repair", "expand", "mainline", "links", "wheel")
+PHASES = (*ATLAS_PHASES, *DECOMPILE_PHASES)
 REPAIR_ATTEMPTS = 3  # high-effort attempts the repair phase adds for a flagship with no verified witness
 TRIAGE_MAX = 4_096
 ARBITER_MAX = 8_192
@@ -117,6 +119,9 @@ class RunOptions:
     mainline_triage: int = 2_000  # mainline: declarations R1 glosses on and around the main line, at most
     mainline_hops: int = 2  # mainline: how many dependency steps out from the main line R1 reads (1..4)
     mainline_figures: bool = True  # mainline: draw (and check) the summary's figures; False glosses only
+    links_products: tuple[str, ...] | None = None  # links: gloss, figure, audit (None: all three)
+    links_figures: int = 15  # links: figures this phase may start in all, for declarations R1 rated drawable
+    wheel_limit: int | None = None  # wheel: unread chokepoint theorems to plan, at most (None: all of them)
     # decompile (eddie/decompile/): which chapters, how many passes, who wrote it, which source budget
     chapters: tuple[int, ...] | None = None
     passes: int = 2
@@ -162,10 +167,20 @@ class Summary:
     cost_nano: int = 0
     steps: dict[str, dict[str, int]] = field(default_factory=dict)
     notes: list[str] = field(default_factory=list)
+    # why it stopped, for a caller that must not parse prose (the micro-batch driver): budget:run, budget:daily,
+    # budget:lifetime, phase-spent, max-calls, max-minutes, interrupt, chapter-breaker, strikes, ... or "other"
+    stop_kind: str | None = None
+    outcomes: list[dict[str, Any]] = field(default_factory=list)  # decompile: every reply's product and check result
+    process_cap_nano: int | None = None  # what this process was allowed to settle plus hold
 
     @property
     def exit_code(self) -> int:
         return 0 if not self.stopped else (4 if self.hard else 3)
+
+    def as_json(self) -> dict[str, Any]:
+        return {"phase": self.phase, "stopped": self.stopped, "hard": self.hard, "stop_kind": self.stop_kind,
+                "exit_code": self.exit_code, "calls": self.calls, "cost_nano": self.cost_nano, "steps": self.steps,
+                "outcomes": self.outcomes, "process_cap_nano": self.process_cap_nano, "notes": self.notes}
 
 
 def source_for(backend: str) -> str:
@@ -193,8 +208,11 @@ def phase_spend_nano(ledger: Path, phase: str) -> int:
             "FROM calls WHERE tag LIKE ?",
             (phase_tag_like(phase),),
         ).fetchone()
-    except sqlite3.OperationalError:
-        return 0
+    except sqlite3.OperationalError as exc:
+        if "no such table" in str(exc):  # a ledger file with no calls yet
+            return 0
+        # anything else (locked, unreadable, corrupt) must never read as "this phase has spent nothing"
+        raise LedgerIntegrityError(f"cannot read the phase's spend from {ledger}: {exc}") from exc
     finally:
         con.close()
     return int(row[0]) + int(row[1])
@@ -241,6 +259,8 @@ class RunContext:
         self._writer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="eddie-store")
         self.stopping: str | None = None
         self.hard = False
+        self.stop_kind: str | None = None
+        self.outcomes: list[dict[str, Any]] = []
         self.strikes = 0
         self.calls = 0
         self.cost_nano = 0
@@ -258,9 +278,9 @@ class RunContext:
     def close(self) -> None:
         self._writer.shutdown(wait=True)
 
-    def stop(self, reason: str, *, hard: bool) -> None:
+    def stop(self, reason: str, *, hard: bool, kind: str = "other") -> None:
         if self.stopping is None or (hard and not self.hard):
-            self.stopping, self.hard = reason, hard
+            self.stopping, self.hard, self.stop_kind = reason, hard, kind
             self.log(f"stopping: {reason}" + ("" if hard else " (in-flight calls are allowed to finish)"))
 
     async def _record(self, **row: Any) -> None:
@@ -301,7 +321,7 @@ class RunContext:
             return 0, None
         if any(r["state"] in ("reserved", "dispatched") for r in prior):
             self.stop(f"slot {slot_key} has a call still in flight in the ledger; wait for it to settle (or for the "
-                      "ledger's sweep), then resume", hard=True)
+                      "ledger's sweep), then resume", hard=True, kind="in-flight")
             raise StopRun(self.stopping or "", hard=True)
         nxt = max(int(r["tag"].rsplit(":a", 1)[1]) for r in prior) + 1
         await self.write(lambda: self.store.set_attempts(slot_key, nxt))
@@ -311,7 +331,7 @@ class RunContext:
         recovered = await asyncio.to_thread(self._recover, paid[-1]["tag"], schema)
         if recovered is None:
             self.stop(f"the ledger shows slot {slot_key} already paid for (call {paid[-1]['id']}), but its answer is not "
-                      "journaled here: refusing to pay for it again", hard=True)
+                      "journaled here: refusing to pay for it again", hard=True, kind="paid-not-journaled")
             raise StopRun(self.stopping or "", hard=True)
         self.log(f"reused {slot_key} from the ledger (paid in an earlier run, recorded in another database)")
         return nxt, recovered
@@ -379,15 +399,20 @@ class RunContext:
         if self.opts.phase in DECOMPILE_PHASES and k >= MAX_SLOT_ATTEMPTS:
             raise StepFailed(f"slot {slot_key} was already tried {k} times across runs; it is not paid for again")
         if self.opts.max_calls is not None and self.calls >= self.opts.max_calls:
-            self.stop(f"--max-calls {self.opts.max_calls} reached", hard=False)
+            self.stop(f"--max-calls {self.opts.max_calls} reached", hard=False, kind="max-calls")
             raise StopRun(self.stopping or "", hard=False)
         if self.deadline is not None and time.monotonic() >= self.deadline:
-            self.stop(f"--max-minutes {self.opts.max_minutes:g} reached", hard=False)
+            self.stop(f"--max-minutes {self.opts.max_minutes:g} reached", hard=False, kind="max-minutes")
             raise StopRun(self.stopping or "", hard=False)
+        before = slot["status"]
         await self.write(lambda: self.store.mark_step(slot_key, "running", bump_attempt=True))
         req = self.caller.build(step_key=slot_key, attempt=k, region=region, effort=effort, max_output=max_output,
                                 instructions=instructions, parts=parts, schema=schema, summary=summary)
-        res = await self._send(req, slot_key, schema)
+        try:
+            res = await self._send(req, slot_key, schema)
+        except (StopRun, StepFailed):
+            await self._unbump_if_unsent(slot_key, k, before)
+            raise
         self._reused.add(slot_key)
         self.calls += 1
         self.cost_nano += res.cost_nano
@@ -397,11 +422,19 @@ class RunContext:
             self._strike(f"{region} returned {res.status}: {res.error}")
         return res
 
+    async def _unbump_if_unsent(self, slot_key: str, k: int, before: str) -> None:
+        """A call refused before any reservation existed (a cap, the breaker, a guard) was never an attempt. Without
+        this, three stops at a micro-batch cap would use up a decompile slot's three attempts unsent. The ledger is
+        the witness: an attempt that reached it (settled, released, orphan-charged, in flight) stays counted."""
+        row = await asyncio.to_thread(self._ledger_row, make_tag(self.opts.phase, slot_key, k))
+        if row is None:
+            await self.write(lambda: self.store.unbump_attempt(slot_key, k + 1, before))
+
     def _strike(self, why: str) -> None:
         self.strikes += 1
         self.log(f"strike {self.strikes}/{STRIKES_TO_ABORT}: {why}")
         if self.strikes >= STRIKES_TO_ABORT:
-            self.stop(f"{STRIKES_TO_ABORT} failed calls in a row (last: {why})", hard=True)
+            self.stop(f"{STRIKES_TO_ABORT} failed calls in a row (last: {why})", hard=True, kind="strikes")
 
     async def _send(self, req: Any, slot_key: str, schema: str) -> CallResult:
         for _ in range(CONCURRENCY_RETRIES):
@@ -413,23 +446,23 @@ class RunContext:
                     await asyncio.sleep(2.0)
                     continue
                 hard = exc.kind not in ("run", "daily")
-                self.stop(f"{exc}", hard=hard)
+                self.stop(f"{exc}", hard=hard, kind=f"budget:{exc.kind}")
                 raise StopRun(str(exc), hard=hard) from exc
             except (CircuitOpenError, KillSwitchError, LedgerIntegrityError, TransportGuardError,
                     LiveEmberDisabledError) as exc:
-                self.stop(f"{type(exc).__name__}: {exc}", hard=True)
+                self.stop(f"{type(exc).__name__}: {exc}", hard=True, kind=f"guard:{type(exc).__name__}")
                 raise StopRun(str(exc), hard=True) from exc
             except UpstreamError as exc:
                 if exc.status is not None and 400 <= exc.status < 500 and exc.status != 429:
                     if self.probing_structured and exc.status == 400:
                         raise
-                    self.stop(f"HTTP {exc.status} from the model ({exc}); aborting the phase", hard=True)
+                    self.stop(f"HTTP {exc.status} from the model ({exc}); aborting the phase", hard=True, kind="http-4xx")
                     raise StopRun(str(exc), hard=True) from exc
                 self._strike(f"upstream error: {exc}")
                 raise StepFailed(str(exc)) from exc
             except GuardError as exc:  # refused before any I/O (too large, unbounded, policy): this step only
                 raise StepFailed(f"refused before sending: {exc}") from exc
-        self.stop("the ledger stayed at its concurrency limit for a minute", hard=True)
+        self.stop("the ledger stayed at its concurrency limit for a minute", hard=True, kind="budget:concurrency")
         raise StopRun(self.stopping or "", hard=True)
 
     # --- reads and writes for steps -------------------------------------------------------------
@@ -1045,6 +1078,16 @@ async def execute(ctx: RunContext) -> None:
 
         await mainline(ctx)
         return
+    if ctx.opts.phase == "links":
+        from eddie.pipeline.links_phase import links
+
+        await links(ctx)
+        return
+    if ctx.opts.phase == "wheel":
+        from eddie.pipeline.wheel_phase import wheel
+
+        await wheel(ctx)
+        return
     calibrate = ctx.opts.phase == "calibrate"
     probe_keys = [s["step_key"] for s in ctx.store.steps("calibrate") if s["kind"] == "call" and s["step_key"].startswith("probe:")
                   and s["status"] == "done"]
@@ -1107,12 +1150,16 @@ async def run_phase(settings: Settings, opts: RunOptions, *, sandbox: Any = None
             log(f"phase {opts.phase} on {settings.backend}: $0 (shadow-priced only), no phase budget")
         else:
             spent = phase_spend_nano(ledger_path_for(settings), opts.phase)
-            remaining = settings.run_cap_nano - spent
+            left = settings.run_cap_nano - spent
+            # one process is one micro-batch: whatever the phase has left, this run settles plus holds at most the
+            # batch cap (the governor enforces the same figure in the ledger)
+            remaining = min(left, settings.batch_cap_nano)
             log(f"phase {opts.phase}: budget {usd(settings.run_cap_nano)}, already spent by this phase {usd(spent)}, "
-                f"remaining {usd(max(remaining, 0))}")
+                f"remaining {usd(max(left, 0))}; this process may spend at most {usd(max(remaining, 0))}")
         if remaining <= 0:
-            summary.stopped, summary.hard = "this phase's budget is spent", False
+            summary.stopped, summary.hard, summary.stop_kind = "this phase's budget is spent", False, "phase-spent"
             return summary
+        summary.process_cap_nano = remaining
         run_settings = replace(settings, run_cap_nano=remaining)
         factory = gateway_factory or _default_gateway
         gateway = factory(run_settings)
@@ -1133,7 +1180,8 @@ async def run_phase(settings: Settings, opts: RunOptions, *, sandbox: Any = None
         def on_sigint() -> None:
             presses["n"] += 1
             if presses["n"] == 1:
-                ctx.stop("interrupted; in-flight calls are settling (Ctrl-C again to abort them)", hard=False)
+                ctx.stop("interrupted; in-flight calls are settling (Ctrl-C again to abort them)", hard=False,
+                         kind="interrupt")
             elif main is not None:
                 main.cancel()
 
@@ -1151,6 +1199,8 @@ async def run_phase(settings: Settings, opts: RunOptions, *, sandbox: Any = None
             ctx.close()
             await gateway.aclose()
         summary.stopped, summary.hard = ctx.stopping, ctx.hard
+        summary.stop_kind = ctx.stop_kind if ctx.stopping else None
+        summary.outcomes = list(ctx.outcomes)
         summary.calls, summary.cost_nano = ctx.calls, ctx.cost_nano
         summary.steps = summarize(store, opts.phase)
         if not ctx.structured:
@@ -1158,6 +1208,27 @@ async def run_phase(settings: Settings, opts: RunOptions, *, sandbox: Any = None
         if live:
             summary.notes.append(export_telemetry(settings))
         return summary
+
+
+RESULT_ENV = "EDDIE_RUN_RESULT"
+
+
+def write_run_result(summary: Summary | None, *, refused: str | None = None, exit_code: int | None = None) -> None:
+    """The run's outcome as JSON, where EDDIE_RUN_RESULT says (the micro-batch driver sets it): the stop kind and
+    every reply's check result, so the driver decides from data and never from prose or an exit code alone."""
+    target = os.environ.get(RESULT_ENV)
+    if not target:
+        return
+    from eddie.llm.telemetry import write_json_atomic
+
+    body = summary.as_json() if summary is not None else {"phase": None, "stopped": refused, "hard": True,
+                                                         "stop_kind": "refused", "calls": 0, "cost_nano": 0,
+                                                         "outcomes": []}
+    if refused is not None:
+        body["refused"] = refused
+    if exit_code is not None:
+        body["exit_code"] = exit_code
+    write_json_atomic(Path(target), body)
 
 
 def _default_gateway(settings: Settings) -> EddieLLMGateway:

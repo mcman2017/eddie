@@ -383,6 +383,8 @@ EXAMPLE_VISIBLE = 1_200
 SUMMARY_VISIBLE = 3_500
 SUMMARY_V3_EXTRA = 3_200  # book v3: the overview, 20 intuitions and key formulas, the horizon
 AUDIT_V3_EXTRA = 900  # book v3: R3 also reads the overview, each key formula and the horizon
+SUMMARY_V4_EXTRA = 3_800  # book v4: 20 steps of four beats each, and a longer overview
+AUDIT_V4_EXTRA = 500  # book v4: R3 also reads each step's beats
 AUDIT_REASONING = (1_640, 3_515)  # Day 3's R3 reasoning (median, max) when the ledger has none
 
 
@@ -466,6 +468,16 @@ class ProductForecast:
     def fits(self) -> bool:
         return self.refusal is None
 
+    def batch_refusal(self, batch_nano: int) -> str | None:
+        """For a run in micro-batches (it may stop at its cap; the next batch resumes it): the only thing no batch
+        can do is send a call whose hold is larger than a whole batch, or than what the phase has left."""
+        left = min(self.remaining_nano, batch_nano)
+        hold, product = self.largest_hold
+        if hold > left:
+            return (f"the largest call ({product}) holds {usd(hold)} while it runs (its input upper bound at max_output), "
+                    f"more than the {usd(max(left, 0))} one batch of the {self.phase} phase may hold")
+        return None
+
 
 def _r3_reasoning(settings: Settings) -> tuple[int, int]:
     path = settings.ledger_path
@@ -530,14 +542,21 @@ def forecast_products(settings: Settings, *, provider: str, chapters: tuple[int,
     from eddie.decompile import example as example_mod
     from eddie.decompile import summary as summary_mod
     from eddie.decompile import summary_audit as summary_audit_mod
-    from eddie.decompile.bundle import MAINLINE_SLUG, build_mainline_bundle, with_remark
-    from eddie.decompile.phases import is_book, uses_remark
+    from eddie.decompile.bundle import (
+        MAINLINE_SLUG,
+        build_mainline_bundle,
+        with_joints,
+        with_remark,
+    )
+    from eddie.decompile.phases import is_book, uses_beats, uses_remark
     from eddie.decompile.provider import slot_tag
     from eddie.decompile.run import (
         AUDIT_EFFORT,
         AUDIT_MAX_OUTPUT,
         AUDIT_REGION,
+        BEATS_MAX_OUTPUT,
         EFFORT,
+        MAINLINE_JOINT_BYTES,
         MAX_OUTPUT,
         REMARK_MAX_OUTPUT,
         fix_round,
@@ -568,6 +587,7 @@ def forecast_products(settings: Settings, *, provider: str, chapters: tuple[int,
     done, shas = _done_steps(db, provider)
     v2 = is_book(phase)
     v3 = uses_remark(phase)
+    v4 = uses_beats(phase)
     rx = load_crosswalk(remark_file()) if v3 else None
     if v3 and rx is None:
         raise RuntimeError(f"book v3 needs the remark crosswalk at {remark_file()} (make crosswalk)")
@@ -581,16 +601,22 @@ def forecast_products(settings: Settings, *, provider: str, chapters: tuple[int,
     if shown_con is not None:
         shown_con.row_factory = sqlite3.Row
     chapter_chars = est.visible_tokens * 3
+    bar = f"{prompts.EXEMPLARS_HEAD}\n\n{prompts.exemplars()}" if v4 else None
+
+    def task_of(b: Bundle) -> str | None:
+        """The block a book-v3 or book-v4 revision is given, exactly as the run builds it."""
+        return prompts.beats_task(b) if v4 else prompts.remark_task(b) if v3 else None
 
     def audit_rows(b: Bundle, *, new_version: bool, shown: dict[str, Any] | None, second: bool) -> None:
         """The R3 calls one chapter (or the main line) may cost: an audit of the version a run reviews, then up to
         r3_fix fix rounds (each a refine and a re-audit), weighted by how likely each is."""
-        text = audit_mod.audit_input(b, version=1, headline="x" * 80, proof_md=_placeholder(chapter_chars))
-        bound = _bound(audit_mod.instructions(remark=v3), text, max_out=a_max, effort=r3_effort, region=AUDIT_REGION)
+        text = audit_mod.audit_input(b, version=1, headline="x" * 80, proof_md=_placeholder(chapter_chars), bar=bar)
+        bound = _bound(audit_mod.instructions(remark=v3, beats=v4), text, max_out=a_max, effort=r3_effort,
+                       region=AUDIT_REGION)
         audit_call = _call(b.chapter, "audit", bound, a_max, est.ratio, AUDIT_VISIBLE + r3[0], AUDIT_VISIBLE + r3[1])
         refine_text = prompts.refine_input(b, headline="x" * 80, markdown=_placeholder(chapter_chars),
                                            problems=["x" * 160] * 8, warnings=["x" * 80] * 5, version=1,
-                                           earlier=["x" * 160] * 12, block=prompts.remark_task(b) if v3 else None)
+                                           earlier=["x" * 160] * 12, block=task_of(b))
         fix_call = _call(b.chapter, "fix", _bound(prompts.refine_instructions(), refine_text, max_out=max_out), max_out,
                          est.ratio, out_e, out_h)
         first, k0 = FLAG_RATE, 0
@@ -629,10 +655,14 @@ def forecast_products(settings: Settings, *, provider: str, chapters: tuple[int,
             mb = build_mainline_bundle(con, ml, profile=profile, mathlib=mathlib, facts=facts)
             if v3:
                 mb = with_remark(con, mb, names_entry(rx, {d.name for d in mb.decls}), idea=rx.get("idea"))
+            if v4:
+                from eddie.decompile.weak_links import joints_for
+
+                mb = with_joints(con, mb, joints_for(0), budget=MAINLINE_JOINT_BYTES)
             draft = _bound(prompts.draft_instructions(), prompts.draft_input(mb), max_out=max_out)
             refine = _bound(prompts.refine_instructions(), prompts.refine_input(
                 mb, headline="x" * 80, markdown=_placeholder(chapter_chars), problems=["x" * 80] * 3,
-                warnings=["x" * 80] * 5, version=1, block=prompts.remark_task(mb) if v3 else None), max_out=max_out)
+                warnings=["x" * 80] * 5, version=1, block=task_of(mb)), max_out=max_out)
             for k in range(1, passes + 1):
                 first = refine if v3 else draft  # book v3 revises the main line shown now
                 rows["main line"].add(_call(0, "main line", first if k == 1 else refine, max_out, est.ratio, out_e, out_h))
@@ -648,8 +678,13 @@ def forecast_products(settings: Settings, *, provider: str, chapters: tuple[int,
             block_known = False
             if v3:  # the bundle and the task exactly as the run builds them; the bound read from the real refine input
                 b = with_remark(con, b, chapter_entry(rx, b.chapter))
-                task = prompts.remark_task(b)
-                fp += ":x" + hashlib.sha256(task.encode()).hexdigest()[:8]
+                if v4:
+                    from eddie.decompile.weak_links import joints_for
+
+                    b = with_joints(con, b, joints_for(b.chapter))
+                task = task_of(b)
+                assert task is not None
+                fp += (":y" if v4 else ":x") + hashlib.sha256(task.encode()).hexdigest()[:8]
                 block_known = True
                 bounds["refine_bound"] = _bound(prompts.refine_instructions(), prompts.refine_input(
                     b, headline="x" * 80, markdown=_placeholder(chapter_chars), problems=["x" * 80] * 3,
@@ -676,7 +711,7 @@ def forecast_products(settings: Settings, *, provider: str, chapters: tuple[int,
                 cand = newest_passing(shown_con, b.slug, source=provider) if shown_con is not None else None
                 cstats = (cand or {}).get("stats") or "{}"
                 cstats = json.loads(cstats) if isinstance(cstats, str) else cstats
-                if cand is not None and cstats.get("remark"):
+                if cand is not None and cstats.get("v4" if v4 else "remark"):
                     audit_rows(b, new_version=False, shown=cand, second=False)
                 elif cand is not None:
                     rows["audit"].reusable += 1
@@ -699,23 +734,41 @@ def forecast_products(settings: Settings, *, provider: str, chapters: tuple[int,
         n = len(facts)
         view = summary_mod.remark_view(rx) if v3 else None
         extra = len(summary_mod.remark_text(view)) + n * 600 if view else 0  # the remark block and each chapter's lines
+        if v4:  # each chapter's four beats and its HANDS TO line, a longer look at the main line, the weak links, the bar
+            from eddie.decompile.weak_links import summary_block
+
+            # only a chapter with a book-v4 revision can carry beats: the ones the database has, and the ones this
+            # run revises (every chapter, when there is no database to ask)
+            with_beats = n
+            if shown_con is not None:
+                try:
+                    have = {r[0] for r in shown_con.execute(
+                        "SELECT DISTINCT chapter FROM proof_chapters WHERE chapter > 0 AND stats LIKE '%\"v4\"%'")}
+                    with_beats = len(have | (wanted if "chapters" in products else set()))
+                except sqlite3.OperationalError:
+                    with_beats = n
+            extra += (with_beats * summary_mod.BEATS_CHARS + n * 200 + 2 * summary_mod.GOAL_CHARS + len(summary_block())
+                      + len(bar or ""))
         text = "x" * (n * 2_900 + 2_000 + (4_000 if ml is not None else 0) + extra)
-        sum_instr = summary_mod.instructions_v3(n) if v3 else summary_mod.instructions(n, mainline=ml is not None)
-        sum_bound = _bound(sum_instr, text, max_out=max_out)
-        sv = SUMMARY_VISIBLE + (SUMMARY_V3_EXTRA if v3 else 0)
-        sum_call = _call(0, "summary", sum_bound, max_out, est.ratio, sv + est.reasoning[0], sv + est.reasoning[1])
+        sum_instr = (summary_mod.instructions_v4(n) if v4 else summary_mod.instructions_v3(n) if v3
+                     else summary_mod.instructions(n, mainline=ml is not None))
+        s_max = BEATS_MAX_OUTPUT[provider] if v4 else max_out
+        sum_bound = _bound(sum_instr, text, max_out=s_max)
+        sv = SUMMARY_VISIBLE + (SUMMARY_V3_EXTRA if v3 else 0) + (SUMMARY_V4_EXTRA if v4 else 0)
+        sum_call = _call(0, "summary", sum_bound, s_max, est.ratio, sv + est.reasoning[0], sv + est.reasoning[1])
         if "summary" in products:
             rows["summary"].add(sum_call)
             rows["summary"].add(sum_call, (0.0, 0.5, 1.0))
         if "summary-audit" in products:
-            a_text = "x" * (n * 2_900 + 2_000 + 4_000 + n * 700 + extra + (n * 400 if v3 else 0))
-            a_instr = summary_audit_mod.instructions_v3(n) if v3 else summary_audit_mod.instructions(n)
+            a_text = "x" * (n * 2_900 + 2_000 + 4_000 + n * 700 + extra + (n * 400 if v3 else 0) + (n * 900 if v4 else 0))
+            a_instr = (summary_audit_mod.instructions_v4(n) if v4 else summary_audit_mod.instructions_v3(n) if v3
+                       else summary_audit_mod.instructions(n))
             a_bound = _bound(a_instr, a_text, max_out=a_max, effort=r3_effort, region=AUDIT_REGION)
-            av = AUDIT_VISIBLE * 2 + (AUDIT_V3_EXTRA if v3 else 0)
+            av = AUDIT_VISIBLE * 2 + (AUDIT_V3_EXTRA if v3 else 0) + (AUDIT_V4_EXTRA if v4 else 0)
             a_call = _call(0, "summary audit", a_bound, a_max, est.ratio, av + r3[0], av + r3[1])
-            fix_call = _call(0, "summary fix", _bound(sum_instr, text + "x" * (n * 700 + 3_000 + (n * 400 if v3 else 0)),
-                                                      max_out=max_out),
-                             max_out, est.ratio, sv + est.reasoning[0], sv + est.reasoning[1])
+            fix_call = _call(0, "summary fix", _bound(sum_instr, text + "x" * (n * 700 + 3_000 + (n * 400 if v3 else 0)
+                                                                         + (n * 900 if v4 else 0)), max_out=s_max),
+                             s_max, est.ratio, sv + est.reasoning[0], sv + est.reasoning[1])
             rows["summary audit"].add(a_call)
             for share in _round_shares(FLAG_RATE, r3_fix):
                 rows["summary audit"].add(fix_call, share)

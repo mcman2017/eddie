@@ -43,6 +43,9 @@ REMARK_HEADER = ("THE AUTHOR'S REMARK (orientation only. A 4-page note by the ar
 REMARK_ROLE = "the remark's milestone"  # the role of an anchor `with_remark` adds (never the chapter's own choice)
 REMARK_ANCHORS_MAX = 10  # anchors added to one bundle, at most (the crosswalk already keeps the strongest)
 REMARK_BYTES_MAX = 12_000  # their rendered size, at most; they may go past the profile's budget by this much
+JOINT_ROLE = "a joint of the argument"  # the role of a declaration `with_joints` adds (book v4)
+JOINT_BYTES_MAX = 14_000  # their rendered size in one bundle, at most
+JOINT_FULL_CHARS = 700  # a joint this short is given whole (its proof shows how it is applied); longer: its statement
 MAINLINE_DEFS = ("UpperTheory.EveryCharacter", "Formalism.Sz", "Formalism.HC.Level.Gm", "Formalism.HC.Level.FormB",
                  "Formalism.HC.Level.FormBAt", "Formalism.HC.HasWindows", "Formalism.HC.PChar.ZeroFreeAbove",
                  "Formalism.HC.ZeroFreeAll", "GlobalTheory.EX.HostExW")  # what a reader of the line must have in full
@@ -700,3 +703,61 @@ def with_remark(con: sqlite3.Connection, bundle: Bundle, entry: dict[str, Any] |
     if kept:
         notes.append(f"{len(kept)} anchors of the remark's milestones added ({added_bytes:,} bytes)")
     return replace(bundle, decls=out, remark=remark, notes=notes)
+
+
+def with_joints(con: sqlite3.Connection, bundle: Bundle, names: list[str], *, budget: int = JOINT_BYTES_MAX) -> Bundle:
+    """Book v4: the bundle plus the Lean of the declarations its weak links turn on (`weak_links.joints_for`), so
+    the writer and R3 can read, cite and narrate them. A short declaration is given whole, a long one as its
+    statement. A declaration of another chapter is imported (cited by its chapter). Names already in the bundle,
+    names the index does not have and joints past the byte budget are left out and noted.
+    `con` is the cone with the index as `idx`."""
+    from dataclasses import replace
+
+    if not names:
+        return bundle
+    reader = SourceReader(con)
+    prof = PROFILES[bundle.profile]
+    have = {d.name for d in bundle.decls}
+    decls = list(bundle.decls)
+    added: list[str] = []
+    missing: list[str] = []
+    dropped: list[str] = []
+    used = 0
+    for name in names:
+        if name in have:
+            continue
+        found = con.execute(
+            "SELECT d.id, p.flow_ord, p.title FROM idx.decls d LEFT JOIN decl_metrics m ON m.decl_id = d.id "
+            "LEFT JOIN pillars p ON p.id = m.pillar_id WHERE d.full_name = ? ORDER BY d.id LIMIT 1", (name,)).fetchone()
+        row = reader.row(int(found[0])) if found is not None else None
+        if found is None or row is None:
+            missing.append(name)
+            continue
+        text, cut = reader.text(row, cap=0, statement_only=True)
+        limit = prof.imported_cap if row["kind"] in DEF_KINDS else JOINT_FULL_CHARS
+        full, fcut = reader.text(row, cap=limit, statement_only=False)
+        if not fcut and len(full) <= limit:
+            text, cut = full, False
+        chapter = int(found[1]) + 1 if found[1] is not None else bundle.chapter
+        d = SourceDecl(label="L0", id=int(found[0]), name=name, kind=row["kind"], module=row["module"], path=row["path"],
+                       lines=(row["start_line"], row["end_line"]), chapter=chapter,
+                       chapter_title=found[2] if found[2] is not None else bundle.title, role=JOINT_ROLE,
+                       imported=chapter != bundle.chapter, text=text, truncated=cut, context=row["context"])
+        cost = len(_render_decl(d).encode("utf-8")) + 1
+        if used + cost > budget:
+            dropped.append(name)
+            continue
+        used += cost
+        decls.append(d)
+        have.add(name)
+        added.append(name)
+    decls.sort(key=lambda d: d.imported)  # stable: this chapter's own declarations first, as `render_source` reads them
+    out = [replace(d, label=f"L{i}") for i, d in enumerate(decls, start=1)]
+    notes = list(bundle.notes)
+    if added:
+        notes.append(f"{len(added)} joints added ({used:,} bytes)")
+    if missing:
+        notes.append("joints not in the index: " + ", ".join(missing))
+    if dropped:
+        notes.append("joints left out by the byte budget: " + ", ".join(dropped))
+    return replace(bundle, decls=out, notes=notes)

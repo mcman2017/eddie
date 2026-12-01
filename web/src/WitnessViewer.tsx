@@ -93,6 +93,25 @@ export function WitnessViewer({ witnesses, reviews, receipts, attempts }: {
   );
 }
 
+/** A figure drawn for one step of the 20-step summary, shown with the declaration it illustrates: R2 verified
+ *  the render and R3 checked its caption against the Lean statement. */
+export function StepFigure({ w, receipts }: {
+  w: NonNullable<DeclDetail["step_figures"]>[number];
+  receipts?: Record<string, Receipt>;
+}) {
+  return (
+    <div className="witness" data-testid="inspector-step-figure">
+      <Figure w={w} />
+      {w.caption && <p className="witness-caption">{w.caption}</p>}
+      <p className="witness-caption">
+        Drawn for step {w.for_step} of the proof in 20 steps.
+        {w.r3 ? ` R3 checked the caption against the Lean statement: ${w.r3.verdict.replace("_", " ")}.` : ""}
+      </p>
+      {w.call_id && <ReceiptLine receipt={receipts?.[w.call_id]} />}
+    </div>
+  );
+}
+
 function WitnessPair({ pair, reviews, receipts }: { pair: Pair; reviews: DeclDetail["reviews"]; receipts?: Record<string, Receipt> }) {
   const both = !!(pair.verified && pair.rejected);
   // a pair opens as before and after: the contrast between the two renders is the point

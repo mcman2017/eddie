@@ -34,6 +34,7 @@ from eddie.llm.body import build_body, canonical_bytes, sha256_hex
 from eddie.llm.errors import (
     ForbiddenParameterError,
     HardInputTokenLimitError,
+    LiveEmberDisabledError,
     TransportGuardError,
     UnboundedInputError,
     UpstreamError,
@@ -45,6 +46,17 @@ from eddie.llm.types import EddieRequest, EddieResponse, Usage
 
 MAX_ATTEMPTS = 3  # only 429s are retried, each on a fresh reservation
 MAX_BACKOFF_S = 60.0
+_LIVE_GATEWAYS = 0  # real-network Ember gateways this process has built
+
+
+def claim_live_process() -> None:
+    """One paid gateway per process. The batch cap is held per governor run, so a second gateway in the same
+    process would start a second run with a cap of its own."""
+    global _LIVE_GATEWAYS
+    if _LIVE_GATEWAYS:
+        raise LiveEmberDisabledError("this process already built a live Ember gateway: one process is one batch "
+                                     "(start a new process for the next one)")
+    _LIVE_GATEWAYS += 1
 
 
 class EddieLLMGateway:
@@ -69,6 +81,8 @@ class EddieLLMGateway:
 
             real_network = ember_transport is None
             check_live_flags(self.settings, real_network=real_network)  # before any file is touched
+            if real_network:
+                claim_live_process()  # before the governor registers a run
             self.governor = SpendGovernor(self.settings, billable=True)  # refuses if not initialized
             self.governor.assert_live_allowed(real_network=real_network)
             keys = KeyProvider(self.settings.key_file)  # pops META_API_KEY out of os.environ

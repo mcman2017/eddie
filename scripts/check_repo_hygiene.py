@@ -50,7 +50,9 @@ FORBIDDEN_GLOBS = (
     "*.webm",
 )
 FORBIDDEN_DIR_PREFIXES = ("data/", "exports/", ".lake/", ".venv/", "node_modules/")
-ALLOWED_EXCEPTIONS = {".env.example", "data/README.md"}
+# the one telemetry export the repository tracks: one row per billed call (ids, region, effort, tokens, cost),
+# no prompt text and no key; every other export, and a copy of it anywhere else, stays out
+ALLOWED_EXCEPTIONS = {".env.example", "data/README.md", "exports/eddie_ember_telemetry.json"}
 
 # Secret-looking content. Built from fragments so this file never matches itself.
 _PRIV = "PRIVATE" + " KEY"

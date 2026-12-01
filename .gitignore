@@ -41,9 +41,10 @@ prompt-*.md
 *.mkv
 *.webm
 
-# Telemetry exports (copied in deliberately at submission time, if ever)
-exports/
+# Telemetry exports: git tracks exactly one, the proof-of-usage file the README links
+exports/*
 eddie_ember_telemetry.json
+!exports/eddie_ember_telemetry.json
 
 # Python
 __pycache__/

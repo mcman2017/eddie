@@ -81,7 +81,35 @@ Rules:
 - Never mention counts of declarations or modules, percentages or other graph statistics, the software, any model or company."""
 
 
-def fingerprint(n: int, *, v3: bool = False) -> str:
+SUMMARY_AUDIT_V4 = "sa3"  # book v4: also each step's four beats and its "Hands to" line, and the overview's route
+_V3_STEP = "and whether the chapters on its \"Uses\" line are ones the material says it builds on;"
+_V4_STEP = ("its four beats (Setup, Key trick, Why it closes, Hands on): does each say only what the chapter's material and "
+            "its FOUR BEATS support, is the key trick the chapter's own idea and not an argument the summary supplies, does "
+            "\"Why it closes\" follow from results the material states with no link left to the reader, and is the key "
+            "formula the statement the beats are about; whether the chapters on its \"Uses\" line are ones the material "
+            "says it builds on, and the chapters on its \"Hands to\" line ones its HANDS TO list names;")
+_V3_OVERVIEW = "each claim about how the proof runs, against the main line and the chapters;"
+_V4_OVERVIEW = ("each claim about how the proof runs, against the main line and the chapters, and the route it states in the "
+                "order of the argument: every link must be one the main line states, credited to the right chapter;")
+
+
+def instructions_v4(n: int) -> str:
+    base = instructions_v3(n)
+    assert _V3_STEP in base and _V3_OVERVIEW in base
+    return base.replace(f"{MARKER} {SUMMARY_AUDIT_V3} · summary audit", f"{MARKER} {SUMMARY_AUDIT_V4} · summary audit") \
+        .replace(_V3_STEP, _V4_STEP).replace(_V3_OVERVIEW, _V4_OVERVIEW) \
+        .replace("the MAIN LINE, THE AUTHOR'S REMARK", "its four beats when it has them, the chapters that build on it, "
+                 "the MAIN LINE, THE AUTHOR'S REMARK") \
+        .replace(f"At most {MAX_WORDS + 200} words.", f"At most {MAX_WORDS + 300} words.")
+
+
+def prompt_version(*, v3: bool = False, v4: bool = False) -> str:
+    return SUMMARY_AUDIT_V4 if v4 else SUMMARY_AUDIT_V3 if v3 else SUMMARY_AUDIT_VERSION
+
+
+def fingerprint(n: int, *, v3: bool = False, v4: bool = False) -> str:
+    if v4:
+        return hashlib.sha256(f"{SUMMARY_AUDIT_V4}\0{instructions_v4(n)}".encode()).hexdigest()[:10]
     if v3:
         return hashlib.sha256(f"{SUMMARY_AUDIT_V3}\0{instructions_v3(n)}".encode()).hexdigest()[:10]
     return hashlib.sha256(f"{SUMMARY_AUDIT_VERSION}\0{instructions(n)}".encode()).hexdigest()[:10]

@@ -19,7 +19,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from eddie.config import CONTEXT_WINDOW_TOKENS, EMBER_MODEL, NANO_PER_USD, Settings
+from eddie.config import (
+    CONTEXT_WINDOW_TOKENS,
+    EMBER_MODEL,
+    NANO_PER_USD,
+    Settings,
+    process_cap_nano,
+)
 from eddie.llm import pricing
 from eddie.llm.errors import (
     KillSwitchError,
@@ -138,7 +144,7 @@ class SpendGovernor:
         self.ledger = ledger
         self.run_id = uuid.uuid4().hex
         self.caps = caps_from_settings(settings)
-        self.ledger.register_run(self.run_id, settings.run_cap_nano)
+        self.ledger.register_run(self.run_id, self.caps.run_nano)  # the cap this process is really held to
 
     # --- live guards ------------------------------------------------------------------------------
 
@@ -325,7 +331,7 @@ def caps_from_settings(settings: Settings) -> Caps:
     return Caps(
         lifetime_nano=settings.lifetime_cap_nano,
         daily_nano=settings.daily_cap_nano,
-        run_nano=settings.run_cap_nano,
+        run_nano=process_cap_nano(settings),  # never above the batch cap, whatever the run cap says
         max_concurrency=settings.max_concurrency,
     )
 
@@ -365,6 +371,7 @@ def build_status(ledger: Ledger, caps: Caps, settings: Settings) -> dict[str, An
         "daily_cap_usd": _usd(caps.daily_nano),
         "daily_committed_usd": _usd(totals["daily_committed_nano"]),
         "run_cap_usd": _usd(caps.run_nano),
+        "batch_cap_usd": _usd(settings.batch_cap_nano),
         "shadow_usd": _usd(totals["shadow_nano"]),
         "calls_by_state": totals["calls_by_state"],
         "anomalous_calls": totals["anomalous_calls"],

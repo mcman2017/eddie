@@ -56,19 +56,35 @@ INSTRUCTIONS_V3 = INSTRUCTIONS.replace(f"{MARKER} {AUDIT_VERSION} · audit", f"{
     "- whether an implication is presented as an equivalence,", REMARK_RULE + "\n- whether an implication is presented as an equivalence,")
 
 
-def instructions(*, remark: bool = False) -> str:
-    return INSTRUCTIONS_V3 if remark else INSTRUCTIONS
+AUDIT_V4 = "ra3"  # book v4: the book-v3 audit, plus the four beats of the Goal section and the joints
+BEATS_RULE = """- the four beats in the Goal section (Setup, Key trick, Why it closes, Hands on): each must be something the source shows. The key trick must be a step the Lean takes, carried by the declaration it tags; "why it closes" must follow from results the chapter states, with no link left to the reader; "hands on" must name chapters the CHAPTER CONTEXT lists as building on this one. The four classical proofs after the chapter show how tight a beat should be (they are a bar for rigour only, never content to check against). Flag a beat that claims more than the source shows, or that leaves its conclusion unsupported, as a step bullet, for example "- Step Key trick needs_fix: …";
+- every sentence that explains a declaration marked "a joint of the argument" in the source: it must say what that declaration's Lean statement says, and no more;"""
+INSTRUCTIONS_V4 = INSTRUCTIONS_V3.replace(f"{MARKER} {AUDIT_V3} · audit", f"{MARKER} {AUDIT_V4} · audit").replace(
+    "- whether an implication is presented as an equivalence,", BEATS_RULE + "\n- whether an implication is presented as an equivalence,")
+assert BEATS_RULE in INSTRUCTIONS_V4 and INSTRUCTIONS_V4.startswith(f"{MARKER} {AUDIT_V4}")
 
 
-def fingerprint(*, remark: bool = False) -> str:
+def instructions(*, remark: bool = False, beats: bool = False) -> str:
+    return INSTRUCTIONS_V4 if beats else INSTRUCTIONS_V3 if remark else INSTRUCTIONS
+
+
+def prompt_version(*, remark: bool = False, beats: bool = False) -> str:
+    return AUDIT_V4 if beats else AUDIT_V3 if remark else AUDIT_VERSION
+
+
+def fingerprint(*, remark: bool = False, beats: bool = False) -> str:
+    if beats:
+        return hashlib.sha256(f"{AUDIT_V4}\0{INSTRUCTIONS_V4}".encode()).hexdigest()[:10]
     if remark:
         return hashlib.sha256(f"{AUDIT_V3}\0{INSTRUCTIONS_V3}".encode()).hexdigest()[:10]
     return hashlib.sha256(f"{AUDIT_VERSION}\0{INSTRUCTIONS}".encode()).hexdigest()[:10]
 
 
-def audit_input(bundle: Bundle, *, version: int, headline: str | None, proof_md: str) -> str:
+def audit_input(bundle: Bundle, *, version: int, headline: str | None, proof_md: str, bar: str | None = None) -> str:
+    """`bar` (book v4): the four classical proofs, after the chapter, as the bar for how tight a beat should be."""
+    tail = f"\n\n{bar}" if bar else ""
     return (f"{chapter_line(bundle)}\n\n{bundle.render()}\n\nCHAPTER TO AUDIT (version {version})\n"
-            f"HEADLINE: {headline or '(none)'}\n\n{proof_md}\n\nWrite the audit now.")
+            f"HEADLINE: {headline or '(none)'}\n\n{proof_md}{tail}\n\nWrite the audit now.")
 
 
 @dataclass

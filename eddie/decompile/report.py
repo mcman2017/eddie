@@ -186,6 +186,8 @@ def summary_report(db: Path) -> str | None:
         if st.get("key_tex"):
             lines += ["$$", st["key_tex"], "$$", "", f"*Key formula: `{st.get('key_ref') or '(untagged)'}`*", ""]
         lines += [st["text_md"], "", f"*Uses: {uses}*", ""]
+        if "hands" in st:  # book v4
+            lines += [f"*Hands to: {', '.join(f'Chapter {u}' for u in st['hands']) or 'none'}*", ""]
     if v3:
         lines += ["## What the archive formalizes along the way", "", shown.get("horizon_md") or "", ""]
     lines += ["## Where the reduction leads", "", shown["outlook_md"], ""]
