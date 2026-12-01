@@ -432,6 +432,23 @@ pre {
   color: var(--ink-3);
 }
 
+/* what the ring around a part means: said in words, beside a small ring */
+.legend-ring {
+  max-width: 104ch;
+  color: var(--ink-2);
+}
+
+.ring-chip {
+  display: inline-block;
+  width: 9px;
+  height: 9px;
+  margin-right: 7px;
+  border: 3px solid var(--ink);
+  border-left-color: rgba(24, 24, 27, 0.13);
+  border-radius: 50%;
+  vertical-align: -3px;
+}
+
 .map-hint {
   position: absolute;
   top: 62px;
@@ -2208,6 +2225,8 @@ span.lean-ref {
   display: block;
   width: 166px;
   height: auto;
+  /* every step figure is 1280x760: hold its box before the lazy image arrives, so the chips below never jump */
+  aspect-ratio: auto 32 / 19;
   border-radius: 4px;
 }
 
@@ -2306,6 +2325,21 @@ span.lean-ref {
 .step-key {
   margin: 0 0 8px;
   overflow-x: auto;
+}
+
+/* book v4: a step in four beats, each a small label over its sentence */
+.step-beats {
+  display: grid;
+  gap: 7px;
+  margin: 0;
+}
+
+.step-beat dd {
+  margin: 1px 0 0;
+}
+
+.step-beat dd p {
+  margin: 0;
 }
 
 .step-key p {

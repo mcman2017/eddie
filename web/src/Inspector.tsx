@@ -2,7 +2,7 @@ import { useEffect, useState, type ReactNode } from "react";
 import { api, type DeclDetail, type Neighbors } from "./api";
 import { AudioWitness } from "./AudioWitness";
 import { StatusChip } from "./StatusMark";
-import { ReceiptLine, WitnessViewer } from "./WitnessViewer";
+import { ReceiptLine, StepFigure, WitnessViewer } from "./WitnessViewer";
 
 const SEED_PREFIX = "SEED: not an Ember translation.";
 const unseed = (text: string) => (text.startsWith(SEED_PREFIX) ? text.slice(SEED_PREFIX.length).trimStart() : text);
@@ -77,6 +77,7 @@ export function Inspector({ declId, onSelect }: { declId: number | null; onSelec
   const audio = d.witnesses.filter((w) => w.kind === "audio");
   const spectrograms = d.witnesses.filter((w) => w.kind === "spectrogram");
   const visuals = d.witnesses.filter((w) => w.kind === "plot" || w.kind === "animation");
+  const stepFigures = d.step_figures ?? [];
   const lines =
     d.citation.start_line === d.citation.end_line
       ? `line ${d.citation.start_line}`
@@ -179,6 +180,14 @@ export function Inspector({ declId, onSelect }: { declId: number | null; onSelec
       {visuals.length > 0 && (
         <Section title="What it looks like">
           <WitnessViewer witnesses={visuals} reviews={d.reviews} receipts={d.receipts} attempts={d.attempts} />
+        </Section>
+      )}
+
+      {stepFigures.length > 0 && (
+        <Section title={visuals.length > 0 ? "Drawn for the 20-step summary" : "What it looks like"}>
+          {stepFigures.map((f) => (
+            <StepFigure key={f.id} w={f} receipts={d.receipts} />
+          ))}
         </Section>
       )}
 

@@ -151,6 +151,9 @@ function StepCard({ s, current, refs, onChapter, onSelectDecl, onJump, onHover, 
   onFigure: (f: NonNullable<SummaryStep["figure"]>) => void;
 }) {
   const strong = (s.remark ?? []).filter((m) => m.status === "exact" || m.status === "named");
+  // book v4: the step told in four beats; a step without them shows its text as before
+  const beats = ([["Setup", s.setup_md], ["Key trick", s.trick_md], ["Why it closes", s.closes_md],
+    ["Hands on", s.hands_md]] as [string, string | null | undefined][]).filter((b): b is [string, string] => !!b[1]);
   const related = (s.remark ?? []).filter((m) => m.status === "related");
   return (
     <li className={`step-card tier-${s.tier}${current ? " step-current" : ""}`} data-testid="summary-step" data-step={s.step}
@@ -177,7 +180,18 @@ function StepCard({ s, current, refs, onChapter, onSelectDecl, onJump, onHover, 
                 onSelectDecl={onSelectDecl} />
             </div>
           )}
-          {s.text_md ? (
+          {beats.length > 0 ? (
+            <dl className="step-beats" data-testid="step-beats">
+              {beats.map(([label, md]) => (
+                <div className="step-beat" key={label}>
+                  <dt className="step-label">{label}</dt>
+                  <dd>
+                    <MathProse text={md} refs={refs} onSelectDecl={onSelectDecl} />
+                  </dd>
+                </div>
+              ))}
+            </dl>
+          ) : s.text_md ? (
             <MathProse text={s.text_md} refs={refs} onSelectDecl={onSelectDecl} />
           ) : s.headline ? (
             <p className="step-headline">{s.headline.includes("$") ? <InlineMath text={s.headline} /> : s.headline}</p>
@@ -213,6 +227,17 @@ function StepCard({ s, current, refs, onChapter, onSelectDecl, onJump, onHover, 
             Uses
             {s.uses.map((u) => (
               <button key={u.chapter} type="button" className="chip chip-step" data-testid="summary-uses"
+                onClick={() => onJump(u.chapter)} title={`Go to step ${u.chapter}`}>
+                {u.chapter}
+              </button>
+            ))}
+          </span>
+        )}
+        {(s.hands ?? []).length > 0 && (
+          <span className="step-uses">
+            Hands to
+            {(s.hands ?? []).map((u) => (
+              <button key={u.chapter} type="button" className="chip chip-step" data-testid="summary-hands"
                 onClick={() => onJump(u.chapter)} title={`Go to step ${u.chapter}`}>
                 {u.chapter}
               </button>

@@ -256,6 +256,15 @@ async function main() {
     else await ready();
     await sleep(name === "09-wheel" ? 900 : 150);
     await shot(name);
+    if (name === "09-wheel") {
+      // the ring is the share of a part's chokepoint theorems Ember has read, and the legend says so with the counts
+      const root = await evaluate("fetch('/api/map/node/0').then(r => r.json()).then(d => d.node)");
+      const ring = await evaluate("document.querySelector('[data-testid=legend-ring]')?.textContent ?? ''");
+      const said = /Read so far: ([\d,]+) of ([\d,]+)/.exec(ring);
+      check(/chokepoint theorems/.test(ring) && /100 or more declarations depend on/.test(ring), "the wheel's legend says what a ring measures");
+      check(!!said && Number(said[1].replaceAll(",", "")) === root.choke_read && Number(said[2].replaceAll(",", "")) === root.choke,
+        `the legend's ring count is the API's (${root.choke_read} of ${root.choke} chokepoint theorems read)`);
+    }
   }
   // half-way through the morph: both sets of phase lines are on screen, cross-faded
   await open("freeze=12.5&cam=dive");
@@ -655,6 +664,41 @@ async function main() {
       await open(`view=summary&chapter=${bare.slug}&guide=human`);
       await until("!!document.querySelector('[data-testid=human-proof]')", "the human proof of a chapter without milestones");
       check(await evaluate("!document.querySelector('[data-testid=remark-strip]')"), `chapter ${bare.chapter} carries no milestone and shows no empty strip`);
+    }
+  }
+  // 6b-4) book v4: each step in four beats (setup, key trick, why it closes, hands on) and the chapters it hands to
+  if (sum.beats) {
+    await open("view=summary");
+    await until(`document.querySelectorAll('[data-testid=summary-step]').length === ${sum.steps.length}`, "the summary's steps (v4)");
+    const withBeats = sum.steps.filter((s) => s.setup_md && s.trick_md && s.closes_md && s.hands_md).length;
+    await until(`document.querySelectorAll('[data-testid=step-beats]').length === ${withBeats}`, "every step's four beats");
+    const v4 = await evaluate("({ cards: document.querySelectorAll('[data-testid=step-beats]').length, beats: document.querySelectorAll('[data-testid=step-beats] .step-beat').length, labels: [...new Set([...document.querySelectorAll('[data-testid=step-beats] .step-label')].map((e) => e.textContent))], errors: document.querySelectorAll('[data-testid=step-beats] .katex-error').length, hands: document.querySelectorAll('[data-testid=summary-hands]').length })");
+    check(withBeats === sum.steps.length && v4.cards === withBeats && v4.beats === 4 * withBeats, `v4: all ${v4.cards} steps are told in four beats`);
+    check(v4.labels.join("|") === "Setup|Key trick|Why it closes|Hands on" && v4.errors === 0, "v4: the beats are Setup, Key trick, Why it closes, Hands on, with no KaTeX error");
+    const handed = sum.steps.reduce((n, s) => n + (s.hands ?? []).length, 0);
+    check(v4.hands === handed && handed > 0, `v4: ${v4.hands} 'Hands to' chips, one for each chapter a step hands to`);
+    const giver = sum.steps.find((s) => (s.hands ?? []).length > 0);
+    if (giver) {
+      await evaluate(`document.querySelector('[data-testid=summary-step][data-step="${giver.step}"]').scrollIntoView({ block: 'center' })`);
+      await sleep(150);
+      check(await click(`[data-testid=summary-step][data-step="${giver.step}"] [data-testid=summary-hands]`), `clicked a 'Hands to' chip of step ${giver.step}`);
+      await until(`document.querySelector('[data-testid=summary-step][data-step="${giver.hands[0].chapter}"]')?.classList.contains('step-flash')`, "the step it hands to to be shown");
+      await evaluate(`document.querySelector('[data-testid=summary-step][data-step="${giver.step}"]').scrollIntoView({ block: 'start' })`);
+      await sleep(200);
+      await shot("24d-summary-beats");
+    }
+  }
+  // 6b-5) the Inspector shows a figure drawn for a summary step, for its own declaration, and says what it was drawn for
+  {
+    const drawn = sum.steps.find((s) => s.figure?.for_step && sum.refs?.[s.figure.decl_full_name]?.decl_id != null);
+    if (drawn) {
+      const id = sum.refs[drawn.figure.decl_full_name].decl_id;
+      await open(`view=summary&decl=${id}`);
+      await until("!!document.querySelector('[data-testid=inspector-step-figure]')", "the Inspector's step figure");
+      const fig = await evaluate("(() => { const e = document.querySelector('[data-testid=inspector-step-figure]'); const img = e.querySelector('img'); return { text: e.textContent, img: !!img }; })()");
+      check(fig.img && fig.text.includes(`Drawn for step ${drawn.step} of the proof in 20 steps`), `the Inspector shows the figure drawn for step ${drawn.step}, for its own declaration, and says so`);
+      check(await evaluate("!!document.querySelector('[data-testid=r3-audit]')"), "that declaration opens to R3's audited explanation, not a bare signature");
+      await shot("24e-inspector-step-figure");
     }
   }
   const remarkLine = await evaluate("fetch('/api/summary/figures').then(r => r.json()).then(d => (d.remark && d.remark.text) || '')");
