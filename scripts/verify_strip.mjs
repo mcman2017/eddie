@@ -126,6 +126,20 @@ async function main() {
     }
     return true;
   };
+  // Waits until an element stops moving: lazy figures and formulas above it can still be arriving, and a click is
+  // sent to where the element was when its box was read.
+  const still = async (selector, ms = 6000) => {
+    const read = () => evaluate(`(() => { const r = document.querySelector(${JSON.stringify(selector)})?.getBoundingClientRect(); return r ? [Math.round(r.left), Math.round(r.top)] : null; })()`);
+    const t0 = Date.now();
+    let last = await read();
+    while (Date.now() - t0 < ms) {
+      await sleep(180);
+      const now = await read();
+      if (last && now && last[0] === now[0] && last[1] === now[1]) return true;
+      last = now;
+    }
+    return false;
+  };
   // Stamps the next click on Play inside the page: when it landed, the first frame after it, and how many
   // frames ran before the tour's clock first stepped. Software GL here can stall every frame (or the whole
   // page) for a second after a click, so the tour is judged against frames, never against wall time alone.
@@ -672,17 +686,18 @@ async function main() {
     await until(`document.querySelectorAll('[data-testid=summary-step]').length === ${sum.steps.length}`, "the summary's steps (v4)");
     const withBeats = sum.steps.filter((s) => s.setup_md && s.trick_md && s.closes_md && s.hands_md).length;
     await until(`document.querySelectorAll('[data-testid=step-beats]').length === ${withBeats}`, "every step's four beats");
-    const v4 = await evaluate("({ cards: document.querySelectorAll('[data-testid=step-beats]').length, beats: document.querySelectorAll('[data-testid=step-beats] .step-beat').length, labels: [...new Set([...document.querySelectorAll('[data-testid=step-beats] .step-label')].map((e) => e.textContent))], errors: document.querySelectorAll('[data-testid=step-beats] .katex-error').length, hands: document.querySelectorAll('[data-testid=summary-hands]').length })");
+    const v4 = await evaluate("({ cards: document.querySelectorAll('[data-testid=step-beats]').length, beats: document.querySelectorAll('[data-testid=step-beats] .step-beat').length, labels: [...new Set([...document.querySelectorAll('[data-testid=step-beats] .step-label')].map((e) => e.textContent))], errors: document.querySelectorAll('[data-testid=step-beats] .katex-error').length, hands: document.querySelectorAll('[data-testid=summary-hands]').length, more: [...document.querySelectorAll('[data-testid=summary-hands-more]')].reduce((n, e) => n + Number(e.dataset.count), 0) })");
     check(withBeats === sum.steps.length && v4.cards === withBeats && v4.beats === 4 * withBeats, `v4: all ${v4.cards} steps are told in four beats`);
     check(v4.labels.join("|") === "Setup|Key trick|Why it closes|Hands on" && v4.errors === 0, "v4: the beats are Setup, Key trick, Why it closes, Hands on, with no KaTeX error");
     const handed = sum.steps.reduce((n, s) => n + (s.hands ?? []).length, 0);
-    check(v4.hands === handed && handed > 0, `v4: ${v4.hands} 'Hands to' chips, one for each chapter a step hands to`);
+    check(v4.hands + v4.more === handed && v4.hands > 0, `v4: ${v4.hands} 'Hands to' chips shown and ${v4.more} behind a +n chip, one for each chapter a step hands to`);
     const giver = sum.steps.find((s) => (s.hands ?? []).length > 0);
     if (giver) {
       await evaluate(`document.querySelector('[data-testid=summary-step][data-step="${giver.step}"]').scrollIntoView({ block: 'center' })`);
-      await sleep(150);
+      await still(`[data-testid=summary-step][data-step="${giver.step}"] [data-testid=summary-hands]`);
       check(await click(`[data-testid=summary-step][data-step="${giver.step}"] [data-testid=summary-hands]`), `clicked a 'Hands to' chip of step ${giver.step}`);
-      await until(`document.querySelector('[data-testid=summary-step][data-step="${giver.hands[0].chapter}"]')?.classList.contains('step-flash')`, "the step it hands to to be shown");
+      const target = await evaluate(`Number(document.querySelector('[data-testid=summary-step][data-step="${giver.step}"] [data-testid=summary-hands]').textContent)`);
+      await until(`document.querySelector('[data-testid=summary-step][data-step="${target}"]')?.classList.contains('step-flash')`, "the step it hands to to be shown");
       await evaluate(`document.querySelector('[data-testid=summary-step][data-step="${giver.step}"]').scrollIntoView({ block: 'start' })`);
       await sleep(200);
       await shot("24d-summary-beats");
@@ -708,7 +723,7 @@ async function main() {
   const uses = sum.steps.find((s) => s.uses.length > 0);
   if (uses) {
     await evaluate(`document.querySelector('[data-testid=summary-step][data-step="${uses.step}"]').scrollIntoView({ block: 'center' })`);
-    await sleep(150);
+    await still(`[data-testid=summary-step][data-step="${uses.step}"] [data-testid=summary-uses]`);
     check(await click(`[data-testid=summary-step][data-step="${uses.step}"] [data-testid=summary-uses]`), `clicked a 'Uses' chip of step ${uses.step}`);
     await until(`document.querySelector('[data-testid=summary-step][data-step="${uses.uses[0].chapter}"]')?.classList.contains('step-flash')`, "the used step to be shown");
   }
