@@ -737,7 +737,18 @@ def forecast_products(settings: Settings, *, provider: str, chapters: tuple[int,
         if v4:  # each chapter's four beats and its HANDS TO line, a longer look at the main line, the weak links, the bar
             from eddie.decompile.weak_links import summary_block
 
-            extra += n * (summary_mod.BEATS_CHARS + 200) + 2 * summary_mod.GOAL_CHARS + len(summary_block()) + len(bar or "")
+            # only a chapter with a book-v4 revision can carry beats: the ones the database has, and the ones this
+            # run revises (every chapter, when there is no database to ask)
+            with_beats = n
+            if shown_con is not None:
+                try:
+                    have = {r[0] for r in shown_con.execute(
+                        "SELECT DISTINCT chapter FROM proof_chapters WHERE chapter > 0 AND stats LIKE '%\"v4\"%'")}
+                    with_beats = len(have | (wanted if "chapters" in products else set()))
+                except sqlite3.OperationalError:
+                    with_beats = n
+            extra += (with_beats * summary_mod.BEATS_CHARS + n * 200 + 2 * summary_mod.GOAL_CHARS + len(summary_block())
+                      + len(bar or ""))
         text = "x" * (n * 2_900 + 2_000 + (4_000 if ml is not None else 0) + extra)
         sum_instr = (summary_mod.instructions_v4(n) if v4 else summary_mod.instructions_v3(n) if v3
                      else summary_mod.instructions(n, mainline=ml is not None))
