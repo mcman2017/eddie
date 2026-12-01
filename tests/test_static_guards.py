@@ -82,7 +82,8 @@ def _hygiene_module():
     "path",
     ["src/Main.lean", "data/raw/parts/lean.tar.gz.part01", "ledger.sqlite", "x.sqlite-wal", ".env",
      "initial-prompt.md", "prompt-1.md", "prompt-2.md", ".hygiene-blocklist", "CLAUDE.local.md",
-     "exports/eddie_ember_telemetry.json", "data/index/x", "data/media/eddie_demo.mp4", "web/public/film.mp4",
+     "exports/other_export.json", "eddie_ember_telemetry.json", "docs/eddie_ember_telemetry.json", "data/index/x",
+     "data/media/eddie_demo.mp4", "web/public/film.mp4",
      "web/public/clip.webm"],
 )
 def test_hygiene_check_flags_forbidden_paths(path):
@@ -93,6 +94,7 @@ def test_hygiene_check_allows_examples():
     mod = _hygiene_module()
     assert mod.path_violations(".env.example") == []
     assert mod.path_violations("data/README.md") == []
+    assert mod.path_violations("exports/eddie_ember_telemetry.json") == []  # the proof of usage the README links
     assert mod.path_violations("eddie/llm/ledger.py") == []
 
 
