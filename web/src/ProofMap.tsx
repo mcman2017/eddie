@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type KeyboardEvent, type PointerEvent } from "react";
 import { api, type MapPage, type Overview } from "./api";
-import { MapEngine, type VNode } from "./mapEngine";
+import { MapEngine, ringSweep, ringText, type VNode } from "./mapEngine";
 import { StatusMark } from "./StatusMark";
 import { STATUS_LABEL, actName, type Status } from "./theme";
 
@@ -83,6 +83,10 @@ export function ProofMap({ overview, selected, reveal, initialNode, onSelect }: 
         const node = engine.pick(x, y);
         return node ? { kind: node.kind, label: node.label } : null;
       },
+      // the numbers drawn on rings in the last frame, and the rule that writes them
+      rings: () => engine.ringBadges(),
+      ringText,
+      ringSweep,
     };
   }, [ready]);
 
@@ -285,7 +289,8 @@ export function ProofMap({ overview, selected, reveal, initialNode, onSelect }: 
           <p className="legend-note legend-ring" data-testid="legend-ring">
             <i className="ring-chip" aria-hidden="true" />
             Ring: the share of a part's chokepoint theorems Ember has read (theorems that 100 or more declarations
-            depend on). Read so far: {(root?.choke_read ?? 0).toLocaleString()} of {(root?.choke ?? 0).toLocaleString()}.
+            depend on). It runs clockwise from the top, and the number at its top is that share. Read so far:{" "}
+            {(root?.choke_read ?? 0).toLocaleString()} of {(root?.choke ?? 0).toLocaleString()}.
           </p>
         )}
         <p className="legend-note">
@@ -321,9 +326,10 @@ function Tooltip({ node, x, y, flipX, flipY }: { node: VNode; x: number; y: numb
     if (node.context) lines.push(node.context);
     lines.push(`${node.decls.toLocaleString()} declarations, ${node.live.toLocaleString()} live`);
     if (node.choke) {
-      const pct = Math.floor((100 * node.chokeRead) / node.choke);
       lines.push(`Ring: Ember has read ${node.chokeRead.toLocaleString()} of ${node.choke.toLocaleString()} chokepoint ` +
-        `theorems (${pct}%)`);
+        `theorems (${ringText(node.chokeRead, node.choke)})`);
+    } else if (node.live) {
+      lines.push("No chokepoint theorems here, so no ring");
     }
     const read = node.verified + node.triaged;
     if (read) lines.push(`${read.toLocaleString()} of ${node.live.toLocaleString()} live declarations read directly`);

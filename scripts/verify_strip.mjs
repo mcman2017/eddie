@@ -282,6 +282,37 @@ async function main() {
       check(/chokepoint theorems/.test(ring) && /100 or more declarations depend on/.test(ring), "the wheel's legend says what a ring measures");
       check(!!said && Number(said[1].replaceAll(",", "")) === root.choke_read && Number(said[2].replaceAll(",", "")) === root.choke,
         `the legend's ring count is the API's (${root.choke_read} of ${root.choke} chokepoint theorems read)`);
+      // each ring states its share as a number, inside its circle at the top; the arc runs that share from noon
+      const shareText = (read, total) => (read >= total ? "100%" : read <= 0 ? "0%" : Math.floor((100 * read) / total) < 1 ? "<1%" : `${Math.floor((100 * read) / total)}%`);
+      const wheel = await evaluate("fetch('/api/map/node/0').then(r => r.json())");
+      const ringed = wheel.children.filter((c) => c.choke > 0 && c.live > 0);
+      await until(`window.__eddieMap.rings().length >= ${ringed.length}`, "the rings' numbers");
+      const rings = await evaluate("window.__eddieMap.rings()");
+      const drawn = new Map(rings.map((r) => [r.label, r]));
+      const wrong = ringed.filter((c) => drawn.get(c.label)?.text !== shareText(c.choke_read, c.choke));
+      check(ringed.length > 0 && wrong.length === 0, `each of the ${ringed.length} circles with a ring shows its share as a number (${[...new Set(rings.map((r) => r.text))].join(", ")})`);
+      check(rings.every((r) => Math.abs(r.x - r.cx) < 1 && r.y > r.cy - r.r && r.y < r.cy), "each number sits inside its circle, at the top");
+      const rule = await evaluate("[[4, 5], [199, 200], [1, 500], [0, 7], [5, 5], [0, 0]].map(([a, b]) => window.__eddieMap.ringText(a, b))");
+      check(JSON.stringify(rule) === JSON.stringify(["80%", "99%", "<1%", "0%", "100%", null]), `a ring's number is its share rounded down, and 100% only when all is read (${rule.join(", ")})`);
+      const sweeps = await evaluate("[[4, 5], [5, 5], [0, 7], [199, 200], [1, 500]].map(([a, b]) => window.__eddieMap.ringSweep(a, b, 100))");
+      check(Math.abs(sweeps[0] - 0.8 * 2 * Math.PI) < 1e-9 && sweeps[1] === 2 * Math.PI && sweeps[2] === 0 && sweeps[3] < 2 * Math.PI && sweeps[4] > 0,
+        "a ring's arc runs its share of the circle from noon: 80% is four fifths, only a full share closes it, any share shows");
+      // and so on down: a circle you have entered keeps its number under its title, and its parts show their own
+      let inside = wheel.children.filter((c) => c.live > 0).sort((a, b) => b.live - a.live)[0];
+      for (const [shotName, what] of [["09b-wheel-chapter", "a chapter"], ["09c-wheel-directory", "a directory"]]) {
+        if (!inside) break;
+        await open(`view=wheel&node=${inside.id}`);
+        await until("!!window.__eddieMap && window.__eddieMap.rings().some((r) => r.entered) && window.__eddieMap.rings().some((r) => !r.entered)", `the wheel opened on ${what}`);
+        await sleep(600);
+        const deep = await evaluate("window.__eddieMap.rings()");
+        const kids = (await evaluate(`fetch('/api/map/node/${inside.id}').then(r => r.json())`)).children;
+        check(deep.some((r) => r.entered && r.label === inside.label && r.text === shareText(inside.choke_read, inside.choke)),
+          `opened on ${what}: the circle you entered keeps its number (${shareText(inside.choke_read, inside.choke)}) under its title`);
+        check(deep.filter((r) => !r.entered).length > 0 && deep.every((r) => r.total > 0 && r.text === shareText(r.read, r.total)),
+          `opened on ${what}: ${deep.filter((r) => !r.entered).length} of its parts show their own share, and none without a ring shows a number`);
+        await shot(shotName);
+        inside = kids.filter((c) => c.kind !== "module" && c.live > 0 && c.choke > 0).sort((a, b) => b.live - a.live)[0];
+      }
     }
   }
   // half-way through the morph: both sets of phase lines are on screen, cross-faded

@@ -123,6 +123,41 @@ function fromChild(c: MapChild, parent: VNode, pillars: Map<number, PillarSummar
 
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
 
+const RING_NUMBER_PX = 20; // a circle this large on screen shows its ring's number
+
+/**
+ * The number on a ring: the share of a part's chokepoint theorems that Ember has read, rounded down. "100%" only
+ * when every one is read, "<1%" for a share above zero and under one percent, and nothing for a part that holds no
+ * chokepoint theorem (it has no ring).
+ */
+export function ringText(read: number, total: number): string | null {
+  if (!(total > 0)) return null;
+  if (read >= total) return "100%";
+  if (read <= 0) return "0%";
+  const pct = Math.floor((100 * read) / total);
+  return pct < 1 ? "<1%" : `${pct}%`;
+}
+
+/**
+ * How far a ring's arc runs, clockwise from noon, in radians: the share of the circle. Any share above zero keeps
+ * five pixels of arc, and any share short of the whole keeps a five-pixel gap, so "99%" never closes the ring.
+ */
+export function ringSweep(read: number, total: number, radius: number): number {
+  if (!(total > 0) || read <= 0) return 0;
+  if (read >= total) return 2 * Math.PI;
+  const least = 5 / Math.max(radius, 1);
+  return clamp((2 * Math.PI * read) / total, least, 2 * Math.PI - least);
+}
+
+/** A ring's number as it was drawn in the last frame (painted after the circles, and read by the headless checks). */
+interface RingBadge {
+  node: VNode;
+  text: string;
+  x: number;
+  y: number;
+  size: number;
+}
+
 export class MapEngine {
   readonly root: VNode;
   frame: Frame = { x: 0, y: 0, scale: 1 };
@@ -149,6 +184,7 @@ export class MapEngine {
   private readonly reduceMotion: boolean;
   private disposed = false;
   private fadeNow = 1;
+  private badges: RingBadge[] = [];
 
   constructor(
     private readonly canvas: HTMLCanvasElement,
@@ -477,8 +513,19 @@ export class MapEngine {
     const fade = this.spineFade();
     this.fadeNow = fade;
     if (fade > 0) this.drawSpineEdges(fade);
+    this.badges = [];
     this.drawNode(this.root);
+    this.drawBadges(); // after every circle, so no neighbour or child covers a ring's number
     if (fade > 0) this.drawRingLabels(fade);
+  }
+
+  /** The numbers drawn on rings in the last frame, with the circle each belongs to (read-only, for the checks). */
+  ringBadges(): { label: string; kind: NodeKind; text: string; x: number; y: number; cx: number; cy: number; r: number;
+                  read: number; total: number; entered: boolean }[] {
+    return this.badges.map((b) => ({
+      label: b.node.label, kind: b.node.kind, text: b.text, x: b.x, y: b.y, cx: b.node.sx, cy: b.node.sy, r: b.node.sr,
+      read: b.node.chokeRead, total: b.node.choke, entered: b.node.expandedAt === this.frameNo,
+    }));
   }
 
   private spineFade(): number {
@@ -562,21 +609,30 @@ export class MapEngine {
         // all live declarations would be under one percent everywhere but the summit, so it is left to the tooltip.
         const lw = clamp(sr * 0.07, 2, 5);
         const rr = sr + lw / 2 + 2;
-        const share = Math.min(1, node.chokeRead / node.choke);
         ctx.beginPath();
         ctx.arc(sx, sy, rr, 0, 2 * Math.PI);
         ctx.strokeStyle = hexAlpha(COLORS.ink, 0.13);
         ctx.lineWidth = lw;
         ctx.stroke();
-        if (share > 0) {
+        // the arc starts at noon and runs clockwise by the share
+        const sweep = ringSweep(node.chokeRead, node.choke, rr);
+        if (sweep > 0) {
           const a0 = -Math.PI / 2;
-          // a non-zero share is always visible: at least five pixels of arc
-          const sweep = share >= 1 ? 2 * Math.PI : Math.max(2 * Math.PI * share, 5 / rr);
           ctx.beginPath();
           ctx.arc(sx, sy, rr, a0, a0 + sweep);
           ctx.strokeStyle = COLORS.ink;
           ctx.lineWidth = lw;
           ctx.stroke();
+        }
+        // and the share as a number, inside the circle at the top (under the verified-figure dot when there is one)
+        const text = ringText(node.chokeRead, node.choke);
+        if (text && sr >= RING_NUMBER_PX) {
+          const size = clamp(sr * 0.17, 9.5, 13);
+          const half = this.badgeWidth(text, size) / 2;
+          const dot = node.verified > 0 ? clamp(sr * 0.1, 4, 8) + 2.5 : 3.5;
+          // low enough for the pill's top corners to sit inside the rim (give or take two pixels)
+          const inside = sr - Math.sqrt(Math.max(sr * sr - (half - 2) ** 2, 0)) + 1;
+          this.badges.push({ node, text, x: sx, y: sy - sr + Math.max(dot, inside) + (size + 5) / 2, size });
         }
       }
       if (node.verified > 0) this.beacon(sx, sy - sr, clamp(sr * 0.1, 4, 8));
@@ -596,6 +652,12 @@ export class MapEngine {
     this.ring(sx, sy, sr, node.live ? hexAlpha(act, 0.7) : COLORS.slate, 1.25, node.live ? [] : [3, 3]);
     const size = clamp(sr * 0.055, 12, 22);
     this.label(this.shortLabel(node), sx, sy - sr * 0.87, size, sr * 1.1, COLORS.ink2, 600);
+    // an entered circle has no ring around it; its share stays readable under its title
+    const text = node.live ? ringText(node.chokeRead, node.choke) : null;
+    if (text) {
+      const pill = clamp(size * 0.72, 10, 14);
+      this.badges.push({ node, text, x: sx, y: sy - sr * 0.87 + size / 2 + 5 + (pill + 5) / 2, size: pill });
+    }
   }
 
   private drawDecl(node: VNode, sx: number, sy: number, sr: number): void {
@@ -627,6 +689,39 @@ export class MapEngine {
   private drawMore(node: VNode, sx: number, sy: number, sr: number): void {
     this.ring(sx, sy, sr, hexAlpha(COLORS.ink3, 0.6), 1, [4, 4]);
     if (sr >= 22) this.label(node.label, sx, sy, clamp(sr * 0.2, 11, 15), sr * 1.7, COLORS.ink3, 500);
+  }
+
+  private badgeWidth(text: string, size: number): number {
+    this.ctx.font = `700 ${size.toFixed(1)}px ${SANS}`;
+    return this.ctx.measureText(text).width + size * 0.9;
+  }
+
+  /** Each ring's number: ink on a paper pill with an ink edge, so it reads on any act colour. */
+  private drawBadges(): void {
+    const { ctx } = this;
+    for (const b of this.badges) {
+      const w = this.badgeWidth(b.text, b.size);
+      const h = b.size + 5;
+      const x = b.x - w / 2;
+      const y = b.y - h / 2;
+      const r = h / 2;
+      ctx.beginPath();
+      ctx.moveTo(x + r, y);
+      ctx.arcTo(x + w, y, x + w, y + h, r);
+      ctx.arcTo(x + w, y + h, x, y + h, r);
+      ctx.arcTo(x, y + h, x, y, r);
+      ctx.arcTo(x, y, x + w, y, r);
+      ctx.closePath();
+      ctx.fillStyle = COLORS.raised;
+      ctx.fill();
+      ctx.strokeStyle = COLORS.ink;
+      ctx.lineWidth = 1;
+      ctx.stroke();
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillStyle = COLORS.ink;
+      ctx.fillText(b.text, b.x, b.y + 0.5);
+    }
   }
 
   /** A small ink badge on the rim of a part that holds a verified witness. */
