@@ -25,12 +25,12 @@ Every model call goes to `muse-ember-1.0` with an explicit region, an explicit r
 
 The regions check each other, in this order:
 
-1. **R1 reads.** A $0 index picks what is worth reading: of 1,065,486 declarations, the 5,523 chokepoint theorems that 100 or more others depend on, and everything the 20-step page links to.
+1. **R1 reads.** A $0.0001 index picks what is worth reading: of 1,065,486 declarations, the 5,523 chokepoint theorems that 100 or more others depend on, and everything the 20-step page links to.
 2. **R1 draws, R2 looks.** For a statement that can be drawn, R1 writes a numpy, mpmath and matplotlib script, a sandbox with no network runs it, and R2 looks at the image. A rejection goes back to R1 with R2's reasons, and every rejected render is kept.
-3. **R4 writes.** Each chapter, the main line and the 20 steps are written from bundles of the Lean source itself. A reply is shown only if it passes $0 checks: every formula renders in KaTeX, every `[[lean:Name]]` tag names a declaration in the source it was given, and every hypothesis and exception of a tagged statement is there.
+3. **R4 writes.** Each chapter, the main line and the 20 steps are written from bundles of the Lean source itself. A reply is shown only if it passes $0.0001 checks: every formula renders in KaTeX, every `[[lean:Name]]` tag names a declaration in the source it was given, and every hypothesis and exception of a tagged statement is there.
 4. **R3 audits.** R3 reads each text against the Lean at high or xhigh effort. A finding sends the text back for a fix round, and the fix is audited again. A revision never replaces a version with a better audit.
 
-Everything else costs $0 and runs locally: the parser and index (the whole archive in about 22 s), the proof cone and its dominator tree, the ζ terrain, the checks, the sandbox and the explorer.
+The parser and index run locally (the whole archive in about 22 s), and so do the proof cone and its dominator tree, the ζ terrain, the checks, the sandbox and the explorer.
 
 ## The spend governor, and proof of usage
 
@@ -48,7 +48,7 @@ The final settled total is **$3.519083** over 1,320 calls, none of them anomalou
 
 Proof of usage is [`exports/eddie_ember_telemetry.json`](exports/eddie_ember_telemetry.json): one row per billed call with its response id, region, effort, token counts, cost and running total. `python -m eddie.cli budget status` prints the same ledger, and `run-ember audit` checks every model-written row in the databases against it. The tests are offline by construction: the harness blocks every non-loopback socket and refuses to open the real ledger or key.
 
-## Run it ($0)
+## Run it locally
 
 ```bash
 uv sync && uv run pytest                                         # the offline suite
@@ -58,7 +58,7 @@ uv run python -m eddie.cli llm ping --region R1.triage --effort minimal --max-ou
 make dev                                                         # API on 127.0.0.1:8765, UI on :5173
 ```
 
-The real archive, the maps and a mock rehearsal of the pipeline are also $0: `scripts/fetch_riemann_archive.py --p0 --pdf`, then `make index cone landscape mainline figures crosswalk` and `make rehearse`. Live calls need a key that only the operator's CLI ever sees (`scripts/ember-live.sh`). No container gets the key or the ledger.
+The real archive, the maps and a mock rehearsal of the pipeline need no model call either: `scripts/fetch_riemann_archive.py --p0 --pdf`, then `make index cone landscape mainline figures crosswalk` and `make rehearse`. Live calls need a key that only the operator's CLI ever sees (`scripts/ember-live.sh`). No container gets the key or the ledger.
 
 ## Layout
 
