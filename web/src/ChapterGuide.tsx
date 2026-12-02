@@ -325,8 +325,9 @@ export function ChapterGuide({ slug, chapters, onChapter, onSelectDecl, cinema =
         <section className="insp-section guide-rejected" data-testid="guide-rejected">
           <h2>Rejected renders</h2>
           <p className="guide-note">
-            {rejectedCount === 1 ? "One render of this chapter was rejected. It is" : `${rejectedCount} renders of this chapter were rejected. They are`}{" "}
-            kept here, each with what was caught
+            {rejectedCount === 1
+              ? "One render of this chapter was rejected. It is kept here with what was caught"
+              : `${rejectedCount} renders of this chapter were rejected. They are kept here, each with what was caught`}
             {redrawn > 0 ? `; ${redrawn === rejectedCount ? (redrawn === 1 ? "it was" : "all were") : `${redrawn} ${redrawn === 1 ? "was" : "were"}`} redrawn into a verified figure above` : ""}.
           </p>
           {rejectedVisuals.length > 0 && <WitnessViewer witnesses={rejectedVisuals} reviews={d.reviews} receipts={d.receipts} notes={notes} />}
