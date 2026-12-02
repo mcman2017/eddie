@@ -10,7 +10,7 @@ On 2026-11-20 a Lean 4 proof of the Riemann Hypothesis was released: 175,187 `.l
 | **A 20-chapter book** | Each chapter is a human proof written from the Lean source, with R3's item-by-item audit beside it. R3 found all 20 chapters, the main line and the summary faithful to the Lean. |
 | **Three maps** | A 3D critical strip that morphs between ζ and the proof's own dependency wave, a dependency wheel from `Main` down to single declarations (78,393 of them carry a plain-English reading), and the main line: the results that carry the proof, joined by exact reference paths in the Lean. |
 
-**Live:** https://eddie.clam-book.com · **Ember spend:** $8.48 of the contest's $10 limit, 4,306 calls, 0 anomalous · **Proof of usage:** [`exports/eddie_ember_telemetry.json`](exports/eddie_ember_telemetry.json)
+**Live:** https://eddie.clam-book.com · **Demo video:** [A Fistful of Tokens](https://youtu.be/9B6k-gP0Vqo) (2 min) · **Ember spend:** $8.48 of the contest's $10 limit, 4,306 calls, 0 anomalous · **Proof of usage:** [`exports/eddie_ember_telemetry.json`](exports/eddie_ember_telemetry.json)
 
 ## Four brain regions, one model
 
