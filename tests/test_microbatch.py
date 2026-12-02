@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pytest
 
-from eddie.config import load_settings
+from eddie.config import ConfigError, load_settings
 from eddie.llm.errors import BudgetExceededError
 from eddie.llm.governor import SpendGovernor
 from eddie.llm.pricing import reserve_nano
@@ -212,6 +212,64 @@ def test_the_gates_refuse_before_any_batch(ledger):
     assert res["status"] == "stopped" and "paused" in res["reason"] and not child.cmds
 
 
+def test_a_dated_daily_cap_reaches_every_batch_and_needs_its_own_confirmation(ledger):
+    child = FakeChild()
+    for bad in (dict(daily_cap_nano=5_500_000_000, confirm_daily="5.5:2026-11-30"),  # confirmed for another day
+                dict(daily_cap_nano=5_500_000_000, confirm_daily="5.4:2026-12-01"),  # or for another amount
+                dict(daily_cap_nano=5_500_000_000),  # or not at all
+                dict(daily_cap_nano=5_600_000_000, confirm_daily="5.6:2026-12-01"),  # above the code's ceiling
+                dict(daily_cap_nano=2_000_000_000, confirm_daily="2:2026-12-01")):  # not a raise at all
+        res, _ = go(session(**bad), ledger, child)
+        assert res["status"] == "refused" and "daily" in res["reason"] and not child.cmds, bad
+    # the default gate ($0.30 here) would refuse this session; a confirmed daily cap puts the gate $0.05 under itself
+    res, _ = go(session(gate_nano=300_000_000), ledger, child)
+    assert res["status"] == "refused" and not child.cmds
+    res, lines = go(session(gate_nano=300_000_000, daily_cap_nano=5_500_000_000, confirm_daily="5.5:2026-12-01"),
+                    ledger, child)
+    assert res["status"] == "finished" and len(child.cmds) == 3, res
+    assert any("daily cap $5.50" in ln and "2026-12-01 only" in ln for ln in lines)
+    for env in child.envs:  # exactly the two variables, minted for the session's date
+        assert env["EDDIE_DAILY_CAP_USD"] == "5.5" and env["EDDIE_DAILY_CAP_CONFIRM"] == "5.5:2026-12-01"
+    assert load_settings(child.envs[0], today=DAY).daily_cap_nano == 5_500_000_000
+    with pytest.raises(ConfigError):  # the day after, the same environment is refused
+        load_settings(child.envs[0], today=DAY + dt.timedelta(days=1))
+    start = [r for r in mb.Log(ledger.data_dir / "logs" / mb.LOG_NAME).rows() if r["event"] == "session-start"][-1]
+    assert start["gate_nano"] == 5_450_000_000 and start["daily_cap_nano"] == 5_500_000_000
+    plain = FakeChild(total=3, phase="wheel")
+    go(session(phase="wheel"), ledger, plain)  # without the flag nothing about the day reaches a batch
+    assert not any(k.startswith("EDDIE_DAILY_CAP") for k in plain.envs[0])
+
+
+def test_the_ledger_stop_line_ends_a_session_with_nothing_tripped(ledger):
+    child = FakeChild(total=50)
+    res, _ = go(session(ledger_stop_nano=150_000_000), ledger, child)
+    assert res["status"] == "stopped" and "stop line" in res["reason"], res
+    # batch 1 had its full $0.10; batch 2 only what the line left ($0.07), so three calls instead of four
+    assert [b["delta_nano"] for b in res["batches"]] == [4 * COST, 3 * COST]
+    assert [e["EDDIE_BATCH_CAP_USD"] for e in child.envs] == ["0.1", "0.07"]
+    v = mb.view(ledger, PHASE)
+    assert v.committed == 7 * COST <= 150_000_000 and v.breaker == "closed" and not ledger.kill_switch_path.exists()
+    res, _ = go(session(ledger_stop_nano=150_000_000), ledger, child)  # a new session under the same line starts nothing
+    assert res["status"] == "stopped" and "stop line" in res["reason"] and len(child.cmds) == 2
+
+
+def test_the_stop_time_starts_no_batch_and_bounds_the_one_in_progress(ledger):
+    stop = dt.datetime(2026, 12, 1, 17, 30)
+    child = FakeChild(total=50)
+    res, _ = go(session(stop_at=stop), ledger, child, now=lambda: dt.datetime(2026, 12, 1, 17, 29, 30))
+    assert res["status"] == "stopped" and "stop time 17:30" in res["reason"] and not child.cmds
+    clock = iter([dt.datetime(2026, 12, 1, 17, 0)])
+    res, _ = go(session(stop_at=stop), ledger, child, now=lambda: next(clock, dt.datetime(2026, 12, 1, 17, 31)))
+    assert res["status"] == "stopped" and "stop time 17:30" in res["reason"] and len(child.cmds) == 1
+    assert child.cmds[0][-4:] == ["--concurrency", "1", "--max-minutes", "30.00"]  # the batch must end by then too
+    assert res["spent_nano"] == 4 * COST and not ledger.kill_switch_path.exists()
+    own = mb.Session(kind="run-ember", phase="wheel", session_cap_nano=1, confirm="x", wrapper=Path("w.sh"),
+                     extra=["--max-minutes", "5"])
+    assert mb.command(own, 100_000_000, max_minutes=12.5)[-4:] == ["--max-minutes", "5", "--concurrency", "1"]
+    dec = mb.Session(kind="decompile", phase="book-v4", session_cap_nano=1, confirm="x", wrapper=Path("w.sh"))
+    assert "--max-minutes" not in mb.command(dec, 100_000_000, max_minutes=12.5)
+
+
 def test_calibrate_runs_one_batch(ledger):
     child = FakeChild(total=50)
     res, _ = go(session(calibrate=True), ledger, child)
@@ -251,6 +309,10 @@ def test_the_command_lines_and_the_child_environment():
         "w.sh", "decompile", "run", "--provider", "ember", "--phase", "book-v4", "--db", "p.sqlite", "--max-spend-usd",
         "0.231456789", "--confirm-run-cap", "0.231456789:2026-12-01", "--resume-at-cap", "--chapters", "2,5"]
     assert mb.dry_run_command(dec, 500_000_000)[-5:] == ["--max-spend-usd", "0.5", "--dry-run", "--chapters", "2,5"]
-    env = mb.child_env(Path("r.json"), 70_000_000, {"EDDIE_LIFETIME_CAP_USD": "9", "EDDIE_DAILY_CAP_USD": "9",
-                                                    "EDDIE_DAILY_CAP_CONFIRM": "9:x", "META_API_KEY": "k", "PATH": "/bin"})
+    inherited = {"EDDIE_LIFETIME_CAP_USD": "9", "EDDIE_DAILY_CAP_USD": "9", "EDDIE_DAILY_CAP_CONFIRM": "9:x",
+                 "META_API_KEY": "k", "PATH": "/bin"}
+    env = mb.child_env(Path("r.json"), 70_000_000, inherited)
     assert env == {"PATH": "/bin", "EDDIE_RUN_RESULT": "r.json", "EDDIE_BATCH_CAP_USD": "0.07"}
+    env = mb.child_env(Path("r.json"), 70_000_000, inherited, daily=(5_500_000_000, "2026-12-02"))
+    assert env == {"PATH": "/bin", "EDDIE_RUN_RESULT": "r.json", "EDDIE_BATCH_CAP_USD": "0.07",
+                   "EDDIE_DAILY_CAP_USD": "5.5", "EDDIE_DAILY_CAP_CONFIRM": "5.5:2026-12-02"}  # never what it inherited

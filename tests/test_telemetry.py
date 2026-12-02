@@ -45,6 +45,6 @@ async def test_status_snapshot_is_written_atomically():
     public = gw.settings.public_dir
     data = json.loads((public / "status.json").read_text())
     assert data["calls_by_state"] == {"settled": 1}
-    assert data["lifetime_cap_usd"] == 8.0
+    assert data["lifetime_cap_usd"] == 9.0
     assert not [p for p in public.iterdir() if p.name.endswith(".tmp")]
     await gw.aclose()

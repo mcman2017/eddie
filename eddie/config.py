@@ -20,11 +20,17 @@ NANO_PER_USD = 1_000_000_000
 # --- Contest guard constants (configuration can never loosen these) -----------------
 CONTEST_DISQUALIFICATION_USD = Decimal("10.00")
 CONTEST_HARD_CEILING_USD = Decimal("9.00")  # no lifetime cap may ever exceed this
-DEFAULT_LIFETIME_CAP_USD = Decimal("8.00")
+# $8.00 until 2026-12-02, when the owner approved the reach pass (R1 reads the declarations nearest to Main) up to
+# the ceiling above. The gate adds the context-window worst case of every call in flight, so $9.00 holds even then.
+DEFAULT_LIFETIME_CAP_USD = Decimal("9.00")
 DEFAULT_RUN_CAP_USD = Decimal("0.10")
 RUN_CAP_UNCONFIRMED_MAX_USD = Decimal("0.10")  # above this a dated confirmation is required
 RUN_CAP_HARD_CEILING_USD = Decimal("2.00")
 DEFAULT_DAILY_CAP_USD = Decimal("2.00")  # rolling 24 h
+# The most the micro-batch driver may hand its batches as a dated daily cap (`--daily-cap-usd` with
+# `--confirm-daily <amount>:<today>`). Without those two flags every batch runs under the default above.
+# The owner approved $5.50 for 2026-12-02 (the reach pass); the confirmation is dated, so it ends with that day.
+DAILY_OVERRIDE_CEILING_USD = Decimal("5.50")
 # The most one process may settle plus hold, whatever run cap or phase budget it was given: live work runs in
 # micro-batches, each one its own process, with a health check between them. Configuration can only lower it.
 BATCH_CAP_USD = Decimal("0.10")
@@ -196,8 +202,8 @@ def load_settings(
         raise ConfigError(
             f"EDDIE_DAILY_CAP_USD=${daily} needs EDDIE_DAILY_CAP_CONFIRM={daily}:<today's date>"
         )
-    if daily > CONTEST_HARD_CEILING_USD:
-        raise ConfigError(f"daily cap ${daily} exceeds the contest ceiling ${CONTEST_HARD_CEILING_USD}")
+    if daily > DAILY_OVERRIDE_CEILING_USD:
+        raise ConfigError(f"daily cap ${daily} exceeds the override ceiling ${DAILY_OVERRIDE_CEILING_USD}")
 
     run = resolve_run_cap(env, cli_value=run_cap_usd, cli_confirmed=run_cap_confirmed, today=today)
     batch = parse_usd(env.get("EDDIE_BATCH_CAP_USD", BATCH_CAP_USD), name="EDDIE_BATCH_CAP_USD")

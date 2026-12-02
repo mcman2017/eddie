@@ -38,7 +38,7 @@ def test_full_budget_lifecycle(capsys, tmp_path):
     s = status_json(capsys)
     assert s["initialized"] and s["anchor"] == "ok"
     assert s["committed_usd"] == 0.37
-    assert s["lifetime_cap_usd"] == 8.0
+    assert s["lifetime_cap_usd"] == 9.0
 
     code, _, err = run(capsys, "budget", "init", "--yes", "--dashboard-usd", "0")
     assert code == 2 and "already exists" in err

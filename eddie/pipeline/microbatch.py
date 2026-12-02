@@ -33,6 +33,8 @@ from typing import Any
 
 from eddie.config import (
     BATCH_CAP_USD,
+    DAILY_OVERRIDE_CEILING_USD,
+    DEFAULT_DAILY_CAP_USD,
     NANO_PER_USD,
     RUN_CAP_HARD_CEILING_USD,
     RUN_CAP_UNCONFIRMED_MAX_USD,
@@ -44,6 +46,8 @@ from eddie.config import (
 from eddie.llm.ledger import Ledger
 
 GATE_USD = Decimal("1.95")  # rolling 24 h plus one more batch must stay at or under this (the governor's cap is $2.00)
+GATE_MARGIN_NANO = 50_000_000  # with a dated daily cap (`--daily-cap-usd`) the gate sits this far under it
+MIN_MINUTES = 1.0  # a batch is not started with less than this left before `--stop-at`
 MIN_BATCH_NANO = 40_000_000  # the largest possible single hold is $0.0354: a smaller batch could admit nothing
 ADVANCE_KINDS = frozenset({"budget:run", "max-calls", "max-minutes"})  # stops that mean "this batch is used up"
 KINDS = ("run-ember", "decompile")
@@ -147,15 +151,21 @@ class Session:
     gate_nano: int = usd_to_nano(GATE_USD)
     batch_nano: int = usd_to_nano(BATCH_CAP_USD)
     check_pid: bool = True  # the wrapper execs the CLI, so the run's pid is the child's
+    # A rolling 24 h cap above the default, for this session's date only: the operator types it with its own dated
+    # confirmation, the driver hands both to every batch (the only way one reaches a batch: see SCRUB_ENV).
+    daily_cap_nano: int | None = None
+    confirm_daily: str = ""  # "<daily cap>:<YYYY-MM-DD>"
+    ledger_stop_nano: int | None = None  # no batch starts if the ledger plus that batch would pass this total
+    stop_at: dt.datetime | None = None  # no batch starts after this local time; a batch gets --max-minutes up to it
 
     @property
     def date(self) -> str:
         return self.confirm.rpartition(":")[2]
 
 
-def command(s: Session, cap_nano: int) -> list[str]:
+def command(s: Session, cap_nano: int, *, max_minutes: float | None = None) -> list[str]:
     """The batch's command line: the phase ceiling and, above the unconfirmed limit, its dated confirmation,
-    minted for the session's date only."""
+    minted for the session's date only. `max_minutes` is what is left before the session's stop time."""
     cap = amount(cap_nano)
     confirm = ["--confirm-run-cap", f"{cap}:{s.date}"] if cap_nano > usd_to_nano(RUN_CAP_UNCONFIRMED_MAX_USD) else []
     head = [str(s.wrapper)] if s.wrapper else [sys.executable, "-m", "eddie.cli"]
@@ -163,6 +173,8 @@ def command(s: Session, cap_nano: int) -> list[str]:
         extra = list(s.extra)
         if "--concurrency" not in extra:  # one call at a time: at most one call can ever be billed past its hold
             extra += ["--concurrency", "1"]
+        if max_minutes is not None and "--max-minutes" not in extra:
+            extra += ["--max-minutes", f"{min(max(max_minutes, 0.05), 240.0):.2f}"]
         return [*head, "--run-cap-usd", cap, *confirm, "run-ember", "--phase", s.phase, *extra]
     return [*head, "decompile", "run", "--provider", "ember", "--phase", s.phase, "--db", str(s.db),
             "--max-spend-usd", cap, *confirm, "--resume-at-cap", *s.extra]
@@ -176,12 +188,17 @@ def dry_run_command(s: Session, cap_nano: int) -> list[str]:
             str(s.db), "--max-spend-usd", amount(cap_nano), "--dry-run", *s.extra]
 
 
-def child_env(result: Path, batch_nano: int, base: dict[str, str] | None = None) -> dict[str, str]:
+def child_env(result: Path, batch_nano: int, base: dict[str, str] | None = None, *,
+              daily: tuple[int, str] | None = None) -> dict[str, str]:
+    """`daily` is (cap in nano-USD, date): the session's confirmed daily cap, minted for that date only."""
     env = dict(os.environ if base is None else base)
     for key in SCRUB_ENV:
         env.pop(key, None)
     env["EDDIE_RUN_RESULT"] = str(result)
     env["EDDIE_BATCH_CAP_USD"] = amount(batch_nano)  # the last batch of a session may be smaller, never larger
+    if daily is not None:  # set after the scrub: nothing inherited can raise a cap, only what the operator confirmed
+        env["EDDIE_DAILY_CAP_USD"] = amount(daily[0])
+        env["EDDIE_DAILY_CAP_CONFIRM"] = f"{amount(daily[0])}:{daily[1]}"
     return env
 
 
@@ -303,7 +320,8 @@ def _read_result(path: Path) -> dict[str, Any] | None:
 
 def run_session(s: Session, settings: Settings, *, log: Callable[[str], None] = print,
                 spawn: Callable[[list[str], dict[str, str]], tuple[int, int]] = _spawn,
-                dry: Callable[[list[str]], int] = _dry, today: Callable[[], dt.date] = dt.date.today) -> dict[str, Any]:
+                dry: Callable[[list[str]], int] = _dry, today: Callable[[], dt.date] = dt.date.today,
+                now: Callable[[], dt.datetime] = dt.datetime.now) -> dict[str, Any]:
     """Run batches until the work is finished, the session cap is used, or anything is not clean. Returns the
     outcome: status finished | calibrated | cap-reached | stopped | tripped | refused, with the reason."""
     if s.kind not in KINDS:
@@ -323,6 +341,16 @@ def run_session(s: Session, settings: Settings, *, log: Callable[[str], None] = 
     if not check_dated_confirmation(cap_usd, s.confirm, today=today()):
         return out("refused", f"--confirm-session must be {amount(s.session_cap_nano)}:{today().isoformat()} "
                               "(the session cap and today's date)")
+    gate_nano, daily = s.gate_nano, None
+    if s.daily_cap_nano is not None:
+        daily_usd = nano_to_usd(s.daily_cap_nano)
+        if not DEFAULT_DAILY_CAP_USD < daily_usd <= DAILY_OVERRIDE_CEILING_USD:
+            return out("refused", f"the daily cap must be above ${DEFAULT_DAILY_CAP_USD} and at most "
+                                  f"${DAILY_OVERRIDE_CEILING_USD}, not {usd(s.daily_cap_nano)}")
+        if not check_dated_confirmation(daily_usd, s.confirm_daily, today=today()):
+            return out("refused", f"--confirm-daily must be {amount(s.daily_cap_nano)}:{today().isoformat()} "
+                                  "(the daily cap and today's date)")
+        gate_nano, daily = s.daily_cap_nano - GATE_MARGIN_NANO, (s.daily_cap_nano, s.date)
     if not settings.ledger_path.exists():
         return out("refused", "no ledger: run `budget init` first")
     sweep(settings)
@@ -347,12 +375,17 @@ def run_session(s: Session, settings: Settings, *, log: Callable[[str], None] = 
     start_committed, start_phase = v.committed, v.phase
     journal.write(event="session-start", session=session, kind=s.kind, phase=s.phase,
                   session_cap_nano=s.session_cap_nano, committed_nano=v.committed, phase_nano=v.phase,
-                  rolling_nano=v.rolling, extra=s.extra, baseline_audit=sorted(baseline))
+                  rolling_nano=v.rolling, extra=s.extra, baseline_audit=sorted(baseline), gate_nano=gate_nano,
+                  daily_cap_nano=s.daily_cap_nano, ledger_stop_nano=s.ledger_stop_nano,
+                  stop_at=s.stop_at.isoformat(timespec="minutes") if s.stop_at else None)
     log(f"micro-batch session {session}: {s.kind} phase {s.phase}; cap {usd(s.session_cap_nano)} in batches of "
-        f"{usd(s.batch_nano)}; ledger {usd(v.committed)}, phase {usd(v.phase)}, rolling 24 h {usd(v.rolling)}")
-    if v.rolling + s.session_cap_nano > s.gate_nano:
+        f"{usd(s.batch_nano)}; ledger {usd(v.committed)}, phase {usd(v.phase)}, rolling 24 h {usd(v.rolling)}"
+        + (f"; daily cap {usd(s.daily_cap_nano)} for {s.date} only" if s.daily_cap_nano is not None else "")
+        + (f"; ledger stop line {usd(s.ledger_stop_nano)}" if s.ledger_stop_nano is not None else "")
+        + (f"; stops at {s.stop_at:%H:%M}" if s.stop_at else ""))
+    if v.rolling + s.session_cap_nano > gate_nano:
         return out("refused", f"rolling 24 h {usd(v.rolling)} + this session's cap {usd(s.session_cap_nano)} is above the "
-                              f"gate {usd(s.gate_nano)}")
+                              f"gate {usd(gate_nano)}")
     code = dry(dry_run_command(s, start_phase + s.session_cap_nano))
     if code != 0:
         return out("refused", f"the $0 forecast of the whole session does not fit its cap (dry run exit {code})")
@@ -367,15 +400,26 @@ def run_session(s: Session, settings: Settings, *, log: Callable[[str], None] = 
             return out("stopped", f"paused: {state / PAUSE_FILE} is present", batches=batches)
         if settings.kill_switch_path.exists():
             return out("stopped", "the kill switch is present", batches=batches)
+        minutes = None
+        if s.stop_at is not None:
+            minutes = (s.stop_at - now()).total_seconds() / 60
+            if minutes < MIN_MINUTES:
+                return out("stopped", f"the stop time {s.stop_at:%H:%M} is reached", batches=batches,
+                           spent_nano=view(settings, s.phase).committed - start_committed)
         sweep(settings)
         v0 = view(settings, s.phase)
         spent = v0.committed - start_committed
         batch = min(s.batch_nano, s.session_cap_nano - spent)
+        if s.ledger_stop_nano is not None:
+            if s.ledger_stop_nano - v0.committed < MIN_BATCH_NANO:
+                return out("stopped", f"the ledger stop line {usd(s.ledger_stop_nano)} is reached: the ledger is at "
+                                      f"{usd(v0.committed)}", batches=batches, spent_nano=spent)
+            batch = min(batch, s.ledger_stop_nano - v0.committed)
         gate = [why for bad, why in (
             (v0.breaker != "closed", f"the breaker is {v0.breaker}"),
             (v0.failures > 0, f"{v0.failures} failed call(s) in a row on the breaker's counter"),
             (v0.inflight > 0, f"{v0.inflight} reservation(s) in flight"),
-            (v0.rolling + batch > s.gate_nano, f"rolling 24 h {usd(v0.rolling)} + {usd(batch)} is above {usd(s.gate_nano)}"),
+            (v0.rolling + batch > gate_nano, f"rolling 24 h {usd(v0.rolling)} + {usd(batch)} is above {usd(gate_nano)}"),
             (v0.phase + batch > usd_to_nano(RUN_CAP_HARD_CEILING_USD), f"phase {s.phase} would pass its "
                                                                          f"${RUN_CAP_HARD_CEILING_USD} ceiling"),
         ) if bad]
@@ -388,12 +432,12 @@ def run_session(s: Session, settings: Settings, *, log: Callable[[str], None] = 
         cap = v0.phase + batch
         result = state / f"microbatch-{session}-{n}.json"
         result.unlink(missing_ok=True)
-        cmd = command(s, cap)
+        cmd = command(s, cap, max_minutes=minutes)
         journal.write(event="start", session=session, batch=n, phase=s.phase, cap_nano=cap, batch_nano=batch,
                       before={"committed": v0.committed, "phase": v0.phase, "anomalous": v0.anomalous,
                               "orphans": v0.orphans, "runs": v0.runs})
         log(f"batch {n}: phase ceiling {usd(cap)} (settled {usd(v0.phase)} + {usd(batch)}); session so far {usd(spent)}")
-        code, pid = spawn(cmd, child_env(result, batch))
+        code, pid = spawn(cmd, child_env(result, batch, daily=daily))
         sweep(settings)
         v1 = view(settings, s.phase)
         new_audit = audit_problems(settings, dbs) - baseline
