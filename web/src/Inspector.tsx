@@ -1,6 +1,7 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { api, type DeclDetail, type Neighbors } from "./api";
 import { AudioWitness } from "./AudioWitness";
+import { routeFlag } from "./route";
 import { StatusChip } from "./StatusMark";
 import { ReceiptLine, StepFigure, WitnessViewer } from "./WitnessViewer";
 
@@ -13,6 +14,16 @@ function day(iso: string | null): string {
   if (!iso) return "a later day";
   const [, m, d] = iso.split("-").map(Number);
   return `${MONTHS[(m ?? 1) - 1]} ${d}`;
+}
+
+/** Why a live declaration has no reading: the reach pass read outward from Main, so what is left is farther away
+ * (or has no reference path in the index). The capture layout keeps the sentence it was recorded with. */
+function unread(depth: number): string {
+  if (routeFlag("cinema")) return "It is outside the current Ember budget plan.";
+  const first = "Ember's budget went to the declarations nearest to Main first, and ";
+  return depth >= 1
+    ? `${first}this one is ${depth.toLocaleString()} ${depth === 1 ? "step" : "steps"} away.`
+    : `${first}the index found no reference path from Main to this one.`;
 }
 
 /** Inline `code` spans inside otherwise plain prose. */
@@ -151,7 +162,7 @@ export function Inspector({ declId, onSelect }: { declId: number | null; onSelec
             {d.intuition.call_id && <ReceiptLine receipt={d.receipts?.[d.intuition.call_id]} />}
           </div>
         ) : d.triage ? (
-          <div className="prose">
+          <div className="prose" data-testid="insp-reading">
             <Prose text={d.triage.gloss} />
             {d.triage.source === "seed" && <p className="seed-note">Seed gloss, not an Ember triage.</p>}
             {(d.triage.role || d.triage.area) && (
@@ -164,14 +175,14 @@ export function Inspector({ declId, onSelect }: { declId: number | null; onSelec
             {d.triage.call_id && <ReceiptLine receipt={d.receipts?.[d.triage.call_id]} />}
           </div>
         ) : (
-          <p className="muted">
+          <p className="muted" data-testid="insp-unread">
             No plain-language reading yet.{" "}
             {d.planned
               ? d.planned.kind === "milestone"
                 ? `Planned for ${day(d.planned.scheduled_day)}: the full R1 to R4 pass (translation, witness, critique, arbitration).`
                 : `Planned for ${day(d.planned.scheduled_day)}: a one-line R1 triage gloss.`
               : m.live
-                ? "It is outside the current Ember budget plan."
+                ? unread(m.depth)
                 : "It is outside the proof, so Ember will skip it."}
           </p>
         )}

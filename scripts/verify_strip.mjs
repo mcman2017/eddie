@@ -447,6 +447,63 @@ async function main() {
       }
     }
   }
+  // 2b) the Inspector's Intuition: a declaration Ember has read shows the reading with its receipt, and a live one
+  // with no reading says how far from Main it is (the reach pass read outward from Main, nearest first)
+  {
+    const node = (id) => evaluate(`fetch('/api/map/node/${id}?limit=400').then((r) => r.json())`);
+    const decl = (id) => evaluate(`fetch('/api/decl/${id}').then((r) => r.json())`);
+    const unreadIn = (c) => c.live - c.triaged - c.verified;
+    // walk down the wheel's tree to a file, each time into the part with the most of what is wanted
+    const walk = async (weight) => {
+      let cur = await node(0);
+      for (let hops = 0; hops < 20 && cur.node.kind !== "module"; hops += 1) {
+        const next = cur.children.filter((c) => weight(c) > 0).sort((a, b) => weight(b) - weight(a))[0];
+        if (!next) return [];
+        cur = await node(next.id);
+      }
+      return cur.node.kind === "module" ? cur.children : [];
+    };
+    let read = null;
+    for (const c of (await walk((c) => c.triaged)).filter((c) => c.status === "triaged").slice(0, 12)) {
+      const d = await decl(c.decl_id);
+      if (d.triage?.source === "ember" && d.triage.call_id && d.receipts?.[d.triage.call_id] && !d.intuition) {
+        read = d;
+        break;
+      }
+    }
+    let unread = null;
+    for (const c of (await walk(unreadIn)).filter((c) => c.status === "live").slice(0, 12)) {
+      const d = await decl(c.decl_id);
+      if (d.metrics.live && d.metrics.depth >= 1 && !d.triage && !d.intuition && !d.planned) {
+        unread = d;
+        break;
+      }
+    }
+    if (read) {
+      await open(`view=wheel&decl=${read.id}`);
+      await until("!!document.querySelector('.side [data-testid=insp-reading]')", "the Inspector to show a reading");
+      const shown = await evaluate("(() => { const el = document.querySelector('.side [data-testid=insp-reading]'); return { text: el?.textContent ?? '', receipt: el?.querySelector('.receipt')?.textContent ?? '' }; })()");
+      const gloss = read.triage.gloss.replaceAll("`", "").split(/\n{2,}/)[0];
+      const receipt = read.receipts[read.triage.call_id];
+      check(shown.text.startsWith(gloss.slice(0, 60)) && shown.receipt.startsWith("R1.triage") && shown.receipt.includes(`$${receipt.cost_usd.toFixed(4)}`),
+        `a declaration Ember has read shows its reading and the receipt of the call that wrote it (${read.full_name}: ${shown.receipt})`);
+      await shot("09d-inspector-read");
+    } else notes.push("no declaration with an Ember reading was found from the wheel's tree (the Inspector's reading was not checked)");
+    if (unread) {
+      const steps = unread.metrics.depth;
+      const away = `this one is ${steps.toLocaleString("en-US")} ${steps === 1 ? "step" : "steps"} away`;
+      await open(`view=wheel&decl=${unread.id}`);
+      await until("!!document.querySelector('.side [data-testid=insp-unread]')", "the Inspector to say why there is no reading");
+      const said = await evaluate("(() => { const row = [...document.querySelectorAll('.side .facts div')].find((e) => e.querySelector('dt')?.textContent === 'Steps from Main'); return { text: document.querySelector('.side [data-testid=insp-unread]')?.textContent ?? '', steps: row?.querySelector('dd')?.textContent ?? '' }; })()");
+      check(said.text.includes("nearest to Main first") && said.text.includes(away) && said.steps === steps.toLocaleString("en-US"),
+        `a live declaration with no reading says how far from Main it is (${unread.full_name}: "${said.text}")`);
+      await shot("09e-inspector-unread");
+      await open(`cinema&view=wheel&decl=${unread.id}`);
+      await until("!!document.querySelector('[data-testid=insp-unread]')", "the capture layout's Inspector");
+      const recorded = await evaluate("document.querySelector('[data-testid=insp-unread]')?.textContent ?? ''");
+      check(recorded === "No plain-language reading yet. It is outside the current Ember budget plan.", `cinema: the Inspector keeps the sentence it was recorded with ("${recorded}")`);
+    } else notes.push("no live declaration without a reading was found from the wheel's tree (the Inspector's sentence was not checked)");
+  }
   // half-way through the morph: both sets of phase lines are on screen, cross-faded
   await open("freeze=12.5&cam=dive");
   await ready();
