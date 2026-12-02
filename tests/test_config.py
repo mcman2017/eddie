@@ -13,7 +13,7 @@ def test_safe_defaults():
     s = load_settings({}, today=TODAY)
     assert s.backend == "mock"
     assert s.allow_live_ember is False
-    assert s.lifetime_cap_nano == 8_000_000_000
+    assert s.lifetime_cap_nano == 9_000_000_000
     assert s.run_cap_nano == 100_000_000
     assert s.daily_cap_nano == 2_000_000_000
     assert s.max_concurrency == 4

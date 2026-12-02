@@ -533,7 +533,8 @@ def test_the_contest_guards_are_pinned():
 
     assert config.CONTEST_DISQUALIFICATION_USD == Decimal("10.00")
     assert config.CONTEST_HARD_CEILING_USD == Decimal("9.00")
-    assert config.DEFAULT_LIFETIME_CAP_USD == Decimal("8.00")
+    assert config.DEFAULT_LIFETIME_CAP_USD == Decimal("9.00")  # $8.00 until the reach pass of 2026-12-02
+    assert config.DAILY_OVERRIDE_CEILING_USD == Decimal("5.50")  # what a dated daily cap may ask for, at most
     assert config.DEFAULT_RUN_CAP_USD == config.RUN_CAP_UNCONFIRMED_MAX_USD == Decimal("0.10")
     assert config.RUN_CAP_HARD_CEILING_USD == Decimal("2.00")
     assert config.DEFAULT_DAILY_CAP_USD == Decimal("2.00")

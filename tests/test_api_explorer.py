@@ -164,3 +164,38 @@ def test_dominator_link_points_at_a_real_declaration(client):
     child = client.get(f"/api/decl/{used['id']}").json()
     if child["metrics"]["dominator_id"] is not None:
         assert client.get(f"/api/decl/{child['metrics']['dominator_id']}").status_code == 200
+
+
+def test_a_reading_belongs_to_the_declaration_it_was_written_for(world, tmp_path, monkeypatch):
+    # private declarations in different files can share a full name: only the one that was read shows the reading
+    index, db = tmp_path / "index.sqlite", tmp_path / "eddie_artifacts.sqlite"
+    for src, dst in ((world["index"], index), (world["db"], db)):
+        a, b = sqlite3.connect(src), sqlite3.connect(dst)
+        a.backup(b)
+        a.close()
+        b.close()
+    con = sqlite3.connect(index)
+    (read_id, name), (twin_id, _) = con.execute(
+        "SELECT id, full_name FROM decls WHERE full_name IS NOT NULL AND full_name NOT IN "
+        "('riemannHypothesis', 'Development.Spectral.Trace.critical_line_of_trace') ORDER BY id LIMIT 2").fetchall()
+    con.execute("UPDATE decls SET full_name = ? WHERE id = ?", (name, twin_id))
+    con.commit()
+    con.close()
+    ArtifactStore(db).put_triage(name, "SEED: read from the first one's statement", source="seed", decl_id=read_id)
+    monkeypatch.setenv("EDDIE_INDEX_PATH", str(index))
+    monkeypatch.setenv("EDDIE_CONE_PATH", str(world["cone"]))
+    monkeypatch.setenv("EDDIE_ARTIFACTS_DB", str(db))
+    monkeypatch.setenv("EDDIE_ARTIFACT_DIR", str(world["art_dir"]))
+    from eddie.api.app import create_app
+
+    c = TestClient(create_app())
+    read, twin = c.get(f"/api/decl/{read_id}").json(), c.get(f"/api/decl/{twin_id}").json()
+    assert read["full_name"] == twin["full_name"] == name
+    assert read["status"] == "triaged" and read["triage"]["gloss"].startswith("SEED: read from")
+    assert twin["triage"] is None and twin["status"] in ("live", "dead")
+    # a row that names no declaration (a seed row) still goes by name
+    seeded = sqlite3.connect(index).execute(
+        "SELECT id FROM decls WHERE full_name = 'Development.Spectral.Trace.critical_line_of_trace'").fetchone()[0]
+    assert c.get(f"/api/decl/{seeded}").json()["triage"]["gloss"] == "SEED gloss"
+    root = c.get("/api/map/node/0").json()["node"]
+    assert root["triaged"] == 2

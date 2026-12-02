@@ -25,7 +25,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from eddie.config import NANO_PER_USD, Settings
+from eddie.config import DEFAULT_LIFETIME_CAP_USD, NANO_PER_USD, Settings
 from eddie.decompile import prompts
 from eddie.decompile.bundle import (
     DEF_KINDS,
@@ -317,7 +317,8 @@ def render_menu(est: Estimate) -> list[str]:
                      f"{usd(r['high_nano']):>9} {usd(r['worst_nano']):>9}")
     if est.committed_nano is not None:
         after = est.committed_nano + rows[-1]["expected_with_retries_nano"]
-        lines.append(f"  ledger after all six: about {usd(after)} of the $8.00 cap (the contest line is $10.00)")
+        lines.append(f"  ledger after all six: about {usd(after)} of the ${DEFAULT_LIFETIME_CAP_USD} cap (the contest "
+                     "line is $10.00)")
     return lines
 
 

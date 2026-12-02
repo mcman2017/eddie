@@ -28,6 +28,8 @@ CONE_VERSION = "2"
 ARTIFACT_NAME = re.compile(r"^[0-9a-f]{64}\.(png|wav|json|txt|csv|gif)$")
 MEDIA = {"png": "image/png", "gif": "image/gif", "wav": "audio/wav", "json": "application/json",
          "txt": "text/plain; charset=utf-8", "csv": "text/csv; charset=utf-8"}
+# SQL: the reading in triage row `t` is this declaration's own. It opens a bracket that the declaration's id closes.
+READING_IS_OF = "(t.decl_id IS NULL OR t.decl_id ="
 
 
 def _env_path(var: str, default: Path) -> Path:
@@ -127,10 +129,19 @@ class ExplorerData:
             return {}
 
         def build() -> dict[int, str]:
+            # A reading belongs to the declaration it was written for. Private declarations in different files can
+            # share a full name (`core`, `key`, `aux`), and the others were never read: they stay unvisited. A row
+            # with no decl_id (a seed row) still goes by name, and so do witnesses and intuitions.
             rows = con.execute(
-                "SELECT d.id, s.status FROM art.v_decl_status s JOIN idx.decls d ON d.full_name = s.decl_full_name"
+                "SELECT d.id, s.status, s.decl_full_name FROM art.v_decl_status s JOIN idx.decls d ON d.full_name = s.decl_full_name"
             ).fetchall()
-            return {r[0]: r[1] for r in rows if r[1] in ("verified", "triaged")}
+            read_from = dict(con.execute("SELECT decl_full_name, decl_id FROM art.triage WHERE decl_id IS NOT NULL").fetchall())
+            by_name = {r[0] for r in con.execute("SELECT decl_full_name FROM art.intuitions")}
+            out: dict[int, str] = {}
+            for decl_id, status, name in rows:
+                if status == "verified" or (status == "triaged" and (name in by_name or read_from.get(name, decl_id) == decl_id)):
+                    out[decl_id] = status
+            return out
 
         return self.cached("status", self._mtime(self.artifacts_db, self.cone), build)
 
@@ -405,7 +416,7 @@ def create_router() -> APIRouter:
             out["attempts"] = []
             if data.has_artifacts() and r["full_name"]:
                 fn = r["full_name"]
-                t = con.execute("SELECT * FROM art.triage WHERE decl_full_name = ?", (fn,)).fetchone()
+                t = con.execute(f"SELECT * FROM art.triage t WHERE t.decl_full_name = ? AND {READING_IS_OF} ?)", (fn, decl_id)).fetchone()
                 if t:
                     t = dict(t)
                     out["triage"] = {k: t.get(k) for k in ("gloss", "source", "role", "area", "visualizability",

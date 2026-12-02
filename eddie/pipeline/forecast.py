@@ -208,6 +208,15 @@ def forecast(settings: Settings, opts: RunOptions) -> Forecast:
         finally:
             con.close()
         return fc
+    if phase.startswith("reach-"):
+        from eddie.pipeline import reach_phase
+
+        con = open_cone(paths_.cone, paths_.index)
+        try:
+            reach_phase.forecast_lines(fc, req, con, done, replace(opts, db=paths_.db), settings)
+        finally:
+            con.close()
+        return fc
     if phase in ("links", "wheel"):
         from eddie.pipeline import links_phase, wheel_phase
 
@@ -227,6 +236,8 @@ def forecast(settings: Settings, opts: RunOptions) -> Forecast:
         finally:
             con.close()
         return fc
+    if phase not in ("calibrate", "full-atlas"):  # as in execute(): never price an unknown name as a full atlas
+        raise ValueError(f"phase {phase!r} has no forecast")
     calibrate = phase == "calibrate"
     plans = [p for p in sel.pillars if (p.slug == sel.main_slug) == calibrate]
     if opts.only:

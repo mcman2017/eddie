@@ -24,6 +24,7 @@ from typing import Any
 from eddie import paths
 from eddie.config import (
     CONTEST_HARD_CEILING_USD,
+    DEFAULT_LIFETIME_CAP_USD,
     RUN_CAP_UNCONFIRMED_MAX_USD,
     ConfigError,
     Settings,
@@ -354,7 +355,8 @@ def cmd_index_stats(args: argparse.Namespace) -> int:
     _out(f"    signatures      {f['signature_bytes'] / 1e6:,.1f} MB")
     _out(f"    input           ${f['input_usd_typical']:,.2f} typical (~3.5 B/token), ${f['input_usd_upper_bound']:,.2f} upper bound")
     _out(f"    output          ${f['output_usd_at_tokens_per_decl']:,.2f} at {f['output_tokens_per_decl']} tokens/decl")
-    _out(f"    total           ${f['total_usd_typical']:,.2f} typical   vs lifetime cap $8.00: the $0 index must choose what Ember sees")
+    _out(f"    total           ${f['total_usd_typical']:,.2f} typical   vs lifetime cap ${DEFAULT_LIFETIME_CAP_USD}: the $0 index must choose what "
+         "Ember sees")
     return 0
 
 
@@ -690,7 +692,8 @@ def cmd_run_ember(args: argparse.Namespace) -> int:
              else f"audit: {len(problems)} problem(s)")
         return 0 if not problems else 1
     if not args.phase:
-        raise ConfigError("run-ember needs --phase calibrate, full-atlas, repair, expand, mainline, links or wheel")
+        raise ConfigError("run-ember needs --phase calibrate, full-atlas, repair, expand, mainline, links, wheel or "
+                          "reach-1..3")
     from eddie.pipeline.links_phase import PRODUCTS as LINK_PRODUCTS
 
     link_products = None
@@ -703,6 +706,8 @@ def cmd_run_ember(args: argparse.Namespace) -> int:
         raise ConfigError("--links-figures must be within 0..200")
     if args.wheel_limit is not None and args.wheel_limit < 0:
         raise ConfigError("--wheel-limit must be 0 or more")
+    if args.reach_limit is not None and args.reach_limit < 0:
+        raise ConfigError("--reach-limit must be 0 or more")
     if not 1 <= args.batch_size <= 25:
         raise ConfigError("--batch-size must be within 1..25")
     if args.max_minutes is not None and not 0 < args.max_minutes <= 240:
@@ -721,6 +726,7 @@ def cmd_run_ember(args: argparse.Namespace) -> int:
         max_minutes=args.max_minutes, expand_triage=args.expand_triage, expand_witnesses=args.expand_witnesses,
         mainline_triage=args.mainline_triage, mainline_hops=args.mainline_hops, mainline_figures=not args.no_figures,
         links_products=link_products, links_figures=args.links_figures, wheel_limit=args.wheel_limit,
+        reach_limit=args.reach_limit,
     )
     if args.dry_run:
         from eddie.pipeline.forecast import as_json, forecast, render_forecast
@@ -777,12 +783,64 @@ def cmd_links(args: argparse.Namespace) -> int:
     return 0
 
 
+# --- the reach pass's queue ($0) ---------------------------------------------------------------------------
+
+
+def cmd_reach(args: argparse.Namespace) -> int:
+    """`reach plan` writes the frozen queue of the reach pass (R1 reads the live declarations nearest to Main);
+    `reach status` says, ring by ring, what has been read. Neither calls a model."""
+    from eddie.pipeline import reach_phase
+
+    settings = load_settings()
+    try:
+        if args.action == "plan":
+            if not 1 <= args.batch_size <= 25:
+                raise ConfigError("--batch-size must be within 1..25")
+            if not 1 <= args.max_steps <= 60:
+                raise ConfigError("--max-steps must be within 1..60")
+            info = reach_phase.plan(settings, size=args.batch_size, max_steps=args.max_steps, replace=args.replace)
+            if args.json:
+                _out(json.dumps(info, indent=2))
+                return 0
+            _out(f"reach queue: {info['declarations']:,} declarations in {info['batches']:,} batches of at most "
+                 f"{info['batch_size']} -> {info['path']}")
+            _out(f"  sha256 {info['sha256']}")
+            total = 0
+            for step, ring in sorted(info["rings"].items(), key=lambda kv: int(kv[0])):
+                total += ring["declarations"]
+                _out(f"  step {int(step):>2}  {ring['declarations']:>7,} declarations  {ring['batches']:>5,} batches  "
+                     f"(through this step: {total:,})")
+            return 0
+        info = reach_phase.status(settings, rehearsal=args.rehearsal)
+    except reach_phase.QueueError as exc:
+        raise ConfigError(str(exc)) from exc
+    if args.json:
+        _out(json.dumps(info, indent=2))
+        return 0
+    _out(f"reach queue {info['queue_sha256'][:12]}…{' (rehearsal)' if args.rehearsal else ''}: {info['read']:,} of "
+         f"{info['planned']:,} planned declarations read")
+    for step, ring in sorted(info["rings"].items()):
+        if ring["done"] or ring["parked"] or ring["retry"]:
+            _out(f"  step {step:>2}  read {ring['read']:>7,} of {ring['planned']:>7,}   batches: {ring['done']:,} done "
+                 f"({ring['left_out']:,} declarations left out by their replies), {ring['parked']:,} paid and not "
+                 f"stored, {ring['retry']:,} sent and never billed, {ring['queued']:,} queued")
+    for phase, nano in info["stages_nano"].items():
+        _out(f"  {phase}  spent {format_usd(nano)}")
+    return 0
+
+
 # --- micro-batches (live work, one bounded process at a time) ---------------------------------------------
 
 
 def cmd_microbatch(args: argparse.Namespace) -> int:
+    import datetime as dt
+
     from eddie import paths
-    from eddie.config import RUN_CAP_HARD_CEILING_USD
+    from eddie.config import (
+        DAILY_OVERRIDE_CEILING_USD,
+        DEFAULT_DAILY_CAP_USD,
+        RUN_CAP_HARD_CEILING_USD,
+    )
     from eddie.decompile.phases import DECOMPILE_PHASES
     from eddie.pipeline import microbatch as mb
     from eddie.pipeline.orchestrator import PHASES
@@ -795,6 +853,25 @@ def cmd_microbatch(args: argparse.Namespace) -> int:
     cap = parse_usd(args.session_cap_usd, name="--session-cap-usd")
     if cap <= 0 or cap > RUN_CAP_HARD_CEILING_USD:
         raise ConfigError(f"--session-cap-usd must be above 0 and at most ${RUN_CAP_HARD_CEILING_USD}")
+    daily = stop_line = stop_at = None
+    if args.daily_cap_usd is not None:
+        daily = parse_usd(args.daily_cap_usd, name="--daily-cap-usd")
+        if not DEFAULT_DAILY_CAP_USD < daily <= DAILY_OVERRIDE_CEILING_USD:
+            raise ConfigError(f"--daily-cap-usd must be above ${DEFAULT_DAILY_CAP_USD} (the default needs no flag) and at "
+                              f"most ${DAILY_OVERRIDE_CEILING_USD}")
+        if not check_dated_confirmation(daily, args.confirm_daily):
+            raise ConfigError(f"--daily-cap-usd {daily} needs --confirm-daily {daily}:<today's date>")
+    elif args.confirm_daily:
+        raise ConfigError("--confirm-daily confirms --daily-cap-usd: give both or neither")
+    if args.ledger_stop_usd is not None:
+        stop_line = parse_usd(args.ledger_stop_usd, name="--ledger-stop-usd")
+        if stop_line <= 0 or stop_line > CONTEST_HARD_CEILING_USD:
+            raise ConfigError(f"--ledger-stop-usd must be above 0 and at most ${CONTEST_HARD_CEILING_USD}")
+    if args.stop_at is not None:
+        try:
+            stop_at = dt.datetime.combine(dt.date.today(), dt.time.fromisoformat(args.stop_at))
+        except ValueError as exc:
+            raise ConfigError("--stop-at takes a local time today, HH:MM") from exc
     decompile = args.kind == "decompile"
     allowed = DECOMPILE_PHASES if decompile else tuple(ph for ph in PHASES if ph not in DECOMPILE_PHASES)
     if args.phase not in allowed:
@@ -814,7 +891,10 @@ def cmd_microbatch(args: argparse.Namespace) -> int:
         raise ConfigError(f"no live wrapper at {wrapper}")
     session = mb.Session(kind=args.kind, phase=args.phase, session_cap_nano=usd_to_nano(cap),
                          confirm=args.confirm_session or "", extra=extra, db=Path(args.db).expanduser() if args.db else None,
-                         wrapper=wrapper, calibrate=args.calibrate, max_batches=args.max_batches)
+                         wrapper=wrapper, calibrate=args.calibrate, max_batches=args.max_batches,
+                         daily_cap_nano=usd_to_nano(daily) if daily is not None else None,
+                         confirm_daily=args.confirm_daily or "",
+                         ledger_stop_nano=usd_to_nano(stop_line) if stop_line is not None else None, stop_at=stop_at)
     res = mb.run_session(session, settings, log=_out)
     if args.json:
         _out(json.dumps(res, indent=2, default=str))
@@ -1236,7 +1316,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_budget_status)
     p = budget.add_parser("init", help="create THE canonical ledger + anchor (once)")
     p.add_argument("--dashboard-usd", help="spend Meta's dashboard already shows since Nov 23")
-    p.add_argument("--lifetime-cap-usd", help=f"default from env (8.00), max {CONTEST_HARD_CEILING_USD}")
+    p.add_argument("--lifetime-cap-usd", help=f"default from env ({DEFAULT_LIFETIME_CAP_USD}), max {CONTEST_HARD_CEILING_USD}")
     p.add_argument("--recover", action="store_true", help="re-create a lost ledger (needs --dashboard-usd >= high-water)")
     p.add_argument("--note")
     p.add_argument("--yes", action="store_true", help="skip the typed confirmation (requires --dashboard-usd)")
@@ -1370,7 +1450,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("run-ember", help="the 4-region Ember pipeline: --phase calibrate, then --phase full-atlas")
     p.add_argument("action", nargs="?", default="run", choices=["run", "status", "audit"])
-    p.add_argument("--phase", choices=["calibrate", "full-atlas", "repair", "expand", "mainline", "links", "wheel"])
+    p.add_argument("--phase", choices=["calibrate", "full-atlas", "repair", "expand", "mainline", "links", "wheel",
+                                       "reach-1", "reach-2", "reach-3"])
     p.add_argument("--dry-run", action="store_true", help="forecast the phase's worst case and expected cost; calls nothing")
     p.add_argument("--concurrency", type=int, default=3)
     p.add_argument("--only", help="one chapter slug")
@@ -1386,6 +1467,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--links-figures", type=int, default=15,
                    help="links: figures the phase may start in all, for declarations R1 rated drawable (0..200)")
     p.add_argument("--wheel-limit", type=int, help="wheel: unread chokepoint theorems to plan, at most (default: all)")
+    p.add_argument("--reach-limit", type=int, help="reach: only the first N batches of the frozen queue (default: all)")
     p.add_argument("--no-calibration-pair", action="store_true", help="skip calibrate's checklist-free first draft")
     p.add_argument("--triage-effort", choices=["low", "minimal"], default="low")
     p.add_argument("--arbiter-effort", choices=["high", "xhigh"], default="high")
@@ -1404,6 +1486,19 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_links)
 
+    rc = sub.add_parser("reach", help="the reach pass's frozen queue: R1 reads the live declarations nearest to Main"
+                        ).add_subparsers(dest="action", required=True)
+    p = rc.add_parser("plan", help="$0: write the queue once (data/state/reach_queue.json)")
+    p.add_argument("--max-steps", type=int, default=13, help="plan the rings up to this many steps from Main")
+    p.add_argument("--batch-size", type=int, default=25, help="declarations per R1 call (1..25)")
+    p.add_argument("--replace", action="store_true", help="write it again (refused once any batch was sent)")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_reach)
+    p = rc.add_parser("status", help="$0: per step what is planned, read, parked and queued; per stage what it spent")
+    p.add_argument("--rehearsal", action="store_true", help="the mock rehearsal's database and shadow ledger")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_reach)
+
     mbp = sub.add_parser("microbatch", help="live work in micro-batches: one process per batch, a health check between"
                          ).add_subparsers(dest="action", required=True)
     p = mbp.add_parser("run", help="run a live phase in batches of at most the batch cap ($0.10), each health-checked")
@@ -1415,6 +1510,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--db", help="decompile: the preview database")
     p.add_argument("--calibrate", action="store_true", help="run exactly one batch, then stop for a look")
     p.add_argument("--max-batches", type=int, default=40)
+    p.add_argument("--daily-cap-usd", help="a rolling 24 h cap above the default, for today's batches only (needs "
+                                           "--confirm-daily; never above the code's override ceiling)")
+    p.add_argument("--confirm-daily", help="<daily cap>:<YYYY-MM-DD>: valid on that date only")
+    p.add_argument("--ledger-stop-usd", help="no batch starts if the ledger plus that batch would pass this total")
+    p.add_argument("--stop-at", help="local time today, HH:MM: no batch starts after it, and a batch ends by it")
     p.add_argument("--wrapper", help="default: scripts/ember-live.sh")
     p.add_argument("--json", action="store_true")
     p.add_argument("extra", nargs=argparse.REMAINDER,

@@ -72,7 +72,8 @@ from eddie.pipeline.witness import WitnessJob, run_witness
 from eddie.planner.chapters import chapter_facts, short_title
 from eddie.state.artifacts import ArtifactStore
 
-ATLAS_PHASES = ("calibrate", "full-atlas", "repair", "expand", "mainline", "links", "wheel")
+# reach-1..3: one pass in three stages (eddie/pipeline/reach_phase.py), each with its own phase budget
+ATLAS_PHASES = ("calibrate", "full-atlas", "repair", "expand", "mainline", "links", "wheel", "reach-1", "reach-2", "reach-3")
 PHASES = (*ATLAS_PHASES, *DECOMPILE_PHASES)
 REPAIR_ATTEMPTS = 3  # high-effort attempts the repair phase adds for a flagship with no verified witness
 TRIAGE_MAX = 4_096
@@ -122,6 +123,7 @@ class RunOptions:
     links_products: tuple[str, ...] | None = None  # links: gloss, figure, audit (None: all three)
     links_figures: int = 15  # links: figures this phase may start in all, for declarations R1 rated drawable
     wheel_limit: int | None = None  # wheel: unread chokepoint theorems to plan, at most (None: all of them)
+    reach_limit: int | None = None  # reach: only the first N batches of the frozen queue (None: the whole queue)
     # decompile (eddie/decompile/): which chapters, how many passes, who wrote it, which source budget
     chapters: tuple[int, ...] | None = None
     passes: int = 2
@@ -1088,6 +1090,16 @@ async def execute(ctx: RunContext) -> None:
 
         await wheel(ctx)
         return
+    if ctx.opts.phase.startswith("reach-"):
+        from eddie.pipeline.reach_phase import REACH_PHASES, reach
+
+        if ctx.opts.phase not in REACH_PHASES:
+            raise StopRun(f"no reach stage {ctx.opts.phase!r}", hard=True)
+        await reach(ctx)
+        return
+    if ctx.opts.phase not in ("calibrate", "full-atlas"):
+        # what follows writes chapters and draws figures: a phase name nothing above handled must never get there
+        raise StopRun(f"phase {ctx.opts.phase!r} has no pipeline", hard=True)
     calibrate = ctx.opts.phase == "calibrate"
     probe_keys = [s["step_key"] for s in ctx.store.steps("calibrate") if s["kind"] == "call" and s["step_key"].startswith("probe:")
                   and s["status"] == "done"]
