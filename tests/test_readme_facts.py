@@ -50,6 +50,7 @@ def test_the_readme_calls_the_export_what_it_is():
 
 
 def test_the_readme_stays_short_and_links_only_what_the_repository_has():
-    assert len(README.splitlines()) <= 110
+    # the statement of the problem and of what Eddie did comes first, the details after it
+    assert len(README.splitlines()) <= 120
     for target in re.findall(r"\]\((?!https?://|#)([^)\s]+)\)", README):
         assert (ROOT / target).exists(), f"README links {target}, which is not in the repository"
