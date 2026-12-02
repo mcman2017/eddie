@@ -105,10 +105,11 @@ export function AudioWitness({ audio, spectrogram }: Props) {
   }, []);
 
   useEffect(() => {
-    const onResize = () => paint(position());
-    window.addEventListener("resize", onResize);
+    // the waveform is drawn at the width of its own box, which the window changes and so does the panel's border
+    const observer = new ResizeObserver(() => paint(position()));
+    if (canvasRef.current) observer.observe(canvasRef.current);
     return () => {
-      window.removeEventListener("resize", onResize);
+      observer.disconnect();
       stopSource();
       void ctxRef.current?.close();
       ctxRef.current = null;

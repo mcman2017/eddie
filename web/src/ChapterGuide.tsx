@@ -1,6 +1,6 @@
-import { lazy, Suspense, useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useState, type ReactNode } from "react";
 import { RemarkBadge } from "./RemarkBadge";
-import { api, type ChapterDetail, type ChapterSummary, type ChapterTheorem, type ProofChapter, type Tier } from "./api";
+import { api, type ChapterDetail, type ChapterSummary, type ChapterTheorem, type ProofChapter, type Tier, type Witness } from "./api";
 import { AudioWitness } from "./AudioWitness";
 import { Prose } from "./Prose";
 import { routeText, writeRoute } from "./route";
@@ -98,6 +98,40 @@ export function ChapterGuide({ slug, chapters, onChapter, onSelectDecl, cinema =
   const visuals = d.witnesses.filter((w) => w.kind === "plot" || w.kind === "animation");
   const audio = d.witnesses.filter((w) => w.kind === "audio");
   const spectrograms = d.witnesses.filter((w) => w.kind === "spectrogram");
+  // A chapter shows what was verified. Every render the critic rejected is kept, at the foot of the page, and
+  // the two halves of a redrawn figure point at each other. (#cinema keeps the pairs side by side, as recorded.)
+  const rejected = (w: Witness) => w.status === "rejected";
+  const shownVisuals = cinema ? visuals : visuals.filter((w) => !rejected(w));
+  const shownAudio = cinema ? audio : audio.filter((w) => !rejected(w));
+  const rejectedVisuals = cinema ? [] : visuals.filter(rejected);
+  const rejectedAudio = cinema ? [] : audio.filter(rejected);
+  const rejectedCount = rejectedVisuals.length + rejectedAudio.length;
+  const toWitness = (id: number) => document.getElementById(`witness-${id}`)?.scrollIntoView({ block: "center" });
+  const notes: Record<number, ReactNode> = {};
+  let redrawn = 0;
+  for (const w of shownVisuals) {
+    const before = w.supersedes_id != null ? rejectedVisuals.find((r) => r.id === w.supersedes_id) : undefined;
+    if (w.status !== "verified" || !before) continue;
+    redrawn += 1;
+    notes[w.id] = (
+      <>
+        Redrawn after a rejection:{" "}
+        <button type="button" className="link" data-testid="witness-before" onClick={() => toWitness(before.id)}>
+          the rejected render is at the foot of this page
+        </button>
+        .
+      </>
+    );
+    notes[before.id] = (
+      <>
+        Redrawn and verified:{" "}
+        <button type="button" className="link" data-testid="witness-after" onClick={() => toWitness(w.id)}>
+          see the verified figure above
+        </button>
+        .
+      </>
+    );
+  }
   const text = d.synthesis_md ? (d.source === "seed" ? synopsis(d.synthesis_md, d.badge) : d.synthesis_md) : "";
   // #cinema keeps the guide as it was before proofs existed: no proof, no tabs, nothing new in the frame
   const proof = cinema ? null : (d.proof ?? null);
@@ -243,13 +277,16 @@ export function ChapterGuide({ slug, chapters, onChapter, onSelectDecl, cinema =
 
       {proof && !reading && <LeanSource proof={proof} onSelectDecl={onSelectDecl} />}
 
-      <section className="insp-section">
+      <section className="insp-section" data-testid="guide-witnesses">
         <h2>See it and hear it</h2>
-        {visuals.length > 0 && <WitnessViewer witnesses={visuals} reviews={d.reviews} receipts={d.receipts} />}
-        {audio.map((a) => (
+        {shownVisuals.length > 0 && <WitnessViewer witnesses={shownVisuals} reviews={d.reviews} receipts={d.receipts} notes={notes} />}
+        {shownAudio.map((a) => (
           <AudioWitness key={a.id} audio={a}
             spectrogram={spectrograms.find((s) => s.pair_id === a.id) ?? spectrograms.find((s) => s.id === a.pair_id) ?? null} />
         ))}
+        {!cinema && d.witnesses.length > 0 && shownVisuals.length + shownAudio.length === 0 && (
+          <p className="muted">Nothing drawn or sounded for this chapter has been verified yet. What was rejected is at the foot of this page.</p>
+        )}
         {d.witnesses.length === 0 && (
           <p className="muted">
             Nothing has been drawn or sounded for this chapter yet.{" "}
@@ -280,6 +317,24 @@ export function ChapterGuide({ slug, chapters, onChapter, onSelectDecl, cinema =
             ))}
           </p>
         )
+      )}
+
+      {rejectedCount > 0 && (
+        // The last thing on the page: what was turned down, kept as the record of what was caught. Each render
+        // says who rejected it (the R2 critic, the automatic image checks, a seed demo): this line names no one.
+        <section className="insp-section guide-rejected" data-testid="guide-rejected">
+          <h2>Rejected renders</h2>
+          <p className="guide-note">
+            {rejectedCount === 1 ? "One render of this chapter was rejected. It is" : `${rejectedCount} renders of this chapter were rejected. They are`}{" "}
+            kept here, each with what was caught
+            {redrawn > 0 ? `; ${redrawn === rejectedCount ? (redrawn === 1 ? "it was" : "all were") : `${redrawn} ${redrawn === 1 ? "was" : "were"}`} redrawn into a verified figure above` : ""}.
+          </p>
+          {rejectedVisuals.length > 0 && <WitnessViewer witnesses={rejectedVisuals} reviews={d.reviews} receipts={d.receipts} notes={notes} />}
+          {rejectedAudio.map((a) => (
+            <AudioWitness key={a.id} audio={a}
+              spectrogram={spectrograms.find((s) => s.pair_id === a.id) ?? spectrograms.find((s) => s.id === a.pair_id) ?? null} />
+          ))}
+        </section>
       )}
     </article>
   );
