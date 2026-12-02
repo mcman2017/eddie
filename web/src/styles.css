@@ -2291,14 +2291,39 @@ span.lean-ref {
   color: var(--ink);
 }
 
-.summary-remark-note {
-  margin: 10px 0 0;
-  font-size: 13.5px;
-  color: var(--ink-3);
+/* where the 20 steps come from: said before the overview, with the link to the remark itself */
+.summary-origin {
+  max-width: 760px; /* the overview's measure, so the note and the text below it share an edge */
+  margin: 14px 0 0;
+  padding: 12px 16px 13px;
+  border: 1px solid var(--hair-strong);
+  border-left: 3px solid var(--ink);
+  border-radius: 0 10px 10px 0;
+  background: var(--raised);
+  font-size: 15px;
+  line-height: 1.55;
+  color: var(--ink-2);
 }
 
-.summary-remark-note a {
-  color: var(--ink-2);
+.summary-origin h2 {
+  margin: 0 0 4px;
+  font-size: 15.5px;
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.summary-origin p {
+  margin: 0 0 6px;
+}
+
+.summary-origin p:last-child {
+  margin-bottom: 0;
+}
+
+.summary-origin a {
+  color: var(--ink);
+  font-weight: 600;
+  text-underline-offset: 3px;
 }
 
 .step-intuition {
@@ -2521,4 +2546,301 @@ span.lean-ref {
   margin: 0 0 8px;
   font-size: 18px;
   color: var(--ink);
+}
+
+/* --- the panel as a sidebar (the desktop stage) -------------------------------------------------------
+   Collapsed, it is a rail that names its three sections. Open, it sits on the right at the width its
+   border is dragged to. The two limits are App.tsx's SIDE_MIN and STAGE_MIN: the clamp here holds them
+   when the window shrinks. None of this applies under #cinema or on the compact page. */
+
+.stage-desk {
+  position: relative;
+  --side-now: clamp(500px, var(--side-w, 600px), calc(100% - 480px));
+  grid-template-columns: minmax(0, 1fr) var(--side-now);
+}
+
+.stage-desk.side-closed {
+  grid-template-columns: minmax(0, 1fr) 46px;
+}
+
+.side-desk {
+  position: relative;
+  min-width: 0;
+}
+
+/* put away, the panel keeps its width and its scroll positions out of sight; the rail takes its column */
+.stage-desk.side-closed .side-desk {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: var(--side-now);
+  visibility: hidden;
+  pointer-events: none;
+}
+
+.side-desk > .side-head {
+  grid-row: 1;
+  grid-column: 1;
+}
+
+.side-desk > .side-body,
+.side-desk > .inspector,
+.side-desk > .side-steps {
+  grid-row: 2;
+  grid-column: 1;
+  min-width: 0;
+  min-height: 0;
+}
+
+.side-head {
+  display: flex;
+  align-items: center;
+  border-bottom: 1px solid var(--hair);
+}
+
+.side-head .side-tabs {
+  flex: 1;
+  min-width: 0;
+  align-self: flex-end;
+  padding: 10px 4px 0 24px;
+  border-bottom: 0;
+}
+
+.side-head .side-tabs button {
+  padding: 8px 11px 10px;
+  white-space: nowrap;
+}
+
+.side-collapse,
+.rail-open {
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border: 1px solid var(--hair-strong);
+  border-radius: 8px;
+  background: var(--raised);
+  color: var(--ink-2);
+  cursor: pointer;
+}
+
+.side-collapse {
+  margin: 0 14px 0 6px;
+}
+
+.side-collapse:hover,
+.rail-open:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+
+/* the border: a strip a little wider than the hairline it sits on, with a grip that says it can be dragged */
+.side-resizer {
+  position: absolute;
+  z-index: 8;
+  top: 0;
+  bottom: 0;
+  left: -6px;
+  width: 11px;
+  cursor: col-resize;
+  touch-action: none;
+}
+
+.side-resizer::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 5px;
+  width: 1px;
+  background: transparent;
+}
+
+.side-resizer::after {
+  content: "";
+  position: absolute;
+  top: 50%;
+  left: 2px;
+  width: 7px;
+  height: 46px;
+  margin-top: -23px;
+  border: 1px solid var(--hair-strong);
+  border-radius: 4px;
+  background: var(--raised);
+}
+
+.side-resizer:hover::before,
+.side-resizer:focus-visible::before,
+.side-dragging .side-resizer::before {
+  left: 4px;
+  width: 3px;
+  background: var(--ink);
+}
+
+.side-resizer:hover::after,
+.side-resizer:focus-visible::after,
+.side-dragging .side-resizer::after {
+  border-color: var(--ink);
+}
+
+.side-resizer:focus-visible {
+  outline: none;
+}
+
+/* while the border moves nothing under the pointer reacts, and no text is picked up on the way */
+.side-dragging {
+  cursor: col-resize;
+  user-select: none;
+}
+
+.side-dragging .views,
+.side-dragging .side-desk > :not(.side-resizer) {
+  pointer-events: none;
+}
+
+.side-rail {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  min-height: 0;
+  padding: 10px 0 14px;
+  overflow: hidden;
+  background: var(--raised);
+  border-left: 1px solid var(--hair);
+}
+
+.rail-open {
+  margin-bottom: 8px;
+}
+
+.rail-tab {
+  writing-mode: vertical-rl;
+  padding: 14px 9px 14px 7px;
+  border: 0;
+  border-right: 2px solid transparent;
+  background: none;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--ink-2);
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.rail-tab:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+
+/* the section the panel will open on */
+.rail-tab[aria-current="true"] {
+  color: var(--ink);
+  border-right-color: var(--ink);
+}
+
+/* the proof in 20 steps as a section of the panel: it fills the panel's body and scrolls by itself, and it
+   stays laid out while another section is read, so coming back finds it where it was left */
+.side-steps {
+  position: relative;
+}
+
+.side-steps-off {
+  visibility: hidden;
+  pointer-events: none;
+}
+
+.side-steps .summary-scroll {
+  padding: 22px 32px 56px; /* no view tabs to clear here */
+}
+
+.side-steps .step-card {
+  scroll-margin: 14px 0;
+}
+
+/* one column, for a panel narrower than SummaryView's NARROW_PX (the compact page has its own rules) */
+.summary-narrow .summary-head h1 {
+  font-size: 28px;
+}
+
+.summary-narrow .summary-arc {
+  font-size: 16px;
+}
+
+.summary-narrow .summary-body {
+  display: block;
+}
+
+.summary-narrow .step-card {
+  padding: 12px 14px 10px;
+}
+
+.summary-narrow .step-title {
+  font-size: 17.5px;
+}
+
+.summary-narrow .step-text,
+.summary-narrow .step-meta,
+.summary-narrow .step-intuition,
+.summary-narrow .step-key {
+  margin-left: 0;
+}
+
+.summary-narrow .step-body.has-figure {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+/* a formula wider than the column scrolls inside its own box instead of widening the panel */
+.summary-narrow .math-prose .math-inline,
+.summary-narrow .step-text .math-inline {
+  display: inline-block;
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  vertical-align: bottom;
+}
+
+.summary-narrow .mainline {
+  margin: 4px 0 18px;
+  padding: 14px 14px;
+}
+
+.summary-narrow .mainline-body,
+.summary-narrow .mainline-figures {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.summary-narrow .fig canvas {
+  max-width: 100%;
+}
+
+.summary-narrow .remark-panel,
+.summary-narrow .summary-horizon,
+.summary-narrow .summary-outlook {
+  padding: 12px 14px;
+}
+
+.summary-narrow .remark-row {
+  grid-template-columns: 24px minmax(0, 1fr);
+  gap: 8px;
+}
+
+/* --- a chapter's figures: what was verified first, what was rejected last ----------------------------- */
+
+.witness-note {
+  margin: 4px 0 6px;
+  font-size: 13px;
+  color: var(--ink-3);
+}
+
+.witness-note .link {
+  font-size: inherit;
+  color: var(--ink-2);
+}
+
+.guide-rejected {
+  margin-top: 28px;
+  padding-top: 20px;
+  border-top: 1px solid var(--hair-strong);
 }

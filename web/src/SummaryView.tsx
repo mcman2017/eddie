@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { api, type AuditVerdict, type ProofSummary, type SummaryFigures, type SummaryStep, type Tier } from "./api";
 import { InlineMath, MathProse } from "./MathProse";
 import { RemarkPanel } from "./Remark";
@@ -32,6 +32,9 @@ function provenance(s: ProofSummary): string {
 }
 
 const MainLine = lazy(() => import("./MainLine"));
+
+/** Below this width (the sidebar as it first opens, say) the page is one column, as on the compact page. */
+const NARROW_PX = 900;
 
 const VERDICT_WORD: Record<AuditVerdict, string> = { faithful: "R3 faithful", needs_fix: "R3 needs fix", unfaithful: "R3 unfaithful" };
 
@@ -303,10 +306,13 @@ function StepCard({ s, current, refs, onChapter, onSelectDecl, onJump, onHover, 
 }
 
 /**
- * The proof in 20 steps (#view=summary): the arc, then one card per chapter in the order the proof is
- * built, grouped by act. A card opens its chapter in the guide; its chips go to the proof, to R3's audit
- * and the worked example (the Human proof tab), and the rail shows which steps each one uses.
- * `#view=summary&chapter=<slug>` scrolls to that step, so a take is repeatable.
+ * The proof in 20 steps (#panel=steps; a view on the compact page): where the page comes from, the arc, then
+ * one card per chapter in the order the proof is built, grouped by act. A card opens its chapter in the
+ * guide; its chips go to the proof, to R3's audit and the worked example (the Human proof tab), and the rail
+ * shows which steps each one uses. `#panel=steps&chapter=<slug>` scrolls to that step, so a take is repeatable.
+ *
+ * It lays itself out by its own width, because the panel that holds it can be dragged from a narrow column
+ * to most of the screen: one column below NARROW_PX, the step rail beside the cards above it.
  */
 export default function SummaryView({ active, chapter, onChapter, onSelectDecl, compact }: Props) {
   const [data, setData] = useState<ProofSummary | null>(null);
@@ -315,11 +321,34 @@ export default function SummaryView({ active, chapter, onChapter, onSelectDecl, 
   const [hover, setHover] = useState<number | null>(null);
   const [shown, setShown] = useState<NonNullable<SummaryStep["figure"]> | null>(null);
   const scroller = useRef<HTMLDivElement>(null);
+  const [narrow, setNarrow] = useState(false);
+  // false until the panel's width has been read: the page is not in its layout before that
+  const [fitted, setFitted] = useState(compact);
+  const slim = compact || narrow;
+  const slimRef = useRef(slim);
+  slimRef.current = slim;
 
   useEffect(() => {
     api.summary().then(setData).catch((e: Error) => setError(e.message));
     api.summaryFigures().then(setFigures).catch(() => setFigures(null));
   }, []);
+
+  // measured on the scroller itself, which exists only once the summary has loaded, and before the first
+  // paint, so a narrow panel never shows the wide page for a frame
+  useLayoutEffect(() => {
+    const el = scroller.current;
+    if (!el || compact) return;
+    const fit = () => {
+      const width = el.getBoundingClientRect().width;
+      if (width <= 0) return; // a hidden panel has no width: keep the last layout
+      setNarrow(width < NARROW_PX);
+      setFitted(true);
+    };
+    fit();
+    const observer = new ResizeObserver(fit);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [compact, data]);
 
   const line = useMemo(() => new Set(data?.mainline?.graph?.chapters_on_line ?? []), [data]);
   const notes = useMemo(() => {
@@ -336,15 +365,21 @@ export default function SummaryView({ active, chapter, onChapter, onSelectDecl, 
   const jump = useCallback((step: number) => {
     const el = scroller.current?.querySelector<HTMLElement>(`#summary-step-${step}`);
     if (!el) return;
-    el.scrollIntoView({ block: compact ? "start" : "center" });
+    el.scrollIntoView({ block: slimRef.current ? "start" : "center" });
     el.classList.remove("step-flash");
     void el.offsetWidth; // restart the flash
     el.classList.add("step-flash");
-  }, [compact]);
+  }, []);
 
+  // The page goes to the open chapter's step once for each chapter: a link that names one lands on it, and
+  // coming back from a chapter finds its step. Coming back from anything else finds the page as it was left.
+  // It waits for the layout: a step found in the wide page is somewhere else once the page is one column.
+  const jumped = useRef<number | null>(null);
   useEffect(() => {
-    if (active && current != null) jump(current);
-  }, [active, current, jump]);
+    if (!active || !fitted || current == null || jumped.current === current) return;
+    jumped.current = current;
+    jump(current);
+  }, [active, fitted, current, jump]);
 
   if (error) return <section className="summary summary-empty"><p className="note-error">{error}</p></section>;
   if (!data) return <section className="summary summary-empty"><p className="muted">Opening the summary…</p></section>;
@@ -352,8 +387,11 @@ export default function SummaryView({ active, chapter, onChapter, onSelectDecl, 
   const title = data.title ?? `The proof in ${data.chapters} steps`;
   const v3 = data.format === "v3";
   const slugOf = (c: number) => data.steps.find((x) => x.chapter === c)?.slug;
+  const remark = data.crosswalk?.source ? data.crosswalk : null;
+  const toMilestones = () => document.getElementById("remark-panel")?.scrollIntoView();
   return (
-    <section className="summary" data-testid="summary-view" data-source={data.source} aria-label="The proof in 20 steps">
+    <section className={`summary${narrow && !compact ? " summary-narrow" : ""}`} data-testid="summary-view" data-source={data.source}
+      data-layout={slim ? "column" : "wide"} aria-label="The proof in 20 steps">
       <div className="summary-scroll" ref={scroller}>
         <header className="summary-head">
           <p className="summary-kicker">The Riemann hypothesis, as the Lean archive proves it · {data.chapters} steps</p>
@@ -368,30 +406,46 @@ export default function SummaryView({ active, chapter, onChapter, onSelectDecl, 
               main line{data.provenance?.fix_rounds ? `, after ${data.provenance.fix_rounds} fix round${data.provenance.fix_rounds > 1 ? "s" : ""}` : ""}.
             </p>
           )}
+          {remark?.source && (
+            // where the page comes from, said before anything else is read: the remark is the guide, the Lean the proof
+            <aside className="summary-origin" data-testid="summary-origin" aria-label={`Where these ${data.chapters} steps come from`}>
+              <h2>Where these {data.chapters} steps come from</h2>
+              <p>
+                This proof in {data.chapters} steps is based on {remark.source.author}'s {remark.source.pages}-page remark on the
+                proof:{" "}
+                <a href={remark.source.url} target="_blank" rel="noreferrer" data-testid="summary-origin-link">
+                  read the remark (PDF, {remark.source.pages} pages)
+                </a>
+                . The remark gives {v3 ? "the proof's central idea, which the overview below tells, and " : ""}a list of{" "}
+                {remark.milestones.length} milestones. Each milestone is given here in our paraphrase and checked against the
+                declarations the proof uses (
+                <a href="#remark-panel" data-testid="summary-origin-milestones" onClick={(e) => { e.preventDefault(); toMilestones(); }}>
+                  see the milestones
+                </a>
+                ).
+              </p>
+              <p>
+                The {data.chapters} steps do not follow the {remark.milestones.length} milestones one for one. Each step
+                is one of the {data.chapters} chapters that Eddie divides the Lean archive into, in the order the proof
+                is built, and it shows the milestones its chapter carries.
+              </p>
+            </aside>
+          )}
           {data.arc_md && (
             <div className={`summary-arc${v3 ? " summary-overview" : ""}`} data-testid="summary-arc" data-format={data.format ?? "v1"}>
               {v3 && <h2 data-testid="summary-overview">How the proof works</h2>}
               <MathProse text={data.arc_md} refs={data.refs} onSelectDecl={onSelectDecl} />
             </div>
           )}
-          {data.crosswalk?.source && (
-            <p className="summary-remark-note" data-testid="summary-remark-note">
-              Alongside the Lean: the {data.crosswalk.milestones.length} milestones of {data.crosswalk.source.author}'s
-              remark, in our paraphrase, each checked against the declarations the proof uses ·{" "}
-              <a href="#remark-panel" onClick={(e) => { e.preventDefault(); document.getElementById("remark-panel")?.scrollIntoView(); }}>
-                see the milestones
-              </a>
-            </p>
-          )}
         </header>
         {data.mainline && (
           <Suspense fallback={<p className="muted">Drawing the main line…</p>}>
             <MainLine data={data.mainline} figures={figures} refs={data.refs} onSelectDecl={onSelectDecl} onChapter={onChapter}
-              compact={compact} />
+              compact={slim} />
           </Suspense>
         )}
         <div className="summary-body">
-          {!compact && (
+          {!slim && (
             <aside className="summary-rail">
               <StepRail steps={data.steps} current={current} hover={hover} onJump={jump} onHover={setHover} line={line} />
               <p className="guide-note">An arc joins a step to each chapter it uses; dashed arcs reach a later chapter.

@@ -1,5 +1,6 @@
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import type { Attempt, DeclDetail, Receipt, Witness } from "./api";
+import { routeFlag } from "./route";
 import { StatusMark } from "./StatusMark";
 import { COLORS } from "./theme";
 
@@ -55,16 +56,19 @@ export function ReceiptLine({ receipt }: { receipt: Receipt | null | undefined }
   );
 }
 
-export function WitnessViewer({ witnesses, reviews, receipts, attempts }: {
+export function WitnessViewer({ witnesses, reviews, receipts, attempts, notes }: {
   witnesses: Witness[];
   reviews: DeclDetail["reviews"];
   receipts?: Record<string, Receipt>;
   attempts?: Attempt[];
+  /** a line under a witness, by its id: the chapter guide says where a render's other half is on the page */
+  notes?: Record<number, ReactNode>;
 }) {
   return (
     <>
       {pairWitnesses(witnesses).map((pair) => (
-        <WitnessPair key={`${pair.verified?.id}-${pair.rejected?.id}`} pair={pair} reviews={reviews} receipts={receipts} />
+        <WitnessPair key={`${pair.verified?.id}-${pair.rejected?.id}`} pair={pair} reviews={reviews} receipts={receipts}
+          note={notes?.[(pair.verified ?? pair.rejected)?.id ?? -1]} />
       ))}
       {attempts && attempts.length > 1 && (
         <details className="attempts">
@@ -112,20 +116,29 @@ export function StepFigure({ w, receipts }: {
   );
 }
 
-function WitnessPair({ pair, reviews, receipts }: { pair: Pair; reviews: DeclDetail["reviews"]; receipts?: Record<string, Receipt> }) {
+function WitnessPair({ pair, reviews, receipts, note }: {
+  pair: Pair;
+  reviews: DeclDetail["reviews"];
+  receipts?: Record<string, Receipt>;
+  note?: ReactNode;
+}) {
   const both = !!(pair.verified && pair.rejected);
   // a pair opens as before and after: the contrast between the two renders is the point
   const [mode, setMode] = useState<Mode>(both ? "both" : pair.verified ? "verified" : "rejected");
   const shown = mode === "rejected" ? pair.rejected : pair.verified;
   const rejectedReview = pair.rejected ? reviews.find((r) => r.witness_id === pair.rejected?.id) : undefined;
+  // The critic's reasons repeat the measured defects, so each is said once. (#cinema keeps the list as recorded.)
+  const all = pair.rejected ? [...pair.rejected.defects, ...(rejectedReview?.reasons ?? [])] : [];
+  const caught = routeFlag("cinema") ? all : [...new Set(all)];
   const modes: [Mode, string][] = [
     ["both", "Before and after"],
     ["rejected", "Rejected by R2"],
     ["verified", "Verified"],
   ];
 
+  const lead = pair.verified ?? pair.rejected;
   return (
-    <div className="witness">
+    <div className="witness" id={lead ? `witness-${lead.id}` : undefined} data-testid="witness" data-status={lead?.status}>
       {both && (
         <div className="segmented" role="tablist" aria-label="Which render to show">
           {modes.map(([m, label]) => (
@@ -144,6 +157,7 @@ function WitnessPair({ pair, reviews, receipts }: { pair: Pair; reviews: DeclDet
         shown && <Figure w={shown} />
       )}
       {shown?.caption && <p className="witness-caption">{shown.caption}</p>}
+      {note && <p className="witness-note" data-testid="witness-note">{note}</p>}
       {shown?.call_id && <ReceiptLine receipt={receipts?.[shown.call_id]} />}
       {mode !== "verified" && pair.rejected && (
         <div className="defects">
@@ -155,8 +169,8 @@ function WitnessPair({ pair, reviews, receipts }: { pair: Pair; reviews: DeclDet
                 : "What the R2 critic caught"}
           </p>
           <ul>
-            {[...pair.rejected.defects, ...(rejectedReview?.reasons ?? [])].map((d) => (
-              <li key={d}>{d}</li>
+            {caught.map((d, i) => (
+              <li key={`${i}-${d}`}>{d}</li>
             ))}
           </ul>
         </div>

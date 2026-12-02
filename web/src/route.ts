@@ -2,13 +2,16 @@
 // declaration never drops the view, the chapter or the shot.
 //
 //   #view=strip|wheel  #mode=strip|wave  #pop=dead|compare  #bands=<n>  #chapter=<slug>
+//   #panel=guide|decl|steps (the open section of the panel: the chapter guide, a declaration, the proof in
+//     20 steps; without it the panel opens only for a link that names a chapter or a declaration. An older
+//     #view=summary opens the 20 steps, which the compact page still shows as a view)
 //   #shot=1..5 (a shot of the visual tour)  #cam=dive|finale (older camera presets)
 //   #decl=<id>  #node=<id>
 //   #cinema (a bare flag: the capture layout, with the drawer and the controls put away)
 //   #freeze=<seconds>  #tour=<seconds> (deterministic screenshots: a frozen clock, a tour frame)
 //   #guide=audit (a decompiled chapter's Lean audit view instead of its proof)
 
-export type RouteKey = "view" | "mode" | "chapter" | "cam" | "shot" | "tour" | "cinema" | "decl" | "node" | "freeze" | "pop" | "bands" | "guide";
+export type RouteKey = "view" | "mode" | "chapter" | "cam" | "shot" | "tour" | "cinema" | "decl" | "node" | "freeze" | "pop" | "bands" | "guide" | "panel";
 
 export function readRoute(): URLSearchParams {
   return new URLSearchParams(window.location.hash.slice(1));

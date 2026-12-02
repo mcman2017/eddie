@@ -2,8 +2,9 @@
 // Drives headless Chrome over the DevTools protocol to check the 3D critical strip end to end:
 // WebGL comes up on a light sky, every mode and camera preset renders, a beacon click opens its
 // chapter, the visual tour and its five shots land on their frames (and the tour and its voice start
-// with the click), the findings card opens on top, Eddie in the top bar goes home, the capture layout
-// puts the drawer away, and nothing logs an error. Loopback only; needs Node 22+ (built-in
+// with the click), the findings card opens on top, Eddie in the top bar goes home, the panel starts as a
+// rail and opens as a sidebar whose border drags, a chapter shows what was verified before what was
+// rejected, the capture layout puts the drawer away, and nothing logs an error. Loopback only; needs Node 22+ (built-in
 // WebSocket and fetch) and a running app (make api after npm --prefix web run build, or make dev).
 //
 //   node scripts/verify_strip.mjs [--base http://127.0.0.1:8765] [--out data/verify] [--port 9333]
@@ -164,6 +165,29 @@ async function main() {
     await send("Input.dispatchMouseEvent", { type: "mouseReleased", x: x + 150, y: y + 36, button: "left", clickCount: 1 });
   };
 
+  // the panel of the desktop stage: collapsed to a rail or open as a sidebar, where it is and how wide
+  const sidebar = () => evaluate(`(() => { const stage = document.querySelector('.stage'), a = document.querySelector('.side'), box = a.getBoundingClientRect();
+    const host = document.querySelector('.strip-host'), rail = document.querySelector('[data-testid=side-rail]');
+    return { side: stage.dataset.side ?? null, left: Math.round(box.left), width: Math.round(box.width), hidden: a.inert && getComputedStyle(a).visibility === 'hidden',
+             host: host ? Math.round(host.getBoundingClientRect().width) : 0, rail: rail ? Math.round(rail.getBoundingClientRect().width) : 0,
+             tab: document.querySelector('.side-tabs [role=tab][aria-selected=true]')?.textContent ?? '', hash: location.hash }; })()`);
+  // the 3D view's drawing buffer is as wide as the box it is shown in (it follows the panel's border)
+  const viewFits = "(() => { const h = document.querySelector('.strip-host'), c = h?.querySelector('canvas'); return !!c && Math.abs(c.width - h.clientWidth) <= 1; })()";
+  // drags the border between the view and the panel to x, as a hand would: press on it, move in steps, let go
+  const dragBorder = async (x) => {
+    const from = await evaluate("(() => { const r = document.querySelector('[data-testid=side-resizer]')?.getBoundingClientRect(); return r ? [r.left + r.width / 2, r.top + r.height / 2] : null; })()");
+    if (!from) return false;
+    await send("Input.dispatchMouseEvent", { type: "mouseMoved", x: from[0], y: from[1], button: "none" });
+    await send("Input.dispatchMouseEvent", { type: "mousePressed", x: from[0], y: from[1], button: "left", clickCount: 1 });
+    for (let k = 1; k <= 8; k++) await send("Input.dispatchMouseEvent", { type: "mouseMoved", x: from[0] + ((x - from[0]) * k) / 8, y: from[1] + 3 * k, button: "left", buttons: 1 });
+    await send("Input.dispatchMouseEvent", { type: "mouseReleased", x, y: from[1] + 24, button: "left", clickCount: 1 });
+    return true;
+  };
+  // where a step of the 20 steps is drawn, against the panel section that scrolls it
+  const stepInView = (step) => evaluate(`(() => { const r = document.querySelector('[data-testid=summary-step][data-step="${step}"]')?.getBoundingClientRect(), s = document.querySelector('.side-steps')?.getBoundingClientRect();
+    return !!r && !!s && r.top >= s.top - 2 && r.top < s.bottom; })()`);
+  const stepsBack = "(() => { const s = document.querySelector('.side-steps'); return !!s && !s.classList.contains('side-steps-off') && document.querySelector('.stage').dataset.side === 'open'; })()";
+
   await send("Page.enable");
   await send("Runtime.enable");
   await send("Log.enable");
@@ -230,11 +254,11 @@ async function main() {
   await sleep(100);
   await shot("01-strip-overview");
 
-  // 1b) below about 1900 px wide the findings card opens over the caption (and below about 1520 over
-  //     the film card): it must be the box on top. The caption takes no pointer events, so it is given
-  //     them for the probe only; elementFromPoint then names whichever box is painted on top.
+  // 1b) with the panel open, below about 1900 px wide the findings card opens over the caption (and below
+  //     about 1520 over the film card): it must be the box on top. The caption takes no pointer events, so it
+  //     is given them for the probe only; elementFromPoint then names whichever box is painted on top.
   await send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
-  await open("freeze=12.5");
+  await open("freeze=12.5&panel=guide");
   await ready();
   check(await click("[data-testid=findings-toggle]"), "opened the findings card at 1440x900");
   await sleep(150);
@@ -255,11 +279,119 @@ async function main() {
     };
     return { caption: probe('.strip-caption'), film: probe('.film-card, .film-pill') };
   })()`);
-  check(onTop.caption === "card", `at 1440 px the findings card opens over the caption (at their overlap: ${onTop.caption})`);
+  check(onTop.caption === "card", `at 1440 px, beside the open panel, the findings card opens over the caption (at their overlap: ${onTop.caption})`);
   check(onTop.film === "card" || onTop.film === "apart" || onTop.film === "absent", `at 1440 px the findings card opens over the film card (${onTop.film})`);
   await shot("21b-findings-1440");
   check(await click("[data-testid=findings-toggle]"), "closed the findings card at 1440x900");
   await send("Emulation.setDeviceMetricsOverride", { width: 1920, height: 1080, deviceScaleFactor: 1, mobile: false });
+
+  // 1c) the panel is a sidebar. The start page has it collapsed to a rail that names its three sections; a
+  //     section opens it on the right, pushing the view; its border drags (left for a wider panel, right for a
+  //     narrower one) between two limits; the collapse button puts it away. All on a live page, never frozen:
+  //     the 3D view has to follow every width by itself.
+  const sum = await evaluate("fetch('/api/summary').then(r => r.json())");
+  const W = 1920;
+  await open("");
+  await ready();
+  let sb = await sidebar();
+  const railNames = await evaluate("[...document.querySelectorAll('[data-testid=side-rail] .rail-tab')].map((b) => b.textContent)");
+  check(sb.side === "closed" && sb.hidden && sb.rail > 0 && sb.host + sb.rail === W && !/panel=/.test(sb.hash),
+    `the start page keeps the panel collapsed: the view is ${sb.host} px wide beside a ${sb.rail} px rail`);
+  check(railNames.join("|") === "Chapter guide|Declaration|Proof in 20 steps", `the rail names the panel's three sections (${railNames.join(", ")})`);
+  check(await evaluate("document.querySelectorAll('.view-tabs [role=tab]').length === 2 && !document.querySelector('[data-testid=view-summary]')"),
+    "the stage's tabs are the strip and the wheel: the 20 steps are no longer a button there");
+  await shot("28-panel-collapsed");
+  check(await click("[data-testid=rail-steps]"), "clicked Proof in 20 steps on the rail");
+  await until(`document.querySelectorAll('[data-testid=summary-step]').length === ${sum.steps.length} && ${stepsBack}`, "the panel to open on the 20 steps");
+  await until(viewFits, "the 3D view to follow the opened panel");
+  sb = await sidebar();
+  check(sb.side === "open" && !sb.hidden && sb.left + sb.width === W && sb.width === 600 && sb.host === W - 600 && /Proof in 20 steps/.test(sb.tab) && /panel=steps/.test(sb.hash),
+    `it opens on the right, ${sb.width} px wide, and pushes the view to ${sb.host} px; its section is in the URL (${sb.hash})`);
+  check((await evaluate("[...document.querySelectorAll('.side-tabs [role=tab]')].map((b) => b.textContent).join('|')")) === "Chapter guide|Declaration|Proof in 20 steps",
+    "Proof in 20 steps is a section of the panel, beside Declaration");
+  check(await evaluate("document.querySelector('[data-testid=summary-view]').dataset.layout === 'column' && !document.querySelector('[data-testid=step-rail]')"),
+    "at that width the 20 steps read as one column");
+  await sleep(300);
+  await shot("29-panel-steps");
+  // where the 20 steps come from: said ahead of the overview, with a link to the remark itself
+  if (sum.crosswalk?.source) {
+    const src = sum.crosswalk.source;
+    const origin = await evaluate(`(() => { const o = document.querySelector('[data-testid=summary-origin]'); if (!o) return null;
+      const a = o.querySelector('[data-testid=summary-origin-link]'), head = document.querySelector('[data-testid=summary-arc]');
+      const r = o.getBoundingClientRect(), s = document.querySelector('.side').getBoundingClientRect();
+      return { text: o.textContent, href: a?.getAttribute('href') ?? '', target: a?.target ?? '', rel: a?.rel ?? '',
+               first: !head || !!(o.compareDocumentPosition(head) & Node.DOCUMENT_POSITION_FOLLOWING), inside: r.left >= s.left && r.right <= s.right + 1 }; })()`);
+    check(!!origin && origin.href === src.url && origin.target === "_blank" && /noreferrer/.test(origin.rel),
+      `the 20 steps say where they come from, with a link to the remark itself (${origin?.href})`);
+    check(!!origin && origin.text.includes(src.author) && origin.text.includes(`${src.pages}-page`) && origin.text.includes(`${sum.crosswalk.milestones.length} milestones`) && origin.first && origin.inside,
+      `the note names ${src.author}'s ${src.pages}-page remark and its ${sum.crosswalk.milestones.length} milestones, ahead of the overview`);
+    check(!!origin && !/claude|anthropic|openai/i.test(origin.text), "the note names no assistant or company");
+    check(await click("[data-testid=summary-origin-milestones]"), "clicked 'see the milestones' in the note");
+    if (await until("(() => { const p = document.querySelector('[data-testid=remark-panel]')?.getBoundingClientRect(), s = document.querySelector('.side-steps').getBoundingClientRect(); return !!p && p.top >= s.top - 2 && p.top < s.bottom; })()", "the milestones to come into view")) {
+      check(true, "'see the milestones' goes to the remark's milestones, each checked against the Lean");
+    }
+  }
+  // the border: left for a wider panel (the 20 steps go from one column to the wide page with its step rail),
+  // right for a narrower one, and neither side is squeezed past its limit
+  check(await dragBorder(W - 1000), "dragged the border to the left");
+  await until("document.querySelector('[data-testid=summary-view]').dataset.layout === 'wide'", "the wide page of the 20 steps");
+  await until(viewFits, "the 3D view to follow the border");
+  sb = await sidebar();
+  check(Math.abs(sb.width - 1000) <= 2 && sb.left + sb.width === W && Math.abs(sb.host - (W - 1000)) <= 2,
+    `dragging the border to the left widens the panel (${sb.width} px) and narrows the view (${sb.host} px)`);
+  if (sum.mainline?.graph) {
+    check((await evaluate("document.querySelectorAll('[data-testid=rail-mainline]').length")) === sum.mainline.graph.chapters_on_line.length,
+      "on the wide page the step rail rings every chapter on the main line");
+  }
+  await evaluate("document.querySelector('.summary-scroll').scrollTo(0, 0)");
+  await sleep(300);
+  await shot("30-panel-wide");
+  check(await dragBorder(W - 20), "dragged the border to the right, past the panel's least width");
+  await sleep(250);
+  await until(viewFits, "the 3D view to follow the border back");
+  sb = await sidebar();
+  const least = Number(await evaluate("document.querySelector('[data-testid=side-resizer]').getAttribute('aria-valuemin')"));
+  check(sb.width === least && sb.left + sb.width === W && (await evaluate("(() => { const t = document.querySelector('.side-tabs'); return t.scrollWidth <= t.clientWidth; })()")),
+    `dragging it to the right narrows the panel, never below ${least} px, where its three tabs still fit`);
+  check(await evaluate("(() => { const s = document.querySelector('.summary-scroll'); return document.querySelector('[data-testid=summary-view]').dataset.layout === 'column' && s.scrollWidth <= s.clientWidth; })()"),
+    "at its narrowest the 20 steps are one column with nothing cut off");
+  check(await dragBorder(40), "dragged the border far to the left");
+  await sleep(250);
+  sb = await sidebar();
+  check(sb.host >= 480 && sb.host <= 482 && sb.left + sb.width === W, `however far the border is dragged, the view keeps ${sb.host} px`);
+  await evaluate("document.querySelector('[data-testid=side-resizer]').focus()");
+  await press("End", 35);
+  const keyEnd = await until(`Math.round(document.querySelector('.side').getBoundingClientRect().width) === ${least}`, "End to take the panel to its least width");
+  await press("ArrowLeft", 37);
+  const keyLeft = await until(`Math.round(document.querySelector('.side').getBoundingClientRect().width) === ${least + 32}`, "the left arrow to widen the panel one step");
+  await press("Enter", 13);
+  const keyEnter = await until("Math.round(document.querySelector('.side').getBoundingClientRect().width) === 600", "Enter to give the panel its first width");
+  if (keyEnd && keyLeft && keyEnter) check(true, "the border answers the keyboard too: End, the left arrow and Enter");
+  // put away and brought back, the panel is as it was left: its section, its width, its place on the page
+  await evaluate("document.querySelector('.summary-scroll').scrollTo(0, 2400)");
+  await sleep(200);
+  const leftAt = await evaluate("document.querySelector('.summary-scroll').scrollTop");
+  check(await click("[data-testid=side-collapse]"), "clicked the collapse button");
+  await until("document.querySelector('.stage').dataset.side === 'closed'", "the panel to collapse");
+  sb = await sidebar();
+  check(sb.hidden && sb.host + sb.rail === W && !/panel=/.test(sb.hash) && (await evaluate("document.activeElement?.dataset.testid === 'side-open'")),
+    "collapsed, the panel gives its width back to the view and leaves the URL, and the focus is on the button that reopens it");
+  check(await click("[data-testid=side-open]"), "clicked the rail's open button");
+  await until(stepsBack, "the panel to reopen");
+  sb = await sidebar();
+  check(/Proof in 20 steps/.test(sb.tab) && sb.width === 600 && leftAt > 0 && (await evaluate("document.querySelector('.summary-scroll').scrollTop")) === leftAt,
+    `it reopens on the section, at the width and at the place it was left (${leftAt} px down the 20 steps)`);
+  check(await click("[data-testid=side-tab-decl]"), "switched to the Declaration section");
+  await until("!!document.querySelector('.side .inspector')", "the inspector");
+  check(await click("[data-testid=side-tab-steps]"), "back to the 20 steps");
+  await until(stepsBack, "the 20 steps to come back");
+  check((await evaluate("document.querySelector('.summary-scroll').scrollTop")) === leftAt, "another section and back: the 20 steps are still where they were left");
+  // an older link: #view=summary had the 20 steps on the stage. It opens them in the panel and is rewritten.
+  await open("view=summary");
+  await until(`document.querySelectorAll('[data-testid=summary-step]').length === ${sum.steps.length} && /panel=steps/.test(location.hash)`, "an older #view=summary link to open the 20 steps");
+  sb = await sidebar();
+  check(sb.side === "open" && /Proof in 20 steps/.test(sb.tab) && !/view=summary/.test(sb.hash), `an older #view=summary link opens the 20 steps in the panel and becomes ${sb.hash}`);
+
 
   // 2) every deterministic state
   const shots = [
@@ -348,9 +480,32 @@ async function main() {
     check(await evaluate("!document.querySelector('[data-testid=stub-badge]') && !!document.querySelector('[data-testid=source-badge]')"),
       `a chapter written by ${lastSource} carries its source badge, not the stub badge`);
   }
-  check((await evaluate("document.querySelectorAll('.guide .figure').length")) >= 1, "the Main chapter shows its witnesses");
-  check((await evaluate("!!document.querySelector('.guide .segmented')")), "the rejected-vs-verified toggle is present");
+  sb = await sidebar();
+  check(sb.side === "open" && /Chapter guide/.test(sb.tab) && /panel=guide/.test(sb.hash), "a link that names a chapter opens the panel on that chapter");
+  // a chapter shows what was verified; every render that was rejected is kept as the last thing on the page
+  const made = await evaluate(`fetch('/api/chapters/${last}').then((r) => r.json()).then((c) => { const w = c.witnesses.filter((x) => ['plot', 'animation', 'audio'].includes(x.kind));
+    return { kept: w.filter((x) => x.status !== 'rejected').length, rejected: w.filter((x) => x.status === 'rejected').length }; })`);
+  const laid = await evaluate(`(() => { const g = document.querySelector('[data-testid=chapter-guide]'), top = g.querySelector('[data-testid=guide-witnesses]'), foot = g.querySelector('[data-testid=guide-rejected]');
+    return { shown: top.querySelectorAll('.figure, .audio').length, topRejected: top.querySelectorAll('.figure-rejected').length,
+             foot: foot ? foot.querySelectorAll('.figure-rejected, .audio').length : 0, footOther: foot ? foot.querySelectorAll('.figure:not(.figure-rejected)').length : 0,
+             caught: foot ? foot.querySelectorAll('.defects').length : 0, pairs: g.querySelectorAll('.segmented, .witness-pair').length,
+             last: foot ? g.lastElementChild === foot && top.getBoundingClientRect().bottom <= foot.getBoundingClientRect().top : true }; })()`);
+  check(laid.shown >= 1 && laid.shown === made.kept && laid.topRejected === 0 && laid.pairs === 0,
+    `the Main chapter's figures are the ${laid.shown} that were not rejected, with no rejected render among them`);
+  check(laid.foot === made.rejected && laid.footOther === 0 && laid.last && (made.rejected === 0 || laid.caught > 0),
+    `its ${made.rejected} rejected renders are the last thing on the page, with what was caught`);
   await shot("10-chapter-main");
+  if (await evaluate("!!document.querySelector('[data-testid=witness-before]')")) {
+    const shownIn = (sel) => evaluate(`(() => { const s = document.querySelector('.side-body').getBoundingClientRect(); return [...document.querySelectorAll(${JSON.stringify(sel)})].some((w) => { const r = w.getBoundingClientRect(); return r.bottom > s.top + 40 && r.top < s.bottom - 40; }); })()`);
+    check(await click("[data-testid=witness-before]"), "clicked a redrawn figure's link to the render it replaced");
+    await sleep(300);
+    check(await shownIn("[data-testid=guide-rejected] [data-testid=witness]"), "the rejected render comes into view, at the foot of the page");
+    await shot("10a-chapter-rejected");
+    check(await click("[data-testid=witness-after]"), "clicked the rejected render's link to its verified redraw");
+    await sleep(300);
+    check(await shownIn("[data-testid=guide-witnesses] [data-testid=witness]"), "the verified figure comes back into view");
+  }
+  await evaluate("document.querySelector('.side-body').scrollTo(0, 0)");
 
   // 3b) a decompiled proof chapter: KaTeX math, Lean tags that open declarations, the audit view, the deep link
   if (lastDetail.proof) {
@@ -391,6 +546,7 @@ async function main() {
   const pickIndex = Math.min(6, chapters.length - 2);
   check(await click(`[data-testid="beacon"][data-chapter="${pickIndex + 1}"]`), `clicked beacon ${pickIndex + 1}`);
   await until(`document.querySelector('[data-testid=chapter-guide]')?.dataset.slug === ${JSON.stringify(chapters[pickIndex][0])}`, "the clicked chapter to open");
+  check((await sidebar()).side === "open", "a beacon opens the collapsed panel on its chapter");
   await until("window.__eddieStrip.settled()", "the flight to finish");
   const after = (await evaluate("window.__eddieStrip.state()")).camera;
   check(Math.hypot(after[0] - before[0], after[1] - before[1], after[2] - before[2]) > 3, "the camera flew to the beacon");
@@ -422,8 +578,8 @@ async function main() {
   await until("location.hash === '' && !!document.querySelector('[data-testid=atlas-contents]') && document.documentElement.dataset.strip === 'ready' && window.__eddieStrip.settled()", "Eddie to load the start page");
   const home = await evaluate("({ s: window.__eddieStrip.state(), url: location.pathname + location.search + location.hash, tab: document.querySelector('.view-tabs [role=tab][aria-selected=true]')?.textContent ?? '' })");
   const homeOff = Math.hypot(...home.s.camera.map((v, i) => v - before[i]));
-  check(home.url === "/" && home.s.morph === 0 && /3D/.test(home.tab) && homeOff < 0.01,
-    `Eddie opens the start page: no chapter, the zeta strip, the opening camera (${homeOff.toFixed(3)} from a fresh load's)`);
+  check(home.url === "/" && home.s.morph === 0 && /3D/.test(home.tab) && homeOff < 0.01 && (await sidebar()).side === "closed",
+    `Eddie opens the start page: no chapter, the panel collapsed, the zeta strip, the opening camera (${homeOff.toFixed(3)} from a fresh load's)`);
   await shot("11b-home-after-eddie");
 
   // 5b) the visual tour, frame by frame. A frozen page can be put on any frame of the tour, so
@@ -476,6 +632,8 @@ async function main() {
   await until(`document.querySelector('[data-testid=chapter-guide]')?.dataset.slug === ${JSON.stringify(last)} && window.__eddieStrip.tour().t === null`, "the tour to end by opening the last chapter", 30000);
   const ended = await evaluate("window.__eddieStrip.state()");
   check(ended.morph === 0 && (await evaluate("location.hash")).includes("shot=5"), "the tour ends on the zeta strip at the summit");
+  await until(viewFits, "the 3D view to follow the panel the tour opened");
+  check((await sidebar()).side === "open", "the tour ends by opening the collapsed panel on the last chapter");
 
   // 5d) the capture layout: top bar, canvas, legend and caption; the drawer comes in with the last chapter
   await open("cinema&freeze=12.5");
@@ -631,10 +789,10 @@ async function main() {
     check(await evaluate("!document.querySelector('[data-testid=film-card], [data-testid=film-pill]')"), "no film yet: the card stays hidden");
   }
 
-  // 6b) the proof in 20 steps (#view=summary): every step, its provenance said plainly, a step opens its
-  //     chapter, a chip opens the human proof, and #cinema never shows any of it
-  const sum = await evaluate("fetch('/api/summary').then(r => r.json())");
-  await open("view=summary");
+  // 6b) the proof in 20 steps (#panel=steps, a section of the panel): every step, its provenance said plainly,
+  //     a step opens its chapter in the guide and the 20 steps are still there to come back to, a chip opens
+  //     the human proof, and #cinema never shows any of it
+  await open("panel=steps");
   await until(`document.querySelectorAll('[data-testid=summary-step]').length === ${sum.steps.length}`, "the summary's steps");
   check(true, `the summary shows ${sum.steps.length} steps (source ${sum.source})`);
   const badge = await evaluate("document.querySelector('[data-testid=summary-badge]')?.textContent ?? ''");
@@ -646,11 +804,17 @@ async function main() {
     check(sumMath.errors === 0, "the summary typesets without a KaTeX error");
   }
   const pick = sum.steps[Math.min(2, sum.steps.length - 1)];
+  await sleep(300);
+  await shot("24-summary");
   check(await click(`[data-testid=summary-step][data-step="${pick.step}"] [data-testid=summary-step-open]`), `clicked step ${pick.step}`);
   await until(`document.querySelector('[data-testid=chapter-guide]')?.dataset.slug === ${JSON.stringify(pick.slug)}`, "the step to open its chapter");
-  check((await evaluate("location.hash")).includes(`chapter=${pick.slug}`) && (await evaluate("location.hash")).includes("view=summary"),
-    "the step's chapter is in the URL and the summary stays on stage");
-  await shot("24-summary");
+  sb = await sidebar();
+  check(sb.hash.includes(`chapter=${pick.slug}`) && /panel=guide/.test(sb.hash) && /Chapter guide/.test(sb.tab),
+    "the step's chapter opens in the chapter guide, and both are in the URL");
+  check(await click("[data-testid=side-tab-steps]"), "back to the 20 steps from the chapter");
+  await until(`${stepsBack} && document.querySelector('[data-testid=summary-step][data-step="${pick.step}"]')?.classList.contains('step-current')`, "the 20 steps to come back");
+  await sleep(200);
+  check(await stepInView(pick.step), `back from the chapter, the 20 steps are at step ${pick.step}, marked as the open chapter`);
   const withHuman = sum.steps.find((s) => s.has_proof && (s.audit || s.has_example));
   if (withHuman) {
     const chip = withHuman.audit ? "step-audit" : "step-example";
@@ -665,7 +829,7 @@ async function main() {
   }
   // 6b') book v3: the overview, each step's intuition and key formula, Deep dive, the remark's milestones
   if (sum.format === "v3") {
-    await open("view=summary");
+    await open("panel=steps");
     await until(`document.querySelectorAll('[data-testid=summary-step]').length === ${sum.steps.length}`, "the summary's steps (v3)");
     check(await evaluate("!!document.querySelector('[data-testid=summary-overview]')"), "v3: 'How the proof works' heads the summary");
     const keyed = sum.steps.filter((s) => s.key_tex).length;
@@ -686,7 +850,7 @@ async function main() {
     await shot("24b-summary-deep-dive");
   }
   if (sum.crosswalk) {
-    await open("view=summary");
+    await open("panel=steps");
     await until("document.querySelectorAll('[data-testid=remark-row]').length > 0", "the remark's milestones");
     const rows = await evaluate("document.querySelectorAll('[data-testid=remark-row]').length");
     check(rows === sum.crosswalk.milestones.length, `the remark panel lists its ${sum.crosswalk.milestones.length} milestones (${rows})`);
@@ -705,20 +869,20 @@ async function main() {
     const noted = sum.steps.find((s) => (s.remark ?? []).length > 0 && s.has_proof);
     const bare = sum.steps.find((s) => (s.remark ?? []).length === 0 && s.has_proof);
     if (noted) {
-      await open(`view=summary&chapter=${noted.slug}&guide=human`);
+      await open(`view=summary&chapter=${noted.slug}&guide=human`); // an older link: with guide=… it was read in the guide
       await until("!!document.querySelector('[data-testid=human-proof]')", "the human proof of a chapter with milestones");
       check(await evaluate("document.querySelectorAll('[data-testid=remark-strip-item]').length") === noted.remark.length,
         `the human proof of chapter ${noted.chapter} shows where it sits in the remark`);
     }
     if (bare) {
-      await open(`view=summary&chapter=${bare.slug}&guide=human`);
+      await open(`chapter=${bare.slug}&guide=human`);
       await until("!!document.querySelector('[data-testid=human-proof]')", "the human proof of a chapter without milestones");
       check(await evaluate("!document.querySelector('[data-testid=remark-strip]')"), `chapter ${bare.chapter} carries no milestone and shows no empty strip`);
     }
   }
   // 6b-4) book v4: each step in four beats (setup, key trick, why it closes, hands on) and the chapters it hands to
   if (sum.beats) {
-    await open("view=summary");
+    await open("panel=steps");
     await until(`document.querySelectorAll('[data-testid=summary-step]').length === ${sum.steps.length}`, "the summary's steps (v4)");
     const withBeats = sum.steps.filter((s) => s.setup_md && s.trick_md && s.closes_md && s.hands_md).length;
     await until(`document.querySelectorAll('[data-testid=step-beats]').length === ${withBeats}`, "every step's four beats");
@@ -747,6 +911,9 @@ async function main() {
       const id = sum.refs[drawn.figure.decl_full_name].decl_id;
       await open(`view=summary&decl=${id}`);
       await until("!!document.querySelector('[data-testid=inspector-step-figure]')", "the Inspector's step figure");
+      sb = await sidebar();
+      check(sb.side === "open" && /Declaration/.test(sb.tab) && /panel=decl/.test(sb.hash) && !/view=summary/.test(sb.hash),
+        `a link that names a declaration opens the panel on it (an older #view=summary&decl link becomes ${sb.hash})`);
       const fig = await evaluate("(() => { const e = document.querySelector('[data-testid=inspector-step-figure]'); const img = e.querySelector('img'); return { text: e.textContent, img: !!img }; })()");
       check(fig.img && fig.text.includes(`Drawn for step ${drawn.step} of the proof in 20 steps`), `the Inspector shows the figure drawn for step ${drawn.step}, for its own declaration, and says so`);
       check(await evaluate("!!document.querySelector('[data-testid=r3-audit]')"), "that declaration opens to R3's audited explanation, not a bare signature");
@@ -755,7 +922,7 @@ async function main() {
   }
   const remarkLine = await evaluate("fetch('/api/summary/figures').then(r => r.json()).then(d => (d.remark && d.remark.text) || '')");
   check(!/claude|anthropic|openai/i.test(remarkLine), "the main line's line from the remark names no assistant or company");
-  await open("view=summary");
+  await open("panel=steps");
   await until(`document.querySelectorAll('[data-testid=summary-step]').length === ${sum.steps.length}`, "the summary again");
   const uses = sum.steps.find((s) => s.uses.length > 0);
   if (uses) {
@@ -767,7 +934,7 @@ async function main() {
   // 6c) the main line and the summary's figures: the diagram of exact Lean paths, the √x ceiling and ζ in polar
   // form, each figure moved by a live (unfrozen) control, the step thumbnails and the summary's own R3 verdict
   if (sum.mainline?.graph) {
-    await open("view=summary");
+    await open("panel=steps");
     await until("document.querySelectorAll('[data-testid=mainline-node]').length > 0", "the main line's diagram");
     const nodes = await evaluate("document.querySelectorAll('[data-testid=mainline-node]').length");
     check(nodes === sum.mainline.graph.anchors.length, `the main line draws its ${sum.mainline.graph.anchors.length} anchors (${nodes})`);
@@ -809,15 +976,18 @@ async function main() {
       await until("!document.querySelector('[data-testid=step-lightbox]')", "Escape to close the lightbox");
     }
     if (sum.review?.verdict) check(await evaluate("!!document.querySelector('[data-testid=summary-review]')"), "the summary shows R3's verdict on itself");
-    check(await evaluate("document.querySelectorAll('[data-testid=rail-mainline]').length") === sum.mainline.graph.chapters_on_line.length,
-      "the step rail rings every chapter on the main line");
   }
-  await open(`view=summary&chapter=${sum.steps[sum.steps.length - 1].slug}`);
-  await until(`document.querySelector('[data-testid=summary-step][data-step="${sum.steps.length}"]')?.classList.contains('step-current')`, "a summary deep link to mark its step");
-  check(await evaluate(`(() => { const r = document.querySelector('[data-testid=summary-step][data-step="${sum.steps.length}"]').getBoundingClientRect(); return r.top >= 0 && r.bottom <= innerHeight + 2; })()`), "the deep-linked step is in view");
-  await open("cinema&view=summary&freeze=12.5");
-  await ready();
-  check(await evaluate("!document.querySelector('[data-testid=summary-view]')"), "cinema: the summary is never on stage");
+  await open(`panel=steps&chapter=${sum.steps[sum.steps.length - 1].slug}`);
+  await until(`document.querySelector('[data-testid=summary-step][data-step="${sum.steps.length}"]')?.classList.contains('step-current')`, "a link to a step of the summary to mark its step");
+  await sleep(200);
+  check(await stepInView(sum.steps.length), "the step the link names is in view");
+  for (const link of ["cinema&view=summary&freeze=12.5", "cinema&panel=steps&freeze=12.5"]) {
+    await open(link);
+    await ready();
+    check(await evaluate("!document.querySelector('[data-testid=summary-view]')"), `cinema: the summary is never on stage (#${link})`);
+    check(await evaluate(`location.hash === ${JSON.stringify(`#${link}`)} && !document.querySelector('[data-testid=side-rail], [data-testid=side-resizer], [data-testid=side-collapse], [data-testid=side-tab-steps]')`),
+      "cinema: no rail, no border to drag and no third tab, and the capture link is left as it was written");
+  }
   await open(`cinema&freeze=12.5&chapter=${last}`);
   await ready();
   await until(`document.querySelector('[data-testid=chapter-guide]')?.dataset.slug === ${JSON.stringify(last)}`, "cinema: the last chapter in the drawer");
