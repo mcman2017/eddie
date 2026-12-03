@@ -1,8 +1,48 @@
 # Eddie
 
-**Eddie turns a formally verified Lean 4 proof of the Riemann Hypothesis into a proof in 20 steps and an interactive book a person can read. Four "brain regions" on Meta's `muse-ember-1.0` did the reading, drawing, checking and writing, for $8.48 in total.**
+**Eddie is a Lean decompiler built on Meta's `muse-ember-1.0`. It turns a machine-checked proof that no person can read into a book that a person can read.**
 
-On 2026-11-20 a Lean 4 proof of the Riemann Hypothesis was released: 175,187 `.lean` files, 17.4M lines and 1,065,486 declarations, checked by the Lean kernel and far too large to read. Eddie does not re-prove it or re-compile it. It *decompiles* it:
+**Live:** https://eddie.clam-book.com · **Demo video:** [A Fistful of Tokens](https://youtu.be/9B6k-gP0Vqo) (2 min) · **Ember spend:** $8.48 of the contest's $10 limit, 4,306 calls, 0 anomalous · **Proof of usage:** [`exports/eddie_ember_telemetry.json`](exports/eddie_ember_telemetry.json)
+
+## The problem
+
+In November 2026 a Lean 4 proof of the Riemann Hypothesis was released: 175,187 files, 17.4 million lines, 1,065,486 declarations. The Lean kernel checked it, but it is far too large to read: at one file a minute that would be 121 days without sleep. A proof nobody can read teaches us nothing.
+
+## What Eddie makes
+
+Eddie does not re-prove or re-compile the archive. It *decompiles* it:
+
+- **A proof in 20 steps:** the whole argument on one page. Each step has a key formula taken from the Lean, a figure, and four beats (setup, key trick, why it closes, what it hands on).
+- **A 20-chapter book:** each chapter is a human proof written from the Lean source, with an item-by-item audit beside it.
+- **Three interactive maps:** ζ's critical strip in 3D, a dependency wheel from the final theorem down to single declarations, and the main line of the proof.
+
+## How it uses Ember
+
+Four "brain regions" on one model. Every call names its region, its reasoning effort and its output cap.
+
+- **R1** reads a declaration and says in plain English what it states. It also writes the scripts that draw it.
+- **R2** looks at each drawing, with vision, and accepts or rejects it with reasons.
+- **R3** audits each chapter and each explanation against the Lean, item by item.
+- **R4** writes the chapters and the 20 steps from the Lean source.
+
+## What Ember read
+
+A local index parsed all 175,187 files and ranked what deserved a model's attention. Ember then read 79,014 declarations from 26,866 of those files (15%):
+
+- R1 read 78,393 declarations, in 26,622 files.
+- R4 wrote the book from the Lean source, proofs included, of 1,762 declarations in 1,062 files. R3 audited every chapter against the same source and found all 20 faithful. R1 had also read 1,141 of those declarations.
+- R3 audited 194 plain-English explanations: 185 accepted, 9 rejected.
+- R1 drew and R2 judged 189 figures: 79 accepted, 110 rejected, every rejection kept.
+
+All four regions worked on every one of the 20 chapters. Down at single declarations, 33 of them (from 31 files) passed through all four: R1 read it and drew it, R2 judged the drawing, R3 audited its explanation, and R4 wrote the book from its source. These are counts by declaration: a file counts when Ember read at least one declaration in it.
+
+## What it cost
+
+$8.48 of Ember in total, under the contest's $10 limit: 4,306 calls, none anomalous. A spend governor reserves an upper bound on each call's cost in a ledger before the call is sent, holds a hard lifetime cap, and runs live work in $0.10 batches. The repository holds one telemetry row per billed call.
+
+## The details
+
+The archive was released on 2026-11-20: 175,187 `.lean` files, 17.4M lines and 1,065,486 declarations, checked by the Lean kernel. What Eddie makes of it, in more detail:
 
 | You get | What it is |
 |---|---|
@@ -10,9 +50,7 @@ On 2026-11-20 a Lean 4 proof of the Riemann Hypothesis was released: 175,187 `.l
 | **A 20-chapter book** | Each chapter is a human proof written from the Lean source, with R3's item-by-item audit beside it. R3 found all 20 chapters, the main line and the summary faithful to the Lean. |
 | **Three maps** | A 3D critical strip that morphs between ζ and the proof's own dependency wave, a dependency wheel from `Main` down to single declarations (78,393 of them carry a plain-English reading), and the main line: the results that carry the proof, joined by exact reference paths in the Lean. |
 
-**Live:** https://eddie.clam-book.com · **Demo video:** [A Fistful of Tokens](https://youtu.be/9B6k-gP0Vqo) (2 min) · **Ember spend:** $8.48 of the contest's $10 limit, 4,306 calls, 0 anomalous · **Proof of usage:** [`exports/eddie_ember_telemetry.json`](exports/eddie_ember_telemetry.json)
-
-## Four brain regions, one model
+### Four brain regions, one model
 
 Every model call goes to `muse-ember-1.0` with an explicit region, an explicit reasoning effort and an explicit output cap. The region decides what a call may do and how hard it may think.
 
@@ -32,7 +70,7 @@ The regions check each other, in this order:
 
 The parser and index run locally (the whole archive in about 22 s), and so do the proof cone and its dominator tree, the ζ terrain, the checks, the sandbox and the explorer.
 
-## The spend governor, and proof of usage
+### The spend governor, and proof of usage
 
 Spend above $10 disqualifies an entry, and a dashboard alert does not stop traffic. So every call passes through a governor that can refuse it before a socket opens.
 
@@ -48,7 +86,7 @@ The final total in the ledger is **$8.480960** over 4,306 calls, none of them an
 
 Proof of usage is [`exports/eddie_ember_telemetry.json`](exports/eddie_ember_telemetry.json): one row per billed call with its response id, region, effort, token counts, cost and running total. `python -m eddie.cli budget status` prints the same ledger, and `run-ember audit` checks every model-written row in the databases against it. The tests are offline by construction: the harness blocks every non-loopback socket and refuses to open the real ledger or key.
 
-## Run it locally
+### Run it locally
 
 ```bash
 uv sync && uv run pytest                                         # the offline suite
@@ -60,7 +98,7 @@ make dev                                                         # API on 127.0.
 
 The real archive, the maps and a mock rehearsal of the pipeline need no model call either: `scripts/fetch_riemann_archive.py --p0 --pdf`, then `make index cone landscape mainline figures crosswalk` and `make rehearse`. Live calls need a key that only the operator's CLI ever sees (`scripts/ember-live.sh`). No container gets the key or the ledger.
 
-## Layout
+### Layout
 
 | Path | What |
 |---|---|
@@ -71,7 +109,7 @@ The real archive, the maps and a mock rehearsal of the pipeline need no model ca
 | `eddie/sandbox/`, `eddie/api/`, `web/` | The script sandbox, the read-only API, the React and Three.js explorer |
 | `tests/`, `scripts/`, `k8s/` | The offline suite, the fetcher and the visual checks, keyless read-only manifests |
 
-## Data and licensing
+### Data and licensing
 
 Eddie's code is MIT-licensed and was written from scratch for this hackathon. The Lean archive and companion PDFs are third-party material. They are downloaded locally into `data/`, never committed and never redistributed; `.gitignore` and a pre-commit hygiene check enforce this. Eddie shows statements from the archive, never proof bodies. Test fixtures are synthetic Lean written for this repository.
 
