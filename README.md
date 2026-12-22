@@ -2,7 +2,9 @@
 
 **Eddie is a Lean decompiler built on Meta's `muse-ember-1.0`. It turns a machine-checked proof that no person can read into a book that a person can read.**
 
-**Live:** https://eddie.clam-book.com · **Demo video:** [A Fistful of Tokens](https://youtu.be/9B6k-gP0Vqo) (2 min) · **Ember spend:** $8.48 of the contest's $10 limit, 4,306 calls, 0 anomalous · **Proof of usage:** [`exports/eddie_ember_telemetry.json`](exports/eddie_ember_telemetry.json)
+**Demo video:** [A Fistful of Tokens](https://youtu.be/9B6k-gP0Vqo) (2 min) · **Ember spend:** $8.48 of the contest's $10 limit, 4,306 calls, 0 anomalous · **Proof of usage:** [`exports/eddie_ember_telemetry.json`](exports/eddie_ember_telemetry.json)
+
+The live demo ran in my home lab until a fire destroyed the hardware on 13 December 2026. The demo video and the telemetry export remain, and the instructions below run it locally.
 
 ## The problem
 
