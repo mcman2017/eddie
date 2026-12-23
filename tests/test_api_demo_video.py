@@ -120,7 +120,7 @@ def test_youtube_mode_embeds_and_stops_serving_the_mp4(app):
     assert m["watch_url"] == f"https://www.youtube.com/watch?v={VIDEO_ID}"
     assert m["poster_src"].startswith("/api/demo-video/poster")  # the card still loads with no third-party request
     assert "src" not in m
-    assert c.get("/api/demo-video").status_code == 404  # nobody pulls the file from the home lab any more
+    assert c.get("/api/demo-video").status_code == 404  # nobody pulls the file from the demo host any more
     assert c.get("/api/demo-video/poster").status_code == 200
 
 
